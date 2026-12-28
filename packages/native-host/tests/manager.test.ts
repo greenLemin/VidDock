@@ -183,6 +183,9 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(finalTask?.outputPath).toBeDefined();
     expect(fs.existsSync(finalTask!.outputPath!)).toBe(true);
     expect(finalTask?.outputBytes).toBe(39);
+    while (fs.existsSync(path.join(workRoot, 'real_direct_1')) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     expect(fs.existsSync(path.join(workRoot, 'real_direct_1'))).toBe(false);
 
     const statesSeen = updates.filter((u) => u.id === 'real_direct_1').map((u) => u.state);
