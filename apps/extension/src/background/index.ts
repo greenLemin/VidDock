@@ -23,6 +23,7 @@ const PRIVILEGED_REQUEST_TYPES: ReadonlySet<BgRequest['type']> = new Set<BgReque
   'refresh',
   'startDownload',
   'taskAction',
+  'bulkTaskAction',
   'redownload',
   'clearCompleted',
   'clearFinished',
@@ -323,6 +324,12 @@ export function handleRuntimeMessage(
         case 'taskAction': {
           await taskCoordinator.handleTaskAction(req.taskId, req.action);
           sendResponse({ ok: true, data: undefined });
+          break;
+        }
+
+        case 'bulkTaskAction': {
+          const result = await taskCoordinator.handleBulkTaskAction(req.action);
+          sendResponse({ ok: true, data: result });
           break;
         }
 

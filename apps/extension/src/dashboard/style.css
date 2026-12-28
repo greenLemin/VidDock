@@ -125,6 +125,40 @@ body {
   font-size: var(--text-xs);
 }
 
+.toolbar-bulk-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-sizing: border-box;
+}
+
+.toolbar-bulk-actions:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+@media (forced-colors: active) {
+  .toolbar-bulk-actions:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
+.toolbar-bulk-actions #btn-bulk-cancel {
+  margin-left: auto;
+}
+
+@media (max-width: 720px) {
+  .toolbar-bulk-actions #btn-bulk-cancel {
+    margin-left: 0;
+  }
+}
+
 /* Task Cards */
 .tasks-container {
   display: flex;

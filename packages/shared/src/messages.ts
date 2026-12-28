@@ -30,6 +30,16 @@ export interface StartDownloadParams {
 /** Terminal task states that history-clear requests may target individually. */
 export type ClearableTaskScope = 'completed' | 'failed' | 'cancelled';
 
+/** Queue-wide bulk actions supported by the Dashboard toolbar and coordinator. */
+export type BulkTaskAction = 'pause' | 'resume' | 'retry' | 'cancel';
+
+/** Outcome counts returned by `bulkTaskAction`. */
+export interface BulkTaskActionResult {
+  affected: number;
+  skipped: number;
+  failed: number;
+}
+
 export type BgRequest =
   | { type: 'getState'; tabId?: number }
   | { type: 'refresh'; tabId: number }
@@ -39,6 +49,8 @@ export type BgRequest =
       taskId: string;
       action: 'pause' | 'resume' | 'cancel' | 'stop' | 'retry' | 'remove' | 'open' | 'reveal' | 'start' | 'force-start';
     }
+  /** Queue-wide bulk action across eligible tasks; returns `{ affected, skipped, failed }`. */
+  | { type: 'bulkTaskAction'; action: BulkTaskAction }
   | { type: 'clearCompleted' }
   /** Remove only the requested terminal task scopes; returns `{ removed }`. */
   | { type: 'clearFinished'; scopes: ClearableTaskScope[] }

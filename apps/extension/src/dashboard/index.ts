@@ -1,5 +1,5 @@
-import type { BgResponse, DownloadTask, PopupState } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import type { BgResponse, BulkTaskAction, BulkTaskActionResult, DownloadTask, PopupState } from '@viddock/shared';
+import { isActive, isTerminal } from '@viddock/shared';
 import {
   computeReconnectDelay,
   formatBytes,
@@ -115,6 +115,83 @@ export function failedCancelledClearConfirmation(failed: number, cancelled: numb
   return `Remove ${failed} failed and ${cancelled} cancelled download${total === 1 ? '' : 's'}? This cannot be undone.`;
 }
 
+export interface BulkActionCounts {
+  pausable: number;
+  resumable: number;
+  retryable: number;
+  cancellable: number;
+  livePausable: number;
+  liveResumable: number;
+}
+
+export function countBulkEligibleTasks(tasks: readonly DownloadTask[]): BulkActionCounts {
+  const counts: BulkActionCounts = {
+    pausable: 0,
+    resumable: 0,
+    retryable: 0,
+    cancellable: 0,
+    livePausable: 0,
+    liveResumable: 0,
+  };
+  for (const task of tasks) {
+    if (!isTerminal(task.state)) {
+      counts.cancellable += 1;
+    }
+    if (task.state === 'queued' || isActive(task.state)) {
+      if (task.isLive) counts.livePausable += 1;
+      else counts.pausable += 1;
+    } else if (task.state === 'paused') {
+      if (task.isLive) counts.liveResumable += 1;
+      else counts.resumable += 1;
+    } else if (task.state === 'failed') {
+      counts.retryable += 1;
+    }
+  }
+  return counts;
+}
+
+export function cancelAllConfirmation(count: number): string {
+  return `Cancel ${count} active, queued, or paused download${count === 1 ? '' : 's'}? Cancelled downloads cannot be resumed.`;
+}
+
+export function formatBulkActionStatus(
+  action: BulkTaskAction,
+  result: BulkTaskActionResult,
+): { message: string; kind: 'success' | 'error' } {
+  const { affected, skipped, failed } = result;
+  const noun = affected === 1 ? 'download' : 'downloads';
+  let summary = '';
+  switch (action) {
+    case 'pause':
+      summary = affected > 0 ? `Paused ${affected} ${noun}.` : 'No downloads paused.';
+      break;
+    case 'resume':
+      summary = affected > 0 ? `Resumed ${affected} ${noun}.` : 'No downloads resumed.';
+      break;
+    case 'retry':
+      summary = affected > 0 ? `Retrying ${affected} failed ${noun}.` : 'No failed downloads retried.';
+      break;
+    case 'cancel':
+      summary = affected > 0 ? `Cancelled ${affected} ${noun}.` : 'No downloads cancelled.';
+      break;
+  }
+
+  const extras: string[] = [];
+  if (skipped > 0) {
+    if (action === 'pause' || action === 'resume') {
+      extras.push(`${skipped} live recording${skipped === 1 ? '' : 's'} skipped (use Stop & Save)`);
+    } else {
+      extras.push(`${skipped} skipped`);
+    }
+  }
+  if (failed > 0) {
+    extras.push(`${failed} failed`);
+  }
+
+  const message = extras.length > 0 ? `${summary} ${extras.join('; ')}.` : summary;
+  return { message, kind: failed > 0 ? 'error' : 'success' };
+}
+
 /**
  * First-party poster gate (mirrors the popup's privacy posture, plus origin
  * binding for the dashboard where tasks carry page/media URLs):
@@ -207,6 +284,7 @@ export class DashboardController {
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private bulkActionInFlight = false;
 
   async init(): Promise<void> {
     this.bindEvents();
@@ -350,6 +428,20 @@ export class DashboardController {
     });
     document.getElementById('btn-clear-failed-cancelled')?.addEventListener('click', () => {
       void this.clearFailedCancelledDownloads();
+    });
+
+    // Queue-wide bulk actions
+    document.getElementById('btn-bulk-pause')?.addEventListener('click', () => {
+      void this.executeBulkAction('pause');
+    });
+    document.getElementById('btn-bulk-resume')?.addEventListener('click', () => {
+      void this.executeBulkAction('resume');
+    });
+    document.getElementById('btn-bulk-retry')?.addEventListener('click', () => {
+      void this.executeBulkAction('retry');
+    });
+    document.getElementById('btn-bulk-cancel')?.addEventListener('click', () => {
+      void this.executeBulkAction('cancel');
     });
 
     // Empty-state escape hatch when a search/filter produces no matches.
@@ -546,6 +638,7 @@ export class DashboardController {
   private render(): void {
     this.renderStats();
     this.updateClearButtons();
+    this.updateBulkButtons();
     this.renderTasks();
     this.syncPolling();
   }
@@ -1141,6 +1234,133 @@ export class DashboardController {
       secondaryBtn.textContent = `Clear failed & cancelled (${failedCancelled})`;
       secondaryBtn.classList.toggle('hidden', failedCancelled === 0);
       secondaryBtn.disabled = failedCancelled === 0;
+    }
+  }
+
+  private getBulkButton(action: BulkTaskAction): HTMLButtonElement | null {
+    const ids: Record<BulkTaskAction, string> = {
+      pause: 'btn-bulk-pause',
+      resume: 'btn-bulk-resume',
+      retry: 'btn-bulk-retry',
+      cancel: 'btn-bulk-cancel',
+    };
+    return document.getElementById(ids[action]) as HTMLButtonElement | null;
+  }
+
+  private getFocusedBulkAction(): BulkTaskAction | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!active) return null;
+    const actions: BulkTaskAction[] = ['pause', 'resume', 'retry', 'cancel'];
+    for (const action of actions) {
+      if (this.getBulkButton(action) === active) return action;
+    }
+    return null;
+  }
+
+  /**
+   * Sync the four queue-wide bulk buttons with live eligible counts.
+   * When the currently focused bulk button becomes disabled, move focus predictably
+   * to the reciprocal enabled control (or toolbar container) rather than dropping to body.
+   */
+  private updateBulkButtons(): void {
+    const counts = countBulkEligibleTasks(this.tasks);
+    const focusedAction = this.getFocusedBulkAction();
+
+    const configs: Array<{ action: BulkTaskAction; label: string; count: number }> = [
+      { action: 'pause', label: 'Pause all', count: counts.pausable },
+      { action: 'resume', label: 'Resume all', count: counts.resumable },
+      { action: 'retry', label: 'Retry failed', count: counts.retryable },
+      { action: 'cancel', label: 'Cancel all', count: counts.cancellable },
+    ];
+
+    for (const { action, label, count } of configs) {
+      const btn = this.getBulkButton(action);
+      if (!btn) continue;
+      const text = `${label} (${count})`;
+      btn.textContent = text;
+      btn.setAttribute('aria-label', text);
+      btn.disabled = count === 0;
+    }
+
+    if (focusedAction) {
+      const focusedBtn = this.getBulkButton(focusedAction);
+      if (focusedBtn?.disabled) {
+        const fallbackOrder: Record<BulkTaskAction, BulkTaskAction[]> = {
+          pause: ['resume', 'retry', 'cancel'],
+          resume: ['pause', 'retry', 'cancel'],
+          retry: ['pause', 'resume', 'cancel'],
+          cancel: ['retry', 'pause', 'resume'],
+        };
+        let moved = false;
+        for (const candidate of fallbackOrder[focusedAction]) {
+          const btn = this.getBulkButton(candidate);
+          if (btn && !btn.disabled) {
+            btn.focus?.();
+            moved = true;
+            break;
+          }
+        }
+        if (!moved) {
+          document.getElementById('bulk-actions-toolbar')?.focus?.();
+        }
+      }
+    }
+  }
+
+  private async executeBulkAction(action: BulkTaskAction): Promise<void> {
+    if (this.bulkActionInFlight) return;
+    const counts = countBulkEligibleTasks(this.tasks);
+
+    if (action === 'pause' && counts.pausable === 0) {
+      this.showStatus(
+        counts.livePausable > 0
+          ? `No pausable downloads. ${counts.livePausable} live recording${counts.livePausable === 1 ? '' : 's'} skipped (use Stop & Save).`
+          : 'No queued or active downloads to pause.',
+      );
+      return;
+    }
+    if (action === 'resume' && counts.resumable === 0) {
+      this.showStatus(
+        counts.liveResumable > 0
+          ? `No resumable downloads. ${counts.liveResumable} live recording${counts.liveResumable === 1 ? '' : 's'} skipped (use Stop & Save).`
+          : 'No paused downloads to resume.',
+      );
+      return;
+    }
+    if (action === 'retry' && counts.retryable === 0) {
+      this.showStatus('No failed downloads to retry.');
+      return;
+    }
+    if (action === 'cancel') {
+      if (counts.cancellable === 0) {
+        this.showStatus('No active, queued, or paused downloads to cancel.');
+        return;
+      }
+      if (!this.confirmDestructive(cancelAllConfirmation(counts.cancellable))) return;
+    }
+
+    const toolbar = document.getElementById('bulk-actions-toolbar');
+    this.bulkActionInFlight = true;
+    toolbar?.setAttribute('aria-busy', 'true');
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'bulkTaskAction',
+        action,
+      })) as BgResponse<BulkTaskActionResult> | undefined;
+
+      if (!res || !res.ok) {
+        throw new Error(res && !res.ok ? res.error : 'The background service rejected the bulk action.');
+      }
+
+      await this.refreshTasks();
+      const { message, kind } = formatBulkActionStatus(action, res.data);
+      this.showStatus(message, kind);
+    } catch (error) {
+      this.showStatus(`Bulk action failed: ${describeUiError(error)}`, 'error');
+    } finally {
+      this.bulkActionInFlight = false;
+      toolbar?.removeAttribute('aria-busy');
     }
   }
 
