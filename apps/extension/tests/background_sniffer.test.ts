@@ -12,6 +12,7 @@ import {
   IS_MEDIASITE_OPTIONS,
   IS_SMOOTH,
   MediaSniffer,
+  parseContentRangeTotal,
   sniffer as singletonSniffer,
 } from '../src/background/sniffer.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
@@ -64,8 +65,8 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('matches HLS master and media playlists with or without query strings', () => {
@@ -465,5 +466,160 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
     singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
     await flushAsync(30);
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('parses total byte size from valid Content-Range headers and rejects unknown or invalid totals', () => {
+    expect(parseContentRangeTotal('bytes 0-65535/52428800')).toBe(52428800);
+    expect(parseContentRangeTotal('bytes */52428800')).toBe(52428800);
+    expect(parseContentRangeTotal('  BYTES 0-0/1048576  ')).toBe(1048576);
+
+    expect(parseContentRangeTotal('bytes 0-65535/*')).toBeUndefined();
+    expect(parseContentRangeTotal('bytes 0-65535/0')).toBeUndefined();
+    expect(parseContentRangeTotal('bytes 0-65535/-100')).toBeUndefined();
+    expect(parseContentRangeTotal(`bytes 0-0/${'9'.repeat(400)}`)).toBeUndefined();
+    expect(parseContentRangeTotal('items 0-10/100')).toBeUndefined();
+    expect(parseContentRangeTotal('')).toBeUndefined();
+    expect(parseContentRangeTotal(null)).toBeUndefined();
+    expect(parseContentRangeTotal(undefined)).toBeUndefined();
+  });
+
+  it('Case A: uses Content-Range total on HTTP 206 responses instead of partial Content-Length', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      statusCode: 206,
+      url: 'https://cdn.example.com/videos/lecture_206.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '65536' },
+        { name: 'Content-Range', value: 'bytes 0-65535/52428800' },
+      ],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.url).toBe('https://cdn.example.com/videos/lecture_206.mp4');
+    expect(items[0]?.sizeBytes).toBe(52428800);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('Case B: resolves total size from Content-Range on Range: bytes=0-0 probe when HEAD returns 405', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { 'content-length': '18' },
+        });
+      }
+      return new Response('x', {
+        status: 206,
+        headers: {
+          'content-length': '1',
+          'content-range': 'bytes 0-0/52428800',
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      statusCode: 200,
+      url: 'https://cdn.example.com/videos/streamed_no_cl.mp4',
+      responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.url).toBe('https://cdn.example.com/videos/streamed_no_cl.mp4');
+    expect(items[0]?.sizeBytes).toBe(52428800);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('Case C: retains HTTP 206 media best-effort when Content-Range total is unknown (*)', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        return new Response(null, { status: 405, headers: { 'content-length': '64' } });
+      }
+      return new Response('x', {
+        status: 206,
+        headers: {
+          'content-length': '1',
+          'content-range': 'bytes 0-0/*',
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      statusCode: 206,
+      url: 'https://cdn.example.com/videos/unknown_total_206.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '65536' },
+        { name: 'Content-Range', value: 'bytes 0-65535/*' },
+      ],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.url).toBe('https://cdn.example.com/videos/unknown_total_206.mp4');
+    expect(items[0]?.sizeBytes).toBe(0);
+  });
+
+  it('Case D: still filters small complete HTTP 200 direct files below minDirectBytes', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      statusCode: 200,
+      url: 'https://cdn.example.com/videos/small_complete_200.mp4',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '50000' },
+      ],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(0);
+  });
+
+  it('uses Content-Length on Range: bytes=0-0 probe when server ignores Range and responds with HTTP 200', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        return new Response(null, { status: 405 });
+      }
+      return new Response(null, {
+        status: 200,
+        headers: { 'content-length': '10485760' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      statusCode: 200,
+      url: 'https://cdn.example.com/videos/range_ignored_200.mp4',
+      responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.sizeBytes).toBe(10485760);
   });
 });

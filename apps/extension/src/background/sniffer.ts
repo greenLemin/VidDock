@@ -137,6 +137,14 @@ export function isInitOrSegmentUrl(url: string, options: SegmentFilterOptions = 
   );
 }
 
+export function parseContentRangeTotal(header: string | null | undefined): number | undefined {
+  if (!header) return undefined;
+  const match = /^\s*bytes\s+(?:\d+-\d+|\*)\/(\d+)\s*$/i.exec(header);
+  if (!match?.[1]) return undefined;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total > 0 ? total : undefined;
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
@@ -253,6 +261,7 @@ export class MediaSniffer {
 
     let mimeType = '';
     let contentLength = 0;
+    let contentRangeTotal: number | undefined;
 
     for (const h of details.responseHeaders) {
       const name = h.name.toLowerCase();
@@ -260,6 +269,9 @@ export class MediaSniffer {
         mimeType = h.value.split(';')[0]?.trim().toLowerCase() || '';
       } else if (name === 'content-length' && h.value) {
         contentLength = parseInt(h.value, 10) || 0;
+      } else if (name === 'content-range' && h.value) {
+        const parsed = parseContentRangeTotal(h.value);
+        if (parsed !== undefined) contentRangeTotal = parsed;
       }
     }
 
@@ -278,9 +290,14 @@ export class MediaSniffer {
         return;
       }
       const minimum = await this.getMinDirectBytes();
+      // Prefer the total size from Content-Range on partial responses; ignore partial
+      // Content-Length on HTTP 206 when no numeric total is present so we probe or retain
+      // best-effort as unknown size instead of dropping on a small initial chunk.
+      const declaredSize =
+        contentRangeTotal !== undefined ? contentRangeTotal : details.statusCode === 206 ? 0 : contentLength;
       // Chunked/streamed responses often omit Content-Length; probe HEAD / Range once so the
       // user-configured minDirectBytes floor still applies. Unknown size is allowed (best effort).
-      const sizeBytes = contentLength > 0 ? contentLength : await this.probeDirectMediaSize(url);
+      const sizeBytes = declaredSize > 0 ? declaredSize : await this.probeDirectMediaSize(url);
       const corroboratedDirect = sizeBytes !== undefined && sizeBytes >= minimum;
       if (isInitOrSegmentUrl(url, { directMediaEvidence: corroboratedDirect })) return;
       if (sizeBytes !== undefined && sizeBytes > 0 && sizeBytes < minimum) {
@@ -300,14 +317,12 @@ export class MediaSniffer {
    * HEAD. Always abort-safe, bounded, and the response body is cancelled immediately.
    */
   private async probeDirectMediaSize(url: string): Promise<number | undefined> {
-    const totalFrom = (response: Response): number | undefined => {
+    const totalFrom = (response: Response, allowContentLength: boolean): number | undefined => {
+      const rangeTotal = parseContentRangeTotal(response.headers?.get?.('content-range'));
+      if (rangeTotal !== undefined) return rangeTotal;
+      if (!allowContentLength) return undefined;
       const declared = Number(response.headers?.get?.('content-length'));
       if (Number.isFinite(declared) && declared > 0) return declared;
-      const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(response.headers?.get?.('content-range') ?? '');
-      if (range?.[1]) {
-        const total = Number(range[1]);
-        if (Number.isFinite(total) && total > 0) return total;
-      }
       return undefined;
     };
     const discard = async (response: Response): Promise<void> => {
@@ -318,7 +333,7 @@ export class MediaSniffer {
 
     try {
       const head = await fetchWithTimeout(url, { method: 'HEAD', credentials: 'include' }, VERIFY_TIMEOUT_MS);
-      const total = totalFrom(head);
+      const total = totalFrom(head, head.ok);
       await discard(head);
       if (total !== undefined) return total;
     } catch {}
@@ -329,7 +344,7 @@ export class MediaSniffer {
         { headers: { range: 'bytes=0-0' }, credentials: 'include' },
         VERIFY_TIMEOUT_MS,
       );
-      const total = totalFrom(ranged);
+      const total = totalFrom(ranged, ranged.status === 200);
       await discard(ranged);
       return total;
     } catch {
