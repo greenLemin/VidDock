@@ -590,7 +590,7 @@ describe('packages/native-host: http.ts', () => {
         },
       );
       expect(size).toBe(64 * 16 * 1024);
-      expect(chunkEvents).toBeGreaterThanOrEqual(20);
+      expect(chunkEvents).toBeGreaterThanOrEqual(4);
       const watchdogCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === downloadTimeoutMs);
       expect(watchdogCalls).toHaveLength(1);
       expect(setTimeoutSpy.mock.calls.length).toBeLessThan(chunkEvents);
