@@ -8,6 +8,7 @@ import {
   formatEta,
   formatSpeed,
 } from '../ui/formatters.ts';
+import { announceAssertive, announcePolite, clearAnnouncements, initAnnouncer } from '../ui/announcer.ts';
 
 function describeUiError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -203,12 +204,16 @@ export class DashboardController {
   private disposed = false;
   private loading = true;
   private stateError: string | null = null;
+  private lastAnnouncedStateError: string | null = null;
   private reconnecting = false;
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasLoadedInitialTasks = false;
+  private announcedFailedTaskErrors = new Map<string, string>();
 
   async init(): Promise<void> {
+    initAnnouncer();
     this.bindEvents();
     this.bindUnloadCleanup();
     this.setLoading(true);
@@ -221,6 +226,7 @@ export class DashboardController {
   /** Release timers when the dashboard document is unloaded. */
   dispose(): void {
     this.disposed = true;
+    clearAnnouncements();
     this.clearReconnectTimer();
     this.stopPolling();
     if (this.statusTimer !== null) {
@@ -257,7 +263,7 @@ export class DashboardController {
     }
     const panel = document.getElementById('tasks-container');
     if (panel && activeTabId) panel.setAttribute('aria-labelledby', activeTabId);
-    this.renderTasks();
+    this.renderTasks('immediate');
   }
 
   private bindEvents(): void {
@@ -303,7 +309,7 @@ export class DashboardController {
     const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
     searchInput?.addEventListener('input', () => {
       this.searchQuery = searchInput.value.trim().toLowerCase();
-      this.renderTasks();
+      this.renderTasks('debounced');
     });
 
     // Keyboard Shortcuts
@@ -319,7 +325,7 @@ export class DashboardController {
             searchInput.value = '';
           }
           this.searchQuery = '';
-          this.renderTasks();
+          this.renderTasks('immediate');
           searchInput?.blur?.();
           return;
         }
@@ -340,7 +346,7 @@ export class DashboardController {
     const sortSelect = document.getElementById('sort-select') as HTMLSelectElement;
     sortSelect?.addEventListener('change', () => {
       this.currentSort = sortSelect.value as typeof this.currentSort;
-      this.renderTasks();
+      this.renderTasks('immediate');
     });
 
     // Non-destructive scoped clearing: completed is cleared independently from
@@ -471,10 +477,17 @@ export class DashboardController {
   private updateStatusPanels(): void {
     const errorBanner = document.getElementById('dashboard-error-banner');
     const errorText = document.getElementById('dashboard-error-text');
+    const errorMessage = this.stateError ? `Could not load downloads: ${this.stateError}` : '';
     if (errorText) {
-      errorText.textContent = this.stateError ? `Could not load downloads: ${this.stateError}` : '';
+      errorText.textContent = errorMessage;
     }
     errorBanner?.classList.toggle('hidden', this.stateError === null);
+    if (errorMessage && errorMessage !== this.lastAnnouncedStateError) {
+      this.lastAnnouncedStateError = errorMessage;
+      announceAssertive(errorMessage);
+    } else if (!errorMessage) {
+      this.lastAnnouncedStateError = null;
+    }
     document.getElementById('dashboard-loading')?.classList.toggle('hidden', !this.loading);
     document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !this.reconnecting);
   }
@@ -550,10 +563,45 @@ export class DashboardController {
     this.syncPolling();
   }
 
+  /**
+   * Announce newly failed task errors once through the assertive live region.
+   * Historic failures present on initial load are seeded silently so opening
+   * Dashboard or switching filter tabs never replays old alerts.
+   */
+  private announceNewTaskFailures(tasks: DownloadTask[]): void {
+    const presentIds = new Set<string>();
+    const seedOnly = !this.hasLoadedInitialTasks;
+    this.hasLoadedInitialTasks = true;
+
+    for (const task of tasks) {
+      presentIds.add(task.id);
+      const hasFailure = task.state === 'failed' || Boolean(task.error || task.errorCode);
+      if (!hasFailure) {
+        this.announcedFailedTaskErrors.delete(task.id);
+        continue;
+      }
+      const errSig = `${task.errorCode ?? ''}|${task.error ?? ''}`;
+      if (this.announcedFailedTaskErrors.get(task.id) !== errSig) {
+        this.announcedFailedTaskErrors.set(task.id, errSig);
+        if (!seedOnly) {
+          const readable = getHumanReadableErrorMessage(task.errorCode, task.error);
+          announceAssertive(`Download failed for ${task.title}: ${readable}`);
+        }
+      }
+    }
+
+    for (const knownId of Array.from(this.announcedFailedTaskErrors.keys())) {
+      if (!presentIds.has(knownId)) {
+        this.announcedFailedTaskErrors.delete(knownId);
+      }
+    }
+  }
+
   /** Apply a task snapshot, skipping DOM work when the visible snapshot is unchanged. */
   private applyTasks(tasks: DownloadTask[], force = false): void {
     const signature = tasks.map(taskSnapshotSignature).join('\n');
     this.tasks = tasks;
+    this.announceNewTaskFailures(tasks);
     if (!force && signature === this.lastSnapshotSignature) {
       this.syncPolling();
       return;
@@ -597,7 +645,20 @@ export class DashboardController {
     return filtered;
   }
 
-  private renderTasks(): void {
+  private announceFilteredResults(count: number, mode: 'immediate' | 'debounced'): void {
+    const hasFilters = Boolean(this.searchQuery) || this.currentFilter !== 'all';
+    const filterLabel = this.currentFilter === 'all' ? '' : ` ${this.currentFilter}`;
+    const noun = count === 1 ? 'download' : 'downloads';
+    const message =
+      count === 0
+        ? hasFilters
+          ? 'No downloads match your search or filter.'
+          : 'No download tasks found.'
+        : `Showing ${count}${filterLabel} ${noun}.`;
+    announcePolite(message, mode === 'debounced' ? { debounceMs: 350 } : undefined);
+  }
+
+  private renderTasks(announcementMode: 'none' | 'immediate' | 'debounced' = 'none'): void {
     const container = document.getElementById('tasks-container');
     const emptyState = document.getElementById('dashboard-empty-state');
     if (!container || !emptyState) return;
@@ -609,6 +670,9 @@ export class DashboardController {
     if (filtered.length === 0) {
       container.innerHTML = '';
       this.renderEmptyState(emptyState);
+      if (announcementMode !== 'none') {
+        this.announceFilteredResults(0, announcementMode);
+      }
       this.restoreScroll(scrollTop);
       return;
     }
@@ -632,6 +696,10 @@ export class DashboardController {
       for (const task of filtered) {
         container.appendChild(this.createTaskCard(task));
       }
+    }
+
+    if (announcementMode !== 'none') {
+      this.announceFilteredResults(filtered.length, announcementMode);
     }
 
     this.restoreFocus(container, focused);
@@ -1114,17 +1182,21 @@ export class DashboardController {
 
   private showStatus(message: string, kind: 'success' | 'error' = 'success'): void {
     const el = document.getElementById('dashboard-status');
-    if (!el) return;
-    el.textContent = message;
-    el.classList.remove('hidden', 'dashboard-status-error', 'dashboard-status-success');
-    el.classList.add(kind === 'error' ? 'dashboard-status-error' : 'dashboard-status-success');
-    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-    el.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
-    if (this.statusTimer !== null) clearTimeout(this.statusTimer);
-    this.statusTimer = setTimeout(() => {
-      el.classList.add('hidden');
-      this.statusTimer = null;
-    }, 6000);
+    if (el) {
+      el.textContent = message;
+      el.classList.remove('hidden', 'dashboard-status-error', 'dashboard-status-success');
+      el.classList.add(kind === 'error' ? 'dashboard-status-error' : 'dashboard-status-success');
+      if (this.statusTimer !== null) clearTimeout(this.statusTimer);
+      this.statusTimer = setTimeout(() => {
+        el.classList.add('hidden');
+        this.statusTimer = null;
+      }, 6000);
+    }
+    if (kind === 'error') {
+      announceAssertive(message);
+    } else {
+      announcePolite(message);
+    }
   }
 
   /** Keep the two clear affordances scoped and in sync with the task snapshot. */

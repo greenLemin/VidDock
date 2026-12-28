@@ -1,5 +1,6 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import { announceAssertive, announcePolite, initAnnouncer } from '../ui/announcer.ts';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -99,6 +100,7 @@ export class SettingsController {
   private pendingTemplateValue: string | null = null;
 
   async init(): Promise<void> {
+    initAnnouncer();
     this.bindEvents();
     this.renderExtensionId();
     this.setLoading(true);
@@ -400,6 +402,7 @@ export class SettingsController {
           await navigator.clipboard.writeText(textToCopy);
         } catch {}
         copyCmdBtn.textContent = 'Copied!';
+        announcePolite('Companion install command copied to clipboard.');
         setTimeout(() => {
           copyCmdBtn.textContent = 'Copy';
         }, 1500);
@@ -413,12 +416,14 @@ export class SettingsController {
       clearBtn.disabled = true;
       const originalText = clearBtn.textContent || 'Clear Cache';
       clearBtn.textContent = 'Clearing...';
+      announcePolite('Clearing temporary cache...');
       try {
         const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ removed: number; freedBytes: number }>>({
           type: 'cacheClear',
         });
         if (res && res.ok) {
           clearBtn.textContent = 'Cleared!';
+          announcePolite('Temporary cache cleared.');
           await this.loadCacheInfo();
           setTimeout(() => {
             if (clearBtn) {
@@ -428,6 +433,11 @@ export class SettingsController {
           }, 1500);
         } else {
           clearBtn.textContent = 'Error';
+          announceAssertive(
+            res && !res.ok && res.error
+              ? `Error clearing temporary cache: ${res.error}`
+              : 'Error clearing temporary cache.',
+          );
           setTimeout(() => {
             if (clearBtn) {
               clearBtn.textContent = originalText;
@@ -437,6 +447,7 @@ export class SettingsController {
         }
       } catch {
         clearBtn.textContent = 'Failed';
+        announceAssertive('Failed to clear temporary cache.');
         setTimeout(() => {
           if (clearBtn) {
             clearBtn.textContent = originalText;
@@ -651,10 +662,14 @@ export class SettingsController {
   private setCompanionTestError(message: string | null): void {
     const banner = document.getElementById('companion-test-error');
     const text = document.getElementById('companion-test-error-text');
+    const formatted = message ? `Connection test failed: ${message}` : '';
     if (text) {
-      text.textContent = message ? `Connection test failed: ${message}` : '';
+      text.textContent = formatted;
     }
     banner?.classList.toggle('hidden', message === null);
+    if (formatted) {
+      announceAssertive(formatted);
+    }
   }
 
   private populateForm(): void {
@@ -721,15 +736,17 @@ export class SettingsController {
 
   private showSaveToast(): void {
     const toast = document.getElementById('settings-save-toast');
-    if (!toast) return;
-    toast.classList.remove('hidden');
-    if (this.saveToastTimer) {
-      clearTimeout(this.saveToastTimer);
+    if (toast) {
+      toast.classList.remove('hidden');
+      if (this.saveToastTimer) {
+        clearTimeout(this.saveToastTimer);
+      }
+      this.saveToastTimer = setTimeout(() => {
+        toast.classList.add('hidden');
+        this.saveToastTimer = null;
+      }, 1500);
     }
-    this.saveToastTimer = setTimeout(() => {
-      toast.classList.add('hidden');
-      this.saveToastTimer = null;
-    }, 1500);
+    announcePolite('Settings saved.');
   }
 
   private clearSaveError(): void {
@@ -739,11 +756,13 @@ export class SettingsController {
   private showSaveError(message: string): void {
     const banner = document.getElementById('settings-save-error');
     const text = document.getElementById('settings-save-error-text');
+    const formatted = `Could not save settings: ${message} Your change was reverted.`;
     document.getElementById('settings-save-toast')?.classList.add('hidden');
     if (text) {
-      text.textContent = `Could not save settings: ${message} Your change was reverted.`;
+      text.textContent = formatted;
     }
     banner?.classList.remove('hidden');
+    announceAssertive(formatted);
   }
 
   private async savePartialSettings(partial: Partial<Settings>): Promise<void> {
@@ -832,6 +851,7 @@ export class SettingsController {
             await navigator.clipboard.writeText(extId);
           } catch {}
           copyBtn.textContent = 'Copied!';
+          announcePolite('Extension ID copied to clipboard.');
           setTimeout(() => {
             copyBtn.textContent = 'Copy ID';
           }, 1500);
@@ -848,6 +868,7 @@ export class SettingsController {
           await navigator.clipboard.writeText(textToCopy);
         } catch {}
         copyCmdBtn.textContent = 'Copied!';
+        announcePolite('Companion install command copied to clipboard.');
         setTimeout(() => {
           copyCmdBtn.textContent = 'Copy';
         }, 1500);

@@ -12,6 +12,7 @@ import type {
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+import { announceAssertive, announcePolite, clearAnnouncements, initAnnouncer } from '../ui/announcer.ts';
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -210,12 +211,17 @@ export class PopupController {
   private stateError: string | null = null;
   private reconnecting = false;
   private lastHostAnnouncement = '';
+  private lastAnnouncedStateError: string | null = null;
+  private pendingRescanAnnouncement = false;
   private lastMediaRenderSignature = '';
   private lastDockSignature = '';
+  private lastDockStatusKey: string | null = null;
+  private lastDockFailedCount = 0;
   private onboardingOpener: HTMLElement | null = null;
   private onboardingListenerBound = false;
 
   async init(): Promise<void> {
+    initAnnouncer();
     this.bindStaticEvents();
     this.bindUnloadCleanup();
     this.setLoading(true);
@@ -229,6 +235,7 @@ export class PopupController {
   /** Release timers when the popup document is unloaded. */
   dispose(): void {
     this.disposed = true;
+    clearAnnouncements();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -613,11 +620,24 @@ export class PopupController {
         this.stateError = null;
         this.setReconnecting(false);
         this.render();
+        if (this.pendingRescanAnnouncement) {
+          this.pendingRescanAnnouncement = false;
+          const count = this.getDetectedStreamCount();
+          const summary =
+            count === 0
+              ? 'Rescan complete. No media streams detected.'
+              : count === 1
+                ? 'Rescan complete. 1 media stream detected.'
+                : `Rescan complete. ${count} media streams detected.`;
+          announcePolite(summary);
+        }
       } else {
+        this.pendingRescanAnnouncement = false;
         this.stateError =
           response && !response.ok ? response.error : 'The background service did not return a state snapshot.';
       }
     } catch (error) {
+      this.pendingRescanAnnouncement = false;
       this.stateError = errorMessage(error);
     } finally {
       this.setLoading(false);
@@ -654,7 +674,14 @@ export class PopupController {
     if (errorText) {
       errorText.textContent = this.stateError ?? '';
     }
-    errorBanner?.classList.toggle('hidden', this.stateError === null || this.loading);
+    const showError = this.stateError !== null && !this.loading;
+    errorBanner?.classList.toggle('hidden', !showError);
+    if (showError && this.stateError !== this.lastAnnouncedStateError) {
+      this.lastAnnouncedStateError = this.stateError;
+      announceAssertive(`Could not load VidDock: ${this.stateError}`);
+    } else if (this.stateError === null) {
+      this.lastAnnouncedStateError = null;
+    }
     this.setFatalErrorSurface(fatal);
     if (fatal) {
       this.renderUnavailableHostStatus();
@@ -699,8 +726,24 @@ export class PopupController {
     }
   }
 
+  private getDetectedStreamCount(): number {
+    const items = this.state?.items || [];
+    if (items.length === 0) return 0;
+    const mediasiteGroups = new Set<string>();
+    let otherCount = 0;
+    for (const item of items) {
+      if (item.source === 'mediasite' && item.groupId) {
+        mediasiteGroups.add(item.groupId);
+      } else {
+        otherCount++;
+      }
+    }
+    return mediasiteGroups.size + otherCount;
+  }
+
   private async rescanMedia(): Promise<void> {
     if (!this.state) return;
+    this.pendingRescanAnnouncement = true;
     try {
       await chrome.runtime.sendMessage({
         type: 'refresh',
@@ -713,7 +756,10 @@ export class PopupController {
         this.stateRefreshTimer = null;
         void this.refreshState();
       }, 300);
-    } catch {}
+    } catch {
+      this.pendingRescanAnnouncement = false;
+      announceAssertive('Failed to rescan page for media.');
+    }
   }
 
   private render(): void {
@@ -1455,6 +1501,7 @@ export class PopupController {
       btnStop.addEventListener('click', async () => {
         btnStop.disabled = true;
         btnStop.textContent = 'Stopping...';
+        announcePolite(`Stopping and saving live recording: ${item.title}.`);
         await chrome.runtime.sendMessage({
           type: 'taskAction',
           taskId: activeLiveTask.id,
@@ -1840,6 +1887,12 @@ export class PopupController {
     const queuedTasks = this.state.tasks.filter((t) => t.state === 'queued');
     const failedTasks = this.state.tasks.filter((t) => t.state === 'failed');
 
+    const statusKey = `${activeTasks.length}:${queuedTasks.length}:${failedTasks.length}`;
+    const statusChanged = this.lastDockStatusKey !== null && statusKey !== this.lastDockStatusKey;
+    const prevFailedCount = this.lastDockFailedCount;
+    this.lastDockStatusKey = statusKey;
+    this.lastDockFailedCount = failedTasks.length;
+
     if (activeTasks.length === 0 && queuedTasks.length === 0 && failedTasks.length === 0) {
       dock.classList.add('hidden');
       const stopBtn = dock.querySelector('.dock-stop-btn') as HTMLButtonElement | null;
@@ -1848,6 +1901,9 @@ export class PopupController {
           (document.getElementById('dock-view-all') as HTMLElement | null)?.focus?.();
         }
         stopBtn.remove();
+      }
+      if (statusChanged) {
+        announcePolite('All active downloads finished.');
       }
       return;
     }
@@ -1876,6 +1932,7 @@ export class PopupController {
         dockStopBtn.addEventListener('click', async () => {
           dockStopBtn!.disabled = true;
           dockStopBtn!.textContent = 'Stopping...';
+          announcePolite(`Stopping and saving live recording: ${activeLiveTask.title}.`);
           await chrome.runtime.sendMessage({
             type: 'taskAction',
             taskId: activeLiveTask.id,
@@ -1973,6 +2030,16 @@ export class PopupController {
       progressTrack?.setAttribute('aria-valuenow', '0');
       progressTrack?.setAttribute('aria-valuetext', 'Queued');
     }
+
+    if (statusChanged) {
+      if (failedTasks.length > prevFailedCount) {
+        announceAssertive(
+          `${failedTasks.length} failed download${failedTasks.length > 1 ? 's' : ''}. Action required.`,
+        );
+      } else if (taskCountEl.textContent) {
+        announcePolite(taskCountEl.textContent);
+      }
+    }
   }
 
   async downloadAll(): Promise<void> {
@@ -2006,16 +2073,26 @@ export class PopupController {
         }
       }
 
+      let queuedCount = 0;
+
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
-          await this.downloadMediasiteGroup(groupId, groupItems);
+          const ok = await this.downloadMediasiteGroup(groupId, groupItems, undefined, false);
+          if (ok) queuedCount++;
         }
       }
 
       for (const item of otherItems) {
         if (targetIds.includes(item.id) && !item.unsupportedReason) {
-          await this.downloadMediaItem(item);
+          const ok = await this.downloadMediaItem(item, undefined, false);
+          if (ok) queuedCount++;
         }
+      }
+
+      if (queuedCount > 0) {
+        announcePolite(
+          queuedCount === 1 ? 'Queued 1 download in VidDock.' : `Queued ${queuedCount} downloads in VidDock.`,
+        );
       }
 
       if (btnDownloadAll) {
@@ -2032,11 +2109,12 @@ export class PopupController {
     } catch (err) {
       this.isDownloadingAll = false;
       this.updateBatchSelectionUI();
+      announceAssertive(`Failed to queue downloads: ${errorMessage(err)}`);
       throw err;
     }
   }
 
-  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<void> {
+  private async downloadMediaItem(item: MediaItem, card?: HTMLElement, announceSuccess = true): Promise<boolean> {
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
@@ -2106,6 +2184,9 @@ export class PopupController {
         if (btnDownload) {
           btnDownload.textContent = item.isLive ? 'Recording Live Stream...' : 'Queued in VidDock';
         }
+        if (announceSuccess) {
+          announcePolite(item.isLive ? `Recording live stream: ${item.title}.` : `Queued ${item.title} in VidDock.`);
+        }
         if (item.isLive && res.data?.taskId && targetCard) {
           const liveTaskId = res.data.taskId;
           if (!targetCard.querySelector('.btn-stop')) {
@@ -2121,6 +2202,7 @@ export class PopupController {
             btnStop.addEventListener('click', async () => {
               btnStop.disabled = true;
               btnStop.textContent = 'Stopping...';
+              announcePolite(`Stopping and saving live recording: ${item.title}.`);
               await chrome.runtime.sendMessage({
                 type: 'taskAction',
                 taskId: liveTaskId,
@@ -2133,22 +2215,33 @@ export class PopupController {
             targetCard.appendChild(btnStop);
           }
         }
+        return true;
       } else {
-        const errorMessage = res?.error || 'Unable to start the download.';
+        const errMsg = res?.error || 'Unable to start the download.';
         if (btnDownload) {
-          btnDownload.textContent = errorMessage;
+          btnDownload.textContent = errMsg;
           btnDownload.disabled = false;
         }
+        announceAssertive(`Failed to start download for ${item.title}: ${errMsg}`);
+        return false;
       }
     } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       if (btnDownload) {
-        btnDownload.textContent = err instanceof Error ? err.message : String(err);
+        btnDownload.textContent = errMsg;
         btnDownload.disabled = false;
       }
+      announceAssertive(`Failed to start download for ${item.title}: ${errMsg}`);
+      return false;
     }
   }
 
-  private async downloadMediasiteGroup(presentationId: string, items: MediaItem[], card?: HTMLElement): Promise<void> {
+  private async downloadMediasiteGroup(
+    presentationId: string,
+    items: MediaItem[],
+    card?: HTMLElement,
+    announceSuccess = true,
+  ): Promise<boolean> {
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
     const targetCard =
       card ||
@@ -2215,17 +2308,27 @@ export class PopupController {
       });
       if (res && res.ok) {
         if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
+        if (announceSuccess) {
+          announcePolite(`Queued ${primaryItem.title || 'Mediasite presentation'} in VidDock.`);
+        }
+        return true;
       } else {
+        const errMsg = res?.error || 'Error starting download';
         if (btnDownload) {
           btnDownload.textContent = 'Error starting download';
           btnDownload.disabled = false;
         }
+        announceAssertive(`Failed to start download for ${primaryItem.title || 'Mediasite presentation'}: ${errMsg}`);
+        return false;
       }
-    } catch {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Download Failed';
       if (btnDownload) {
         btnDownload.textContent = 'Download Failed';
         btnDownload.disabled = false;
       }
+      announceAssertive(`Failed to start download for ${primaryItem.title || 'Mediasite presentation'}: ${errMsg}`);
+      return false;
     }
   }
 }

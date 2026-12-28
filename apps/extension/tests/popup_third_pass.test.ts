@@ -828,7 +828,8 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       expect(page.doc.getElementById('host-status-text')!.textContent).toBe('Offline');
 
       const html = readSource('../src/popup/index.html');
-      expect(html).toMatch(/id="popup-error-banner"[^>]*role="alert"/);
+      expect(html).toContain('id="popup-error-banner"');
+      expect(html).not.toMatch(/id="popup-error-banner"[^>]*role="alert"/);
       expect(html).toContain('id="btn-popup-retry"');
       expect(html).toContain('id="btn-popup-error-dashboard"');
       expect(html).toContain('error-surface-icon');
