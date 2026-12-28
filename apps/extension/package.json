@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@viddock/shared": "*"
+    "@viddock/shared": "*",
+    "hls.js": "^1.7.5"
   }
 }
