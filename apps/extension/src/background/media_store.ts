@@ -1,5 +1,5 @@
 import type { AudioTrack, MediaItem, Quality, SubtitleTrack } from '@viddock/shared';
-import { dedupeKey, routeKey } from '@viddock/shared';
+import { countGroupedMediaItems, dedupeKey, routeKey } from '@viddock/shared';
 import { taskCoordinator } from './task_coordinator.ts';
 
 /** Media item as persisted by the extension. `frameId` is optional for backwards compatibility. */
@@ -548,17 +548,18 @@ export class TabMediaStore {
   async updateTabBadge(tabId: number, activeTasksCount = 0): Promise<void> {
     if (tabId <= 0) return;
     try {
-      const items = await this.getTabMedia(tabId);
-      const count = items.length;
-
       if (activeTasksCount > 0) {
         await chrome.action.setBadgeText({ tabId, text: String(activeTasksCount) });
         await chrome.action.setBadgeBackgroundColor({ tabId, color: '#34C759' }); // Apple system green
-      } else if (count > 0) {
-        await chrome.action.setBadgeText({ tabId, text: String(count) });
-        await chrome.action.setBadgeBackgroundColor({ tabId, color: '#0071E3' }); // Apple system blue
       } else {
-        await chrome.action.setBadgeText({ tabId, text: '' });
+        const items = await this.getTabMedia(tabId);
+        const count = countGroupedMediaItems(items);
+        if (count > 0) {
+          await chrome.action.setBadgeText({ tabId, text: String(count) });
+          await chrome.action.setBadgeBackgroundColor({ tabId, color: '#0071E3' }); // Apple system blue
+        } else {
+          await chrome.action.setBadgeText({ tabId, text: '' });
+        }
       }
     } catch {}
   }

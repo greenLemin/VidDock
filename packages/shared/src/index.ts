@@ -8,5 +8,6 @@ export * from './util.ts';
 export * from './state.ts';
 export * from './describe.ts';
 export * from './mediasite.ts';
+export * from './grouping.ts';
 export * from './protocol.ts';
 export * from './messages.ts';
