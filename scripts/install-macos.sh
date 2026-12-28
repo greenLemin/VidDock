@@ -128,77 +128,7 @@ fi
 echo "[1/4] Native Host Launcher located:"
 echo "      $LAUNCHER_PATH"
 
-# Copy host files to persistent Application Support directory to avoid macOS TCC and quarantine issues
-INSTALL_HOST_DIR="$HOME/Library/Application Support/VidDock/host"
-if [ "$DRY_RUN" = false ]; then
-  mkdir -p "$INSTALL_HOST_DIR"
-  cp -f "$HOST_DIR/viddock-host-launcher.sh" "$INSTALL_HOST_DIR/"
-  cp -f "$HOST_DIR/viddock-host.mjs" "$INSTALL_HOST_DIR/"
-  if [ -f "$HOST_DIR/package.json" ]; then
-    cp -f "$HOST_DIR/package.json" "$INSTALL_HOST_DIR/"
-  fi
-  chmod +x "$INSTALL_HOST_DIR/viddock-host-launcher.sh" "$INSTALL_HOST_DIR/viddock-host.mjs"
-  xattr -c "$INSTALL_HOST_DIR"/* 2>/dev/null || true
-  LAUNCHER_PATH="$INSTALL_HOST_DIR/viddock-host-launcher.sh"
-  HOST_DIR="$INSTALL_HOST_DIR"
-fi
-
-# 2. Resolve Extension ID
-DETECTED_ID=""
-
-if [ "$EXTENSION_ID_SPECIFIED" = true ]; then
-  if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
-    echo "Error: Extension ID '$EXTENSION_ID' is invalid. Must be exactly 32 lowercase letters matching [a-p]." >&2
-    exit 1
-  fi
-  TARGET_EXTENSION_ID="$EXTENSION_ID"
-  echo "[2/4] Using specified Extension ID: $TARGET_EXTENSION_ID"
-else
-  # Attempt auto-detection from all supported Chromium browser preference files
-  PREF_DIRS=(
-    "$HOME/Library/Application Support/Google/Chrome"
-    "$HOME/Library/Application Support/Google/Chrome Canary"
-    "$HOME/Library/Application Support/Chromium"
-    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
-    "$HOME/Library/Application Support/Microsoft Edge"
-    "$HOME/Library/Application Support/Vivaldi"
-    "$HOME/Library/Application Support/Arc/User Data"
-  )
-  for pdir in "${PREF_DIRS[@]}"; do
-    if [ -d "$pdir" ]; then
-      DETECTED_ID=$(find "$pdir" -maxdepth 3 \( -name "Preferences" -o -name "Secure Preferences" \) -type f 2>/dev/null | xargs grep -Eroh '"[a-p]{32}":\{[^}]*"name":\s*"VidDock"' 2>/dev/null | grep -Eo '[a-p]{32}' | head -n 1 || true)
-      if [ -n "$DETECTED_ID" ] && [[ "$DETECTED_ID" =~ ^[a-p]{32}$ ]]; then
-        break
-      else
-        DETECTED_ID=""
-      fi
-    fi
-  done
-
-  if [ -n "$DETECTED_ID" ] && [[ "$DETECTED_ID" =~ ^[a-p]{32}$ ]]; then
-    TARGET_EXTENSION_ID="$DETECTED_ID"
-    echo "[2/4] Auto-detected installed VidDock Extension ID: $TARGET_EXTENSION_ID"
-  elif [ -t 0 ]; then
-    echo "[2/4] No Extension ID provided or auto-detected in browser profiles."
-    read -r -p "      Enter your 32-character Chrome Extension ID: " TARGET_EXTENSION_ID
-    if [[ ! "$TARGET_EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
-      echo "Error: Invalid Extension ID format. Must be exactly 32 lowercase letters matching [a-p]." >&2
-      exit 1
-    fi
-  elif [ "$DRY_RUN" = true ]; then
-    TARGET_EXTENSION_ID="pknljchblnkgfmfcfdfkddedjofmjbkj"
-    echo "[2/4] [DRY-RUN] No Extension ID provided or auto-detected. Using simulation ID: $TARGET_EXTENSION_ID"
-  else
-    echo "Error: Extension ID was not provided and could not be auto-detected." >&2
-    echo "Please provide your 32-character Extension ID as an argument:" >&2
-    echo "  ./scripts/install-macos.sh <EXTENSION_ID>" >&2
-    exit 1
-  fi
-fi
-
-# 3. Verify runtime dependencies (Node.js and FFmpeg)
-echo "[3/4] Verifying system runtime and dependencies..."
-
+# Build runtime search path and validate Node.js before invoking JSON detection helper
 EXTRA_SEARCH_PATHS=(
   "$HOME/Library/Application Support/VidDock/bin"
   "/opt/homebrew/bin"
@@ -230,20 +160,126 @@ else
   NODE_BIN=$(PATH="$SEARCH_PATH" which node 2>/dev/null || true)
 fi
 
-if [ -n "$NODE_BIN" ]; then
-  NODE_VER=$("$NODE_BIN" -v 2>/dev/null || echo "unknown")
-  NODE_MAJOR=$(echo "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')
-  if [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
-    echo "      [✓] Node.js: $NODE_BIN ($NODE_VER)"
-  else
-    echo "      [!] Warning: Node.js version is $NODE_VER (< 20). VidDock requires Node.js >= 20." >&2
+# 2. Resolve Extension ID
+TARGET_EXTENSION_ID=""
+
+if [ "$EXTENSION_ID_SPECIFIED" = true ]; then
+  if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
+    echo "Error: Extension ID '$EXTENSION_ID' is invalid. Must be exactly 32 lowercase letters matching [a-p]." >&2
+    exit 1
   fi
-else
+  TARGET_EXTENSION_ID="$EXTENSION_ID"
+  echo "[2/4] Using specified Extension ID: $TARGET_EXTENSION_ID"
+fi
+
+if [ -z "$NODE_BIN" ]; then
   echo "      [✗] Error: Node.js (>=20) runtime not found. Install via: brew install node" >&2
   exit 1
 fi
 
-FFMPEG_BIN=$(PATH="$SEARCH_PATH" which ffmpeg 2>/dev/null || true)
+if [ "$EXTENSION_ID_SPECIFIED" = false ]; then
+  DETECT_HELPER="$SCRIPT_DIR/lib/detect-extension-id.mjs"
+  if [ ! -f "$DETECT_HELPER" ]; then
+    echo "Error: Extension ID detection helper not found at $DETECT_HELPER" >&2
+    exit 1
+  fi
+
+  MATCH_IDS=()
+  MATCH_BROWSERS=()
+  MATCH_PATHS=()
+
+  while IFS=$'\t' read -r m_id m_browser m_ext_path _m_pref_path; do
+    if [ -n "$m_id" ] && [[ "$m_id" =~ ^[a-p]{32}$ ]]; then
+      MATCH_IDS+=("$m_id")
+      MATCH_BROWSERS+=("$m_browser")
+      MATCH_PATHS+=("$m_ext_path")
+    fi
+  done < <("$NODE_BIN" "$DETECT_HELPER" --platform darwin --format tsv 2>/dev/null || true)
+
+  MATCH_COUNT=${#MATCH_IDS[@]}
+
+  if [ "$MATCH_COUNT" -eq 1 ]; then
+    echo "[2/4] Auto-detected VidDock extension:"
+    echo "      ID:      ${MATCH_IDS[0]}"
+    echo "      Browser: ${MATCH_BROWSERS[0]}"
+    echo "      Path:    ${MATCH_PATHS[0]}"
+    if [ -t 0 ]; then
+      read -r -p "      Register this Extension ID? [y/N]: " CONFIRM_ID
+      case "$CONFIRM_ID" in
+        y|Y|yes|YES)
+          TARGET_EXTENSION_ID="${MATCH_IDS[0]}"
+          ;;
+        *)
+          echo "Installation cancelled. Pass --extension-id <ID> to specify an Extension ID explicitly." >&2
+          exit 1
+          ;;
+      esac
+    elif [ "$DRY_RUN" = true ]; then
+      TARGET_EXTENSION_ID="${MATCH_IDS[0]}"
+      echo "      [DRY-RUN] Auto-detected Extension ID would require confirmation (or --extension-id $TARGET_EXTENSION_ID)."
+    else
+      echo "Error: Refusing to accept unconfirmed auto-detected Extension ID in non-interactive mode." >&2
+      echo "Please re-run with an explicit Extension ID:" >&2
+      echo "  ./scripts/install-macos.sh --extension-id ${MATCH_IDS[0]}" >&2
+      exit 1
+    fi
+  elif [ "$MATCH_COUNT" -gt 1 ]; then
+    echo "[2/4] Multiple VidDock extensions detected across browser profiles:"
+    for i in "${!MATCH_IDS[@]}"; do
+      idx=$((i + 1))
+      echo "      [$idx] ${MATCH_IDS[$i]} (${MATCH_BROWSERS[$i]}) - ${MATCH_PATHS[$i]}"
+    done
+    if [ -t 0 ]; then
+      read -r -p "      Select an extension number [1-$MATCH_COUNT] (or press Enter to cancel): " SELECTED_INDEX
+      if [[ "$SELECTED_INDEX" =~ ^[0-9]+$ ]] && [ "$SELECTED_INDEX" -ge 1 ] && [ "$SELECTED_INDEX" -le "$MATCH_COUNT" ]; then
+        TARGET_EXTENSION_ID="${MATCH_IDS[$((SELECTED_INDEX - 1))]}"
+      else
+        echo "Installation cancelled. Re-run with --extension-id <ID> to specify an Extension ID explicitly." >&2
+        exit 1
+      fi
+    else
+      echo "Error: Multiple matching VidDock Extension IDs were found. Refusing silent selection." >&2
+      echo "Please re-run with an explicit Extension ID:" >&2
+      echo "  ./scripts/install-macos.sh --extension-id <EXTENSION_ID>" >&2
+      exit 1
+    fi
+  elif [ -t 0 ]; then
+    echo "[2/4] No Extension ID provided or auto-detected in browser profiles."
+    read -r -p "      Enter your 32-character Chrome Extension ID: " TARGET_EXTENSION_ID
+    if [[ ! "$TARGET_EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
+      echo "Error: Invalid Extension ID format. Must be exactly 32 lowercase letters matching [a-p]." >&2
+      exit 1
+    fi
+  elif [ "$DRY_RUN" = true ]; then
+    TARGET_EXTENSION_ID="pknljchblnkgfmfcfdfkddedjofmjbkj"
+    echo "[2/4] [DRY-RUN] No Extension ID provided or auto-detected. Using simulation ID: $TARGET_EXTENSION_ID"
+  else
+    echo "Error: Extension ID was not provided and could not be auto-detected." >&2
+    echo "Please provide your 32-character Extension ID as an argument:" >&2
+    echo "  ./scripts/install-macos.sh --extension-id <EXTENSION_ID>" >&2
+    exit 1
+  fi
+fi
+
+# 3. Verify runtime dependencies (Node.js and FFmpeg)
+echo "[3/4] Verifying system runtime and dependencies..."
+
+NODE_VER=$("$NODE_BIN" -v 2>/dev/null || echo "unknown")
+NODE_MAJOR=$(echo "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')
+if [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
+  echo "      [✓] Node.js: $NODE_BIN ($NODE_VER)"
+else
+  echo "      [!] Warning: Node.js version is $NODE_VER (< 20). VidDock requires Node.js >= 20." >&2
+fi
+
+if [ "${VIDDOCK_MOCK_NO_FFMPEG:-0}" = "1" ]; then
+  FFMPEG_BIN=""
+  FFPROBE_BIN=""
+else
+  FFMPEG_BIN=$(PATH="$SEARCH_PATH" which ffmpeg 2>/dev/null || true)
+  FFPROBE_BIN=$(PATH="$SEARCH_PATH" which ffprobe 2>/dev/null || true)
+fi
+
 if [ -n "$FFMPEG_BIN" ]; then
   FFMPEG_VER=$("$FFMPEG_BIN" -version 2>/dev/null | head -n 1 || echo "unknown")
   echo "      [✓] FFmpeg:  $FFMPEG_BIN ($FFMPEG_VER)"
@@ -253,44 +289,23 @@ if [ -n "$FFMPEG_BIN" ]; then
 else
   echo "      [!] Note: FFmpeg not detected."
   if [ "$DRY_RUN" = true ]; then
-    echo "      [DRY-RUN] FFmpeg status: missing (would auto-install via Homebrew or static build)"
-  else
-    if command -v brew >/dev/null 2>&1; then
-      echo "      [>] Auto-installing FFmpeg via Homebrew..."
-      brew install ffmpeg || true
-      FFMPEG_BIN=$(PATH="$SEARCH_PATH" which ffmpeg 2>/dev/null || true)
-    fi
-    if [ -z "$FFMPEG_BIN" ]; then
-      APP_SUPPORT_BIN="$HOME/Library/Application Support/VidDock/bin"
-      mkdir -p "$APP_SUPPORT_BIN"
-      echo "      [>] Installing static FFmpeg to $APP_SUPPORT_BIN..."
-      TMP_DL="$(mktemp -d /tmp/viddock-ffmpeg.XXXXXX 2>/dev/null || mktemp -d)"
-      if curl -fsSL -m 30 "https://evermeet.cx/ffmpeg/getrelease/zip" -o "$TMP_DL/ffmpeg.zip" 2>/dev/null; then
-        unzip -q -o "$TMP_DL/ffmpeg.zip" -d "$TMP_DL" 2>/dev/null || true
-        if [ -f "$TMP_DL/ffmpeg" ]; then
-          mv -f "$TMP_DL/ffmpeg" "$APP_SUPPORT_BIN/ffmpeg"
-          chmod +x "$APP_SUPPORT_BIN/ffmpeg"
-          echo "      [✓] Static FFmpeg installed to $APP_SUPPORT_BIN/ffmpeg"
-          FFMPEG_BIN="$APP_SUPPORT_BIN/ffmpeg"
-        fi
-      fi
-      rm -rf "$TMP_DL"
-      if [ -z "$FFMPEG_BIN" ]; then
-        echo "      [!] Note: Could not auto-install FFmpeg. Stream remuxing requires FFmpeg: brew install ffmpeg"
-      fi
-    fi
+    echo "      [DRY-RUN] FFmpeg status: missing (manual install required: brew install ffmpeg)"
   fi
 fi
 
-FFPROBE_BIN=$(PATH="$SEARCH_PATH" which ffprobe 2>/dev/null || true)
 if [ -n "$FFPROBE_BIN" ]; then
   FFPROBE_VER=$("$FFPROBE_BIN" -version 2>/dev/null | head -n 1 || echo "unknown")
   echo "      [✓] FFprobe: $FFPROBE_BIN ($FFPROBE_VER)"
+else
+  echo "      [!] Note: FFprobe not detected."
 fi
 
-if [ "$DRY_RUN" = false ]; then
-  "$NODE_BIN" -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({node:process.argv[2],ffmpeg:process.argv[3]||null,ffprobe:process.argv[4]||null}, null, 2)+"\n")' \
-    "$INSTALL_HOST_DIR/host.json" "$NODE_BIN" "$FFMPEG_BIN" "$FFPROBE_BIN"
+if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
+  echo "      [!] Manual installation required for stream probing and remuxing:"
+  echo "          brew install ffmpeg"
+  echo "          Or place verified ffmpeg/ffprobe binaries in:"
+  echo "          ~/Library/Application Support/VidDock/bin"
+  echo "      [!] Continuing host registration without downloading external binaries."
 fi
 
 # Live handshake probe test
@@ -317,6 +332,23 @@ if [ -n "$NODE_BIN" ] && [ -f "$LAUNCHER_PATH" ]; then
   if [[ "$PROBE_RESULT" == *"PROBE_OK"* ]]; then
     echo "      [✓] Live stdio host handshake probe succeeded."
   fi
+fi
+
+# Copy host files to persistent Application Support directory to avoid macOS TCC and quarantine issues
+INSTALL_HOST_DIR="$HOME/Library/Application Support/VidDock/host"
+if [ "$DRY_RUN" = false ]; then
+  mkdir -p "$INSTALL_HOST_DIR"
+  cp -f "$HOST_DIR/viddock-host-launcher.sh" "$INSTALL_HOST_DIR/"
+  cp -f "$HOST_DIR/viddock-host.mjs" "$INSTALL_HOST_DIR/"
+  if [ -f "$HOST_DIR/package.json" ]; then
+    cp -f "$HOST_DIR/package.json" "$INSTALL_HOST_DIR/"
+  fi
+  chmod +x "$INSTALL_HOST_DIR/viddock-host-launcher.sh" "$INSTALL_HOST_DIR/viddock-host.mjs"
+  xattr -c "$INSTALL_HOST_DIR"/* 2>/dev/null || true
+  LAUNCHER_PATH="$INSTALL_HOST_DIR/viddock-host-launcher.sh"
+  HOST_DIR="$INSTALL_HOST_DIR"
+  "$NODE_BIN" -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({node:process.argv[2],ffmpeg:process.argv[3]||null,ffprobe:process.argv[4]||null}, null, 2)+"\n")' \
+    "$INSTALL_HOST_DIR/host.json" "$NODE_BIN" "$FFMPEG_BIN" "$FFPROBE_BIN"
 fi
 
 # 4. Target NativeMessagingHosts directories

@@ -8,7 +8,9 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { detectVidDockExtensions, EXTENSION_ID_REGEX } from './lib/detect-extension-id.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -161,72 +163,102 @@ function findExecutable(name) {
 }
 
 // 3. Resolve Extension ID
-const ID_REGEX = /^[a-p]{32}$/;
-let targetExtensionId = extensionId;
-
-if (!targetExtensionId) {
-  // Attempt auto-detection in user preferences
-  const prefDirs = [];
-  if (isWin) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    prefDirs.push(
-      path.join(localAppData, 'Google', 'Chrome', 'User Data'),
-      path.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
-      path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
-    );
-  } else if (process.platform === 'darwin') {
-    const appSupport = path.join(os.homedir(), 'Library', 'Application Support');
-    prefDirs.push(
-      path.join(appSupport, 'Google', 'Chrome'),
-      path.join(appSupport, 'Google', 'Chrome Canary'),
-      path.join(appSupport, 'Chromium'),
-      path.join(appSupport, 'BraveSoftware', 'Brave-Browser'),
-      path.join(appSupport, 'Microsoft Edge'),
-    );
-  } else {
-    const config = path.join(os.homedir(), '.config');
-    prefDirs.push(path.join(config, 'google-chrome'), path.join(config, 'chromium'));
-  }
-
-  for (const pDir of prefDirs) {
-    if (!fs.existsSync(pDir)) continue;
-    try {
-      const entries = fs.readdirSync(pDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const prefFile = path.join(pDir, entry.name, 'Preferences');
-        if (fs.existsSync(prefFile)) {
-          const content = fs.readFileSync(prefFile, 'utf8');
-          const match = content.match(/"([a-p]{32})":\{[^}]*"name":\s*"VidDock"/);
-          if (match && match[1]) {
-            targetExtensionId = match[1];
-            break;
-          }
-        }
-      }
-      if (targetExtensionId) break;
-    } catch {}
+async function promptLine(question) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
   }
 }
 
-if (!targetExtensionId) {
-  if (dryRun) {
-    targetExtensionId = 'pknljchblnkgfmfcfdfkddedjofmjbkj';
-    console.log(`[2/4] [DRY-RUN] Using simulation Extension ID: ${targetExtensionId}`);
-  } else {
-    console.error('Error: Extension ID was not provided and could not be auto-detected.');
-    console.error('Please provide your 32-character Extension ID as an argument:');
-    console.error('  node scripts/install-host.mjs <EXTENSION_ID>');
-    process.exit(1);
-  }
-} else {
-  if (!ID_REGEX.test(targetExtensionId)) {
+let targetExtensionId = extensionId;
+
+if (targetExtensionId) {
+  if (!EXTENSION_ID_REGEX.test(targetExtensionId)) {
     console.error(
       `Error: Extension ID '${targetExtensionId}' is invalid. Must be exactly 32 lowercase letters matching [a-p].`,
     );
     process.exit(1);
   }
-  console.log(`[2/4] Target Extension ID: ${targetExtensionId}`);
+  console.log(`[2/4] Using specified Extension ID: ${targetExtensionId}`);
+} else {
+  const matches = detectVidDockExtensions();
+  const isInteractive = Boolean(process.stdin.isTTY);
+
+  if (matches.length === 1) {
+    const match = matches[0];
+    console.log('[2/4] Auto-detected VidDock extension:');
+    console.log(`      ID:      ${match.id}`);
+    console.log(`      Browser: ${match.browser}`);
+    console.log(`      Path:    ${match.extensionPath}`);
+
+    if (isInteractive) {
+      const answer = await promptLine('      Register this Extension ID? [y/N]: ');
+      if (/^(y|yes)$/i.test(answer)) {
+        targetExtensionId = match.id;
+      } else {
+        console.error('Installation cancelled. Pass --extension-id <ID> to specify an Extension ID explicitly.');
+        process.exit(1);
+      }
+    } else if (dryRun) {
+      targetExtensionId = match.id;
+      console.log(
+        `      [DRY-RUN] Auto-detected Extension ID would require confirmation (or --extension-id ${match.id}).`,
+      );
+    } else {
+      console.error('Error: Refusing to accept unconfirmed auto-detected Extension ID in non-interactive mode.');
+      console.error('Please re-run with an explicit Extension ID:');
+      console.error(`  node scripts/install-host.mjs --extension-id ${match.id}`);
+      process.exit(1);
+    }
+  } else if (matches.length > 1) {
+    console.log('[2/4] Multiple VidDock extensions detected across browser profiles:');
+    matches.forEach((m, index) => {
+      console.log(`      [${index + 1}] ${m.id} (${m.browser}) - ${m.extensionPath}`);
+    });
+
+    if (isInteractive) {
+      const choice = await promptLine(
+        `      Select an extension number [1-${matches.length}] (or press Enter to cancel): `,
+      );
+      const idx = Number.parseInt(choice, 10);
+      if (/^\d+$/.test(choice) && idx >= 1 && idx <= matches.length) {
+        targetExtensionId = matches[idx - 1].id;
+      } else {
+        console.error('Installation cancelled. Re-run with --extension-id <ID> to specify an Extension ID explicitly.');
+        process.exit(1);
+      }
+    } else {
+      console.error('Error: Multiple matching VidDock Extension IDs were found. Refusing silent selection.');
+      console.error('Please re-run with an explicit Extension ID:');
+      console.error('  node scripts/install-host.mjs --extension-id <EXTENSION_ID>');
+      process.exit(1);
+    }
+  } else if (isInteractive) {
+    console.log('[2/4] No Extension ID provided or auto-detected in browser profiles.');
+    const entered = await promptLine('      Enter your 32-character Chrome Extension ID: ');
+    if (!EXTENSION_ID_REGEX.test(entered)) {
+      console.error('Error: Invalid Extension ID format. Must be exactly 32 lowercase letters matching [a-p].');
+      process.exit(1);
+    }
+    targetExtensionId = entered;
+  } else if (dryRun) {
+    targetExtensionId = 'pknljchblnkgfmfcfdfkddedjofmjbkj';
+    console.log(`[2/4] [DRY-RUN] No Extension ID provided or auto-detected. Using simulation ID: ${targetExtensionId}`);
+  } else {
+    console.error('Error: Extension ID was not provided and could not be auto-detected.');
+    console.error('Please provide your 32-character Extension ID as an argument:');
+    console.error('  node scripts/install-host.mjs --extension-id <EXTENSION_ID>');
+    process.exit(1);
+  }
+}
+
+if (!EXTENSION_ID_REGEX.test(targetExtensionId)) {
+  console.error(
+    `Error: Target Extension ID '${targetExtensionId}' is invalid. Must be exactly 32 lowercase letters matching [a-p].`,
+  );
+  process.exit(1);
 }
 
 // 4. Verify system runtime dependencies
@@ -327,8 +359,8 @@ if (!dryRun) {
   installedLauncherPath = path.join(installHostDir, launcherFileName);
   const hostConfig = {
     node: process.execPath,
-    ffmpeg: findExecutable('ffmpeg'),
-    ffprobe: findExecutable('ffprobe'),
+    ffmpeg: findExecutable('ffmpeg') ?? null,
+    ffprobe: findExecutable('ffprobe') ?? null,
   };
   fs.writeFileSync(path.join(installHostDir, 'host.json'), JSON.stringify(hostConfig, null, 2) + '\n', 'utf8');
 }
