@@ -185,24 +185,45 @@ describe('packages/native-host: plans.ts', () => {
         ctx,
       );
       expect(videoPlan.originalExt).toBe('mp4');
+      expect(path.basename(videoPlan.streams[0]!.file)).toBe('direct.mp4');
       expect(videoPlan.streams.length).toBe(1);
       expect(videoPlan.streams[0]!.kind).toBe('muxed');
       expect(videoPlan.streams[0]!.direct).toBe(true);
 
-      // 2. Direct MP3 audio
+      // 2. Direct WebM video
+      const webmPlan = await planTrack(
+        { type: 'direct', url: 'https://example.com/clip.webm?token=abc', label: 'WebM Video' },
+        ctx,
+      );
+      expect(webmPlan.originalExt).toBe('webm');
+      expect(path.basename(webmPlan.streams[0]!.file)).toBe('direct.webm');
+      expect(webmPlan.streams[0]!.kind).toBe('muxed');
+
+      // 3. Direct MP3 audio
       const audioPlan = await planTrack(
         { type: 'direct', url: 'https://example.com/audio.mp3', label: 'Microphone' },
         ctx,
       );
       expect(audioPlan.originalExt).toBe('mp3');
+      expect(path.basename(audioPlan.streams[0]!.file)).toBe('direct.mp3');
       expect(audioPlan.streams[0]!.kind).toBe('audio');
 
-      // 3. Fallback for unknown extension
-      const fallbackPlan = await planTrack(
-        { type: 'direct', url: 'https://example.com/stream?query=1', label: 'Stream' },
+      // 4. Extensionless URL omits originalExt and uses direct.bin so ffprobe detects the real container
+      const extensionlessPlan = await planTrack(
+        { type: 'direct', url: 'https://example.com/stream?id=42', label: 'Stream' },
         ctx,
       );
-      expect(fallbackPlan.originalExt).toBe('mp4');
+      expect(extensionlessPlan.originalExt).toBeUndefined();
+      expect(path.basename(extensionlessPlan.streams[0]!.file)).toBe('direct.bin');
+      expect(extensionlessPlan.streams[0]!.parts[0]!.dest).toBe(extensionlessPlan.streams[0]!.file);
+
+      // 5. Unrecognized extension also omits originalExt and uses direct.bin
+      const unrecognizedExtPlan = await planTrack(
+        { type: 'direct', url: 'https://example.com/download.php?query=1', label: 'Dynamic Stream' },
+        ctx,
+      );
+      expect(unrecognizedExtPlan.originalExt).toBeUndefined();
+      expect(path.basename(unrecognizedExtPlan.streams[0]!.file)).toBe('direct.bin');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

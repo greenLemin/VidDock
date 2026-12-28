@@ -524,16 +524,16 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
 }
 
 async function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanContext): Promise<TrackPlan> {
-  const ext = mediaTypeExt(track.url, 'mp4');
-  const safeExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : 'mp4';
-  const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
+  const ext = mediaTypeExt(track.url, '');
+  const recognizedExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : undefined;
+  const isAudioExt = recognizedExt !== undefined && /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(recognizedExt);
   const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
   await fs.promises.mkdir(dir, { recursive: true });
-  const file = path.join(dir, `direct.${safeExt}`);
+  const file = path.join(dir, `direct.${recognizedExt ?? 'bin'}`);
   return {
     label: track.label,
-    originalExt: safeExt,
+    originalExt: recognizedExt,
     streams: [
       {
         id: 'main',
