@@ -68,6 +68,50 @@ export function deriveHlsFromSmooth(url: string): string {
   return `${base}(format=m3u8-aapl)`;
 }
 
+const DUAL_STREAM_SLIDE_RE = /slide|screen|presentation|content|secondary|type\s*1/i;
+const DUAL_STREAM_CAMERA_RE = /camera|presenter|primary|type\s*0/i;
+
+/**
+ * Score a dual-stream video candidate to distinguish slides/screen (+100) from camera/presenter (-100).
+ * Candidates matching both or neither score 0.
+ */
+export function scoreDualStreamCandidate(text: string): number {
+  let score = 0;
+  if (DUAL_STREAM_SLIDE_RE.test(text)) score += 100;
+  if (DUAL_STREAM_CAMERA_RE.test(text)) score -= 100;
+  return score;
+}
+
+/**
+ * Order dual-stream video candidates according to the requested layout without mutating the input array.
+ * - `pip` (2+ items): descending by slide score so slides/screen are first (main canvas) and camera is inset.
+ * - `side-by-side` (3+ items): camera (lowest score) first, slides (highest score) second, remaining items after.
+ * - `side-by-side` (2 items) and all other layouts: preserve input order.
+ */
+export function orderDualStreamItems<T>(
+  items: readonly T[],
+  layout: DualStreamLayout | undefined,
+  getText: (item: T) => string,
+): T[] {
+  if (items.length < 2) return [...items];
+
+  if (layout === 'pip') {
+    return [...items].sort((a, b) => scoreDualStreamCandidate(getText(b)) - scoreDualStreamCandidate(getText(a)));
+  }
+
+  if (layout === 'side-by-side' && items.length > 2) {
+    const sorted = [...items].sort(
+      (a, b) => scoreDualStreamCandidate(getText(b)) - scoreDualStreamCandidate(getText(a)),
+    );
+    const slidesItem = sorted[0]!;
+    const cameraItem = sorted[sorted.length - 1]!;
+    const rest = sorted.slice(1, -1);
+    return [cameraItem, slidesItem, ...rest];
+  }
+
+  return [...items];
+}
+
 function streamLabel(index: number, total: number, streamType: number | undefined, slides: boolean): string {
   if (slides) return 'Slides';
   if (total <= 1) return 'Presentation video';

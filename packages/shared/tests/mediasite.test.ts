@@ -4,7 +4,9 @@ import {
   isMediasiteUrl,
   kindFromMime,
   mediasitePresentationId,
+  orderDualStreamItems,
   parsePlayerOptions,
+  scoreDualStreamCandidate,
 } from '../src/mediasite.ts';
 
 describe('mediasite url helpers', () => {
@@ -344,5 +346,85 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     const audioStream = res?.streams.find((s) => s.streamType === 2);
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
+  });
+});
+
+describe('dual-stream scoring and ordering', () => {
+  it('scores slide/screen candidates +100, camera/presenter candidates -100, and mixed/neutral 0', () => {
+    expect(scoreDualStreamCandidate('Slides')).toBe(100);
+    expect(scoreDualStreamCandidate('Screen share')).toBe(100);
+    expect(scoreDualStreamCandidate('Presentation content')).toBe(100);
+    expect(scoreDualStreamCandidate('Secondary video (type 1)')).toBe(100);
+    expect(scoreDualStreamCandidate('stream_type1.mp4')).toBe(100);
+
+    expect(scoreDualStreamCandidate('Camera')).toBe(-100);
+    expect(scoreDualStreamCandidate('Presenter feed')).toBe(-100);
+    expect(scoreDualStreamCandidate('Primary video')).toBe(-100);
+    expect(scoreDualStreamCandidate('video type 0')).toBe(-100);
+
+    expect(scoreDualStreamCandidate('Primary video (stream 2, type 1)')).toBe(0);
+    expect(scoreDualStreamCandidate('Secondary video (stream 2, type 0)')).toBe(0);
+    expect(scoreDualStreamCandidate('generic_stream.mp4')).toBe(0);
+  });
+
+  it('orders 2-stream pip with slides first and preserves ties', () => {
+    const camFirst = [
+      { id: 'cam', text: 'Primary video camera' },
+      { id: 'slides', text: 'Secondary video slides' },
+    ];
+    const ordered = orderDualStreamItems(camFirst, 'pip', (x) => x.text);
+    expect(ordered.map((x) => x.id)).toEqual(['slides', 'cam']);
+    // Input array must not be mutated
+    expect(camFirst.map((x) => x.id)).toEqual(['cam', 'slides']);
+
+    const tied = [
+      { id: 'a', text: 'stream A' },
+      { id: 'b', text: 'stream B' },
+    ];
+    expect(orderDualStreamItems(tied, 'pip', (x) => x.text).map((x) => x.id)).toEqual(['a', 'b']);
+  });
+
+  it('orders 3+ streams in pip descending by score', () => {
+    const items = [
+      { id: 'cam', text: 'Primary video' },
+      { id: 'neutral', text: 'Secondary video (stream 2, type 0)' },
+      { id: 'slides', text: 'Secondary video (stream 3, type 1)' },
+    ];
+    const ordered = orderDualStreamItems(items, 'pip', (x) => x.text);
+    expect(ordered.map((x) => x.id)).toEqual(['slides', 'neutral', 'cam']);
+  });
+
+  it('preserves 2-stream side-by-side order and places camera then slides for 3+ streams', () => {
+    const twoItems = [
+      { id: 'slides', text: 'Presentation slides' },
+      { id: 'cam', text: 'Presenter camera' },
+    ];
+    expect(orderDualStreamItems(twoItems, 'side-by-side', (x) => x.text).map((x) => x.id)).toEqual(['slides', 'cam']);
+
+    const threeItems = [
+      { id: 'cam1', text: 'Primary video (Camera 1)' },
+      { id: 'cam2', text: 'Secondary video (stream 2, type 0)' },
+      { id: 'slides', text: 'Secondary video (stream 3, type 1 - Presentation Slides)' },
+    ];
+    expect(orderDualStreamItems(threeItems, 'side-by-side', (x) => x.text).map((x) => x.id)).toEqual([
+      'cam1',
+      'slides',
+      'cam2',
+    ]);
+  });
+
+  it('returns a shallow copy unchanged for single items and non-composite layouts', () => {
+    const single = [{ id: 'only', text: 'Camera' }];
+    const singleResult = orderDualStreamItems(single, 'pip', (x) => x.text);
+    expect(singleResult).toEqual(single);
+    expect(singleResult).not.toBe(single);
+
+    const pair = [
+      { id: 'cam', text: 'Camera' },
+      { id: 'slides', text: 'Slides' },
+    ];
+    expect(orderDualStreamItems(pair, 'multi-track', (x) => x.text).map((x) => x.id)).toEqual(['cam', 'slides']);
+    expect(orderDualStreamItems(pair, 'separate', (x) => x.text).map((x) => x.id)).toEqual(['cam', 'slides']);
+    expect(orderDualStreamItems(pair, undefined, (x) => x.text).map((x) => x.id)).toEqual(['cam', 'slides']);
   });
 });
