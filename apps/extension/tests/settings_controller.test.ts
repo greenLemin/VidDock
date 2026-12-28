@@ -140,6 +140,8 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'pref-min-direct-bytes',
       'error-pref-min-direct-bytes',
       'pref-subtitle-mode',
+      'pref-subtitle-languages',
+      'pref-subtitle-export-format',
       'pref-output-dir',
       'pref-direct-chrome',
       'pref-notifications',
@@ -635,5 +637,66 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('saves, normalizes, and reloads preferredSubtitleLanguages and subtitleExportFormat', async () => {
+    let persistedSettings: Settings = {
+      ...DEFAULT_SETTINGS,
+      preferredSubtitleLanguages: ['EN_US', 'es', 'en-us'],
+      subtitleExportFormat: 'srt',
+    };
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const m = msg as { type?: string; settings?: Partial<Settings> };
+      if (m.type === 'nativeStatus')
+        return { ok: true, data: { connected: true, ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' } };
+      if (m.type === 'getSettings') return { ok: true, data: { ...persistedSettings } };
+      if (m.type === 'setSettings') {
+        persistedSettings = { ...persistedSettings, ...(m.settings ?? {}) };
+        return { ok: true, data: { ...persistedSettings } };
+      }
+      if (m.type === 'cacheInfo') return { ok: true, data: { bytes: 0 } };
+      return { ok: true };
+    });
+
+    const controller = new SettingsController();
+    await controller.init();
+
+    const langsInput = elements.get('pref-subtitle-languages')!;
+    const formatSelect = elements.get('pref-subtitle-export-format')!;
+
+    // Reloaded settings are normalized in the form
+    expect(langsInput.value).toBe('en-us, es');
+    expect(formatSelect.value).toBe('srt');
+
+    // Update languages with mixed case, underscores, whitespace, and duplicates
+    langsInput.value = ' JA , en_GB , ja , fr ';
+    langsInput.dispatchEvent({ type: 'change' });
+
+    await vi.waitFor(() => {
+      expect(persistedSettings.preferredSubtitleLanguages).toEqual(['ja', 'en-gb', 'fr']);
+    });
+    expect(langsInput.value).toBe('ja, en-gb, fr');
+
+    // Switch export format back to vtt
+    formatSelect.value = 'vtt';
+    formatSelect.dispatchEvent({ type: 'change' });
+
+    await vi.waitFor(() => {
+      expect(persistedSettings.subtitleExportFormat).toBe('vtt');
+    });
+
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'setSettings',
+        settings: { preferredSubtitleLanguages: ['ja', 'en-gb', 'fr'] },
+      }),
+    );
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'setSettings',
+        settings: { subtitleExportFormat: 'vtt' },
+      }),
+    );
   });
 });

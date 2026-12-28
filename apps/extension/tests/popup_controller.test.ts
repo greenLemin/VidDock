@@ -1155,4 +1155,155 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('preselects the first matching preferred subtitle language for single items and Mediasite groups with clean fallback', () => {
+    const subs = [
+      { id: 'fr', label: 'French', language: 'fr', url: 'https://example.com/fr.vtt', format: 'vtt' as const },
+      {
+        id: 'en-us',
+        label: 'English (US)',
+        language: 'en-US',
+        url: 'https://example.com/en.vtt',
+        format: 'vtt' as const,
+      },
+      { id: 'es', label: 'Spanish', language: 'es', url: 'https://example.com/es.vtt', format: 'vtt' as const },
+    ];
+
+    expect(defaultSubtitleSelection('separate', subs, ['ja', 'en', 'es'])).toBe('en-us');
+    expect(defaultSubtitleSelection('embed', subs, ['de', 'pt'])).toBe('all');
+    expect(defaultSubtitleSelection('none', subs, ['en'])).toBe('none');
+
+    const controller = new PopupController();
+    const cam: MediaItem = {
+      id: 'ms-cam',
+      groupId: 'ms-group-1',
+      url: 'https://lecture.example.edu/cam.m3u8',
+      pageUrl: 'https://lecture.example.edu/play/1',
+      tabId: 1,
+      title: 'CS 101 Lecture - Primary video',
+      kind: 'hls',
+      source: 'mediasite',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://lecture.example.edu/1080.m3u8', height: 1080 }],
+      audioTracks: [],
+      subtitles: subs,
+      detectedAt: Date.now(),
+    };
+    const slides: MediaItem = {
+      ...cam,
+      id: 'ms-slides',
+      title: 'CS 101 Lecture - Slides',
+      url: 'https://lecture.example.edu/slides.m3u8',
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [cam, slides],
+      tasks: [],
+      native: { connected: false },
+      settings: {
+        subtitleMode: 'separate',
+        preferredQuality: 'best',
+        preferredSubtitleLanguages: ['es', 'en'],
+        subtitleExportFormat: 'srt',
+      } as PopupState['settings'],
+    };
+
+    const singleCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](cam);
+    const singleSubSelect = singleCard.querySelector('select.subtitle-select')!;
+    expect(singleSubSelect.querySelectorAll('option').find((opt) => opt.selected)?.value).toBe('es');
+
+    const groupCard = (
+      controller as unknown as {
+        createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+      }
+    )['createMediasitePresentationCard']('ms-group-1', [cam, slides]);
+    const groupSubSelect = groupCard.querySelector('select.subtitle-select')!;
+    expect(groupSubSelect.querySelectorAll('option').find((opt) => opt.selected)?.value).toBe('es');
+  });
+
+  it('offers Subtitles Only only when subtitles exist, updates button to Download Subtitles, and works without companion', async () => {
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true, data: { taskId: 'sub-1' } });
+    const controller = new PopupController();
+
+    const noSubItem: MediaItem = {
+      id: 'no-sub-item',
+      url: 'https://example.com/video.m3u8',
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title: 'No Subtitles Video',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', ref: 'https://example.com/720.m3u8', height: 720 }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const subItem: MediaItem = {
+      ...noSubItem,
+      id: 'with-sub-item',
+      title: 'Subtitled HLS Stream',
+      subtitles: [{ id: 'en', label: 'English', language: 'en', url: 'https://example.com/en.m3u8', format: 'vtt' }],
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [noSubItem, subItem],
+      tasks: [],
+      native: { connected: false },
+      settings: {
+        subtitleMode: 'separate',
+        preferredQuality: 'best',
+        preferredSubtitleLanguages: ['en'],
+        subtitleExportFormat: 'vtt',
+      } as PopupState['settings'],
+    };
+
+    const noSubCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](noSubItem);
+    const noSubOptions = noSubCard
+      .querySelector('select.select-apple')!
+      .querySelectorAll('option')
+      .map((o) => o.value);
+    expect(noSubOptions).not.toContain('subtitles-only');
+
+    const subCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      subItem,
+    );
+    const qualitySelect = subCard.querySelector('select.select-apple')!;
+    const subOptions = qualitySelect.querySelectorAll('option').map((o) => o.value);
+    expect(subOptions).toContain('subtitles-only');
+    // Card remains compact with only one primary action button
+    expect(subCard.querySelectorAll('button.btn-primary').length).toBe(1);
+
+    const primaryBtn = subCard.querySelector('button.btn-primary')!;
+    // Initially requires companion for HLS video
+    expect(primaryBtn.textContent).toBe('Install companion to download');
+
+    // Switching to Subtitles Only enables browser-direct export without companion
+    qualitySelect.value = 'subtitles-only';
+    qualitySelect.dispatchEvent({ type: 'change' });
+
+    expect(primaryBtn.innerHTML).toContain('Download Subtitles');
+    expect(primaryBtn.getAttribute('aria-label')).toBe('Download subtitles: Subtitled HLS Stream');
+
+    primaryBtn.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'startDownload',
+          params: expect.objectContaining({
+            itemId: 'with-sub-item',
+            qualityId: 'subtitles-only',
+            subtitleIds: ['en'],
+          }),
+        }),
+      );
+    });
+  });
 });
