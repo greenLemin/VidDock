@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1254,6 +1255,289 @@ seg_init_0.ts
     },
     30_000,
   );
+
+  describe('HLS WebVTT subtitle merging', () => {
+    function encryptAes128Cbc(plain: Buffer, key: Buffer, iv: Buffer): Buffer {
+      const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+      return Buffer.concat([cipher.update(plain), cipher.final()]);
+    }
+
+    function seqIv(seq: number): Buffer {
+      const b = Buffer.alloc(16);
+      b.writeBigUInt64BE(BigInt(seq), 8);
+      return b;
+    }
+
+    async function startSubtitleServer(): Promise<{ url: string; close: () => Promise<void> }> {
+      const seg1 = Buffer.from('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nFirst line\n', 'utf8');
+      const segEmpty = Buffer.from('WEBVTT\n\n', 'utf8');
+      const seg2 = Buffer.from(
+        'WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:04.000 --> 00:00:06.000\nSecond line\n',
+        'utf8',
+      );
+      const combined = Buffer.concat([seg1, seg2]);
+
+      const aesKey = Buffer.from('0123456789abcdef', 'utf8');
+      const explicitIvHex = '0x11223344556677889900aabbccddeeff';
+      const explicitIv = Buffer.from(explicitIvHex.slice(2), 'hex');
+      const encSeg1 = encryptAes128Cbc(seg1, aesKey, explicitIv);
+      const encSeg2 = encryptAes128Cbc(seg2, aesKey, seqIv(6));
+
+      const srv = http.createServer((req, res) => {
+        const p = (req.url ?? '/').split('?')[0] ?? '/';
+        if (p === '/ok.mp4') {
+          const payload = Buffer.from('OK_MEDIA_PAYLOAD');
+          res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(payload.length) });
+          res.end(payload);
+        } else if (p === '/subs/multi.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(
+            [
+              '#EXTM3U',
+              '#EXT-X-TARGETDURATION:4',
+              '#EXT-X-VERSION:3',
+              '#EXTINF:4.0,',
+              'seg1.vtt',
+              '#EXTINF:2.0,',
+              'seg-empty.vtt',
+              '#EXTINF:4.0,',
+              'seg2.vtt',
+              '#EXT-X-ENDLIST',
+            ].join('\n'),
+          );
+        } else if (p === '/subs/seg1.vtt') {
+          res.writeHead(200, { 'content-type': 'text/vtt' });
+          res.end(seg1);
+        } else if (p === '/subs/seg-empty.vtt') {
+          res.writeHead(200, { 'content-type': 'text/vtt' });
+          res.end(segEmpty);
+        } else if (p === '/subs/seg2.vtt') {
+          res.writeHead(200, { 'content-type': 'text/vtt' });
+          res.end(seg2);
+        } else if (p === '/subs-redirect.m3u8') {
+          res.writeHead(302, { location: '/nested/subtitles/playlist.m3u8' });
+          res.end();
+        } else if (p === '/nested/subtitles/playlist.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(
+            [
+              '#EXTM3U',
+              '#EXT-X-TARGETDURATION:4',
+              '#EXTINF:4.0,',
+              'part1.vtt',
+              '#EXTINF:4.0,',
+              'part2.vtt',
+              '#EXT-X-ENDLIST',
+            ].join('\n'),
+          );
+        } else if (p === '/nested/subtitles/part1.vtt') {
+          res.writeHead(200, { 'content-type': 'text/vtt' });
+          res.end(seg1);
+        } else if (p === '/nested/subtitles/part2.vtt') {
+          res.writeHead(200, { 'content-type': 'text/vtt' });
+          res.end(seg2);
+        } else if (p === '/subs/byterange.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(
+            [
+              '#EXTM3U',
+              '#EXT-X-TARGETDURATION:4',
+              '#EXT-X-VERSION:4',
+              `#EXT-X-BYTERANGE:${seg1.length}@0`,
+              '#EXTINF:4.0,',
+              'combined.vtt',
+              `#EXT-X-BYTERANGE:${seg2.length}`,
+              '#EXTINF:4.0,',
+              'combined.vtt',
+              '#EXT-X-ENDLIST',
+            ].join('\n'),
+          );
+        } else if (p === '/subs/combined.vtt') {
+          const range = req.headers.range;
+          const m = typeof range === 'string' ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+          if (!m) {
+            res.writeHead(400).end('Missing Range header');
+            return;
+          }
+          const start = Number(m[1]);
+          const end = Number(m[2]);
+          const slice = combined.subarray(start, end + 1);
+          res.writeHead(206, {
+            'content-type': 'text/vtt',
+            'content-range': `bytes ${start}-${end}/${combined.length}`,
+            'content-length': String(slice.length),
+          });
+          res.end(slice);
+        } else if (p === '/subs/encrypted.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(
+            [
+              '#EXTM3U',
+              '#EXT-X-TARGETDURATION:4',
+              '#EXT-X-VERSION:3',
+              '#EXT-X-MEDIA-SEQUENCE:5',
+              `#EXT-X-KEY:METHOD=AES-128,URI="aes.key",IV=${explicitIvHex}`,
+              '#EXTINF:4.0,',
+              'enc1.vtt',
+              '#EXT-X-KEY:METHOD=AES-128,URI="aes.key"',
+              '#EXTINF:4.0,',
+              'enc2.vtt',
+              '#EXT-X-ENDLIST',
+            ].join('\n'),
+          );
+        } else if (p === '/subs/aes.key') {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(aesKey.length) });
+          res.end(aesKey);
+        } else if (p === '/subs/enc1.vtt') {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(encSeg1.length) });
+          res.end(encSeg1);
+        } else if (p === '/subs/enc2.vtt') {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(encSeg2.length) });
+          res.end(encSeg2);
+        } else if (p === '/subs/sample-aes.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(
+            [
+              '#EXTM3U',
+              '#EXT-X-TARGETDURATION:4',
+              '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="drm.key"',
+              '#EXTINF:4.0,',
+              'seg1.vtt',
+              '#EXT-X-ENDLIST',
+            ].join('\n'),
+          );
+        } else if (p === '/subs/empty.m3u8') {
+          res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+          res.end(['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXTINF:4.0,', 'seg-empty.vtt', '#EXT-X-ENDLIST'].join('\n'));
+        } else {
+          res.writeHead(404).end('Not found');
+        }
+      });
+
+      await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      const port = (srv.address() as AddressInfo).port;
+      return {
+        url: `http://127.0.0.1:${port}`,
+        close: async () => {
+          srv.closeAllConnections();
+          await new Promise<void>((resolve) => srv.close(() => resolve()));
+        },
+      };
+    }
+
+    async function runSubJob(
+      baseUrl: string,
+      taskId: string,
+      subtitles: NativeDownloadRequest['subtitles'],
+    ): Promise<{ job: DownloadJob; outDir: string; cleanup: () => void }> {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `viddock-vtt-${taskId}-`));
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+      const req: NativeDownloadRequest = {
+        taskId,
+        title: 'Subtitle Merge Test',
+        fileName: taskId,
+        container: 'auto',
+        headers: {},
+        outputDir: outDir,
+        tracks: [{ type: 'direct', url: `${baseUrl}/ok.mp4` }],
+        subtitles,
+        subtitleMode: 'separate',
+        options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+      };
+      const job = new DownloadJob(req, { workRoot: tmpDir, ffmpeg: '', ffprobe: '', onUpdate: () => {} });
+      await job.run();
+      return {
+        job,
+        outDir,
+        cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
+      };
+    }
+
+    const expectedMerged =
+      'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nFirst line\n\n00:00:04.000 --> 00:00:06.000\nSecond line\n';
+
+    it('separates cues across WebVTT segments with a blank line and skips header-only segments', async () => {
+      const srv = await startSubtitleServer();
+      const { job, outDir, cleanup } = await runSubJob(srv.url, 'vtt_boundary', [
+        { url: `${srv.url}/subs/multi.m3u8`, label: 'English', language: 'en' },
+      ]);
+      try {
+        expect(job.state).toBe('completed');
+        const vtt = fs.readFileSync(path.join(outDir, 'vtt_boundary.en.vtt'), 'utf8');
+        expect(vtt).toBe(expectedMerged);
+        expect(vtt).toContain('First line\n\n00:00:04.000 --> 00:00:06.000');
+        expect(vtt).not.toContain('First line\n00:00:04.000');
+      } finally {
+        cleanup();
+        await srv.close();
+      }
+    });
+
+    it('resolves relative WebVTT segment URLs against the post-redirect finalUrl', async () => {
+      const srv = await startSubtitleServer();
+      const { job, outDir, cleanup } = await runSubJob(srv.url, 'vtt_redirect', [
+        { url: `${srv.url}/subs-redirect.m3u8`, label: 'English', language: 'en' },
+      ]);
+      try {
+        expect(job.state).toBe('completed');
+        const vtt = fs.readFileSync(path.join(outDir, 'vtt_redirect.en.vtt'), 'utf8');
+        expect(vtt).toBe(expectedMerged);
+      } finally {
+        cleanup();
+        await srv.close();
+      }
+    });
+
+    it('fetches EXT-X-BYTERANGE WebVTT segments with Range headers', async () => {
+      const srv = await startSubtitleServer();
+      const { job, outDir, cleanup } = await runSubJob(srv.url, 'vtt_byterange', [
+        { url: `${srv.url}/subs/byterange.m3u8`, label: 'English', language: 'en' },
+      ]);
+      try {
+        expect(job.state).toBe('completed');
+        const vtt = fs.readFileSync(path.join(outDir, 'vtt_byterange.en.vtt'), 'utf8');
+        expect(vtt).toBe(expectedMerged);
+      } finally {
+        cleanup();
+        await srv.close();
+      }
+    });
+
+    it('decrypts AES-128 encrypted WebVTT segments with explicit and default sequence IVs', async () => {
+      const srv = await startSubtitleServer();
+      const { job, outDir, cleanup } = await runSubJob(srv.url, 'vtt_aes128', [
+        { url: `${srv.url}/subs/encrypted.m3u8`, label: 'English', language: 'en' },
+      ]);
+      try {
+        expect(job.state).toBe('completed');
+        const vtt = fs.readFileSync(path.join(outDir, 'vtt_aes128.en.vtt'), 'utf8');
+        expect(vtt).toBe(expectedMerged);
+      } finally {
+        cleanup();
+        await srv.close();
+      }
+    });
+
+    it('warns on SAMPLE-AES subtitle playlists without failing the download and emits WEBVTT header for empty playlists', async () => {
+      const srv = await startSubtitleServer();
+      const { job, outDir, cleanup } = await runSubJob(srv.url, 'vtt_drm_empty', [
+        { url: `${srv.url}/subs/sample-aes.m3u8`, label: 'DRM Subs', language: 'en' },
+        { url: `${srv.url}/subs/empty.m3u8`, label: 'Empty Subs', language: 'fr' },
+      ]);
+      try {
+        expect(job.state).toBe('completed');
+        expect(job.info.warnings?.some((w) => w.includes('DRM Subs'))).toBe(true);
+        expect(fs.existsSync(path.join(outDir, 'vtt_drm_empty.en.vtt'))).toBe(false);
+        const emptyVtt = fs.readFileSync(path.join(outDir, 'vtt_drm_empty.fr.vtt'), 'utf8');
+        expect(emptyVtt).toBe('WEBVTT\n\n');
+      } finally {
+        cleanup();
+        await srv.close();
+      }
+    });
+  });
 
   it('ProgressTracker allocates weighted stages (0-85% download, 85-95% processing, 95-99% verifying, 100% completed)', () => {
     const tracker = new ProgressTracker();

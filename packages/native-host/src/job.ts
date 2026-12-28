@@ -641,9 +641,9 @@ export class DownloadJob {
     for (const sub of this.req.subtitles) {
       const file = path.join(dir, `${idx++}.vtt`);
       try {
-        const { text } = await client.getText(sub.url, signal);
+        const { text, finalUrl } = await client.getText(sub.url, signal);
         const vtt = /^\s*#EXTM3U/.test(text)
-          ? await this.mergeVttPlaylist(text, sub.url, client, signal)
+          ? await this.mergeVttPlaylist(text, finalUrl, client, signal)
           : normalizeVtt(text);
         await fs.promises.writeFile(file, vtt);
         out.push({ file, language: sub.language, label: sub.label });
@@ -662,12 +662,22 @@ export class DownloadJob {
   private async mergeVttPlaylist(text: string, url: string, client: HttpClient, signal: AbortSignal): Promise<string> {
     const pl = parseHls(text, url);
     if (pl.type !== 'media') throw new Error('subtitle playlist is not a media playlist');
-    let merged = 'WEBVTT\n\n';
+    if (pl.drm) throw new UserFacingError(`${pl.drm}. VidDock does not bypass DRM.`, 'DRM');
+    const bodies: string[] = [];
     for (const seg of pl.segments) {
-      const buf = await client.getBuffer({ url: seg.url }, signal);
-      merged += stripVttHeader(buf.toString('utf8')) + '\n';
+      let buf = await client.getBuffer({ url: seg.url, range: seg.byteRange }, signal);
+      if (seg.key) {
+        if (seg.key.method === 'AES-128' && seg.key.url) {
+          const key = await this.getKey(seg.key.url, client, signal);
+          buf = decryptSegment(buf, key, hexIv(seg.key.iv) ?? defaultIv(seg.seq));
+        } else if (seg.key.method !== 'NONE') {
+          throw new UserFacingError(`Unsupported subtitle encryption method: ${seg.key.method}`, 'DRM');
+        }
+      }
+      const body = stripVttHeader(buf.toString('utf8'));
+      if (body) bodies.push(body);
     }
-    return merged;
+    return bodies.length > 0 ? `WEBVTT\n\n${bodies.join('\n\n')}\n` : 'WEBVTT\n\n';
   }
 
   private liveProcessingSignal(): AbortSignal {
