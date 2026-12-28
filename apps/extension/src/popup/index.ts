@@ -176,6 +176,108 @@ export function isIndeterminateTask(task: DownloadTask): boolean {
   return !(typeof total === 'number' && Number.isFinite(total) && total > 0);
 }
 
+/**
+ * Narrow signature covering only the task fields read by renderTasksDock and
+ * isIndeterminateTask. Non-failed terminal tasks (completed, cancelled, paused)
+ * are ignored so signature cost stays flat as task history grows.
+ */
+export function computeDockSignature(tasks: readonly DownloadTask[]): string {
+  const active: Array<{
+    id: string;
+    state: DownloadTask['state'];
+    title: string;
+    isLive: boolean;
+    bytesPerSec: number | undefined;
+    percent: number | undefined;
+    bytesDownloaded: number | undefined;
+    totalBytes: number | undefined;
+  }> = [];
+  let queuedCount = 0;
+  const failedPercents: Array<number | undefined> = [];
+
+  for (const task of tasks) {
+    if (isActive(task.state)) {
+      active.push({
+        id: task.id,
+        state: task.state,
+        title: task.title,
+        isLive: Boolean(task.isLive),
+        bytesPerSec: task.progress?.bytesPerSec,
+        percent: task.progress?.percent,
+        bytesDownloaded: task.progress?.bytesDownloaded,
+        totalBytes: task.progress?.totalBytes,
+      });
+    } else if (task.state === 'queued') {
+      queuedCount += 1;
+    } else if (task.state === 'failed') {
+      failedPercents.push(task.progress?.percent);
+    }
+  }
+
+  return JSON.stringify({
+    active,
+    queuedCount,
+    failedCount: failedPercents.length,
+    failedPercents,
+  });
+}
+
+/**
+ * Narrow signature covering only the rendered media card fields, active live
+ * task IDs, and the three rendered settings read by renderMediaList.
+ */
+export function computeMediaListSignature(state: Pick<PopupState, 'items' | 'settings' | 'tasks'> | null): string {
+  if (!state) return '';
+  const settings = state.settings;
+  const items = (state.items || []).map((item) => {
+    const extItem = item as MediaItem & { posterUrl?: string; type?: string };
+    return {
+      id: item.id,
+      source: item.source,
+      groupId: item.groupId,
+      kind: item.kind,
+      title: item.title,
+      url: item.url,
+      pageUrl: item.pageUrl,
+      durationSec: item.durationSec,
+      isLive: Boolean(item.isLive),
+      unsupportedReason: item.unsupportedReason,
+      posterUrl: extItem.posterUrl,
+      thumbnail: item.thumbnail,
+      hasVideo: item.hasVideo,
+      hasAudioTracks: (item.audioTracks?.length ?? 0) > 0,
+      type: extItem.type,
+      trackLabel: item.trackLabel,
+      layout: item.layout,
+      qualities: (item.qualities ?? []).map((q) => ({
+        id: q.id,
+        label: q.label,
+        height: q.height,
+      })),
+      subtitles: (item.subtitles ?? []).map((s) => ({
+        id: s.id,
+        label: s.label,
+        language: s.language,
+      })),
+    };
+  });
+
+  const activeLiveTaskIds: string[] = [];
+  for (const task of state.tasks || []) {
+    if (task.isLive && isActive(task.state)) {
+      activeLiveTaskIds.push(task.id);
+    }
+  }
+
+  return JSON.stringify({
+    items,
+    preferredQuality: settings?.preferredQuality,
+    subtitleMode: settings?.subtitleMode,
+    dualStreamLayout: settings?.dualStreamLayout,
+    activeLiveTaskIds,
+  });
+}
+
 function initColorTheme(): void {
   try {
     const saved = localStorage.getItem('viddock_theme');
@@ -868,25 +970,15 @@ export class PopupController {
   }
 
   /**
-   * Cheap deep signature of everything renderMediaList output depends on.
+   * Cheap narrow signature of everything renderMediaList output depends on.
    * User selection state is deliberately excluded: those controls are updated
    * in place when the user interacts, so a re-render triggered by the same
    * media state must not rebuild (and blur) the list.
    */
   private mediaListSignature(): string {
     if (!this.state) return '';
-    const settings = this.state.settings;
-    const payload = {
-      items: this.state.items,
-      preferredQuality: settings?.preferredQuality,
-      subtitleMode: settings?.subtitleMode,
-      dualStreamLayout: settings?.dualStreamLayout,
-      activeLiveTaskIds: (this.state.tasks || [])
-        .filter((task) => task.isLive && isActive(task.state))
-        .map((task) => task.id),
-    };
     try {
-      return JSON.stringify(payload);
+      return computeMediaListSignature(this.state);
     } catch {
       // Never skip a render when the state cannot be hashed safely.
       return `unhashable:${Date.now()}`;
@@ -1808,11 +1900,11 @@ export class PopupController {
     return card;
   }
 
-  /** Cheap signature of everything the task dock output depends on. */
+  /** Cheap narrow signature of everything the task dock output depends on. */
   private dockSignature(): string {
     const tasks = this.state?.tasks ?? [];
     try {
-      return JSON.stringify(tasks);
+      return computeDockSignature(tasks);
     } catch {
       return `unhashable:${Date.now()}`;
     }

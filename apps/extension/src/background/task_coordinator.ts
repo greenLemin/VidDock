@@ -2138,6 +2138,7 @@ export class TaskCoordinator {
   }
 
   private broadcastTaskUpdate(task: DownloadTask): void {
+    if (this.uiPorts.size === 0) return;
     const sanitized = sanitizeTaskForUi(task);
     for (const port of this.uiPorts) {
       try {
