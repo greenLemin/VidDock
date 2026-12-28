@@ -51,8 +51,8 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
 
     await moveFile(src, dest);
 
-    expect(renameSpy).toHaveBeenCalledTimes(1);
-    expect(copySpy).toHaveBeenCalledWith(src, dest);
+    expect(renameSpy).toHaveBeenCalledTimes(2);
+    expect(copySpy).toHaveBeenCalledWith(src, expect.stringContaining('.dest.mp4.'), fs.constants.COPYFILE_EXCL);
     expect(fs.existsSync(src)).toBe(false);
     expect(fs.readFileSync(dest)).toEqual(payload);
   });

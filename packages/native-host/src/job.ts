@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
@@ -19,7 +20,7 @@ import {
   UserFacingError,
 } from './plans.ts';
 import type { AssembleResult, Part, StreamPlan, TrackPlan } from './plans.ts';
-import { PathError, resolveOutputDir } from './framing.ts';
+import { PathError, resolveOutputDir, validateOutputDirForPublish } from './framing.ts';
 import { verifyOutput } from './verify.ts';
 
 export interface JobContext {
@@ -137,14 +138,24 @@ export class ProgressTracker {
   }
 }
 
-async function reserveFile(dir: string, base: string, ext: string): Promise<string> {
+interface ReservedFile {
+  path: string;
+  dev: number;
+  ino: number;
+}
+
+async function reserveFile(dir: string, base: string, ext: string): Promise<ReservedFile> {
   for (let i = 1; i < 10_000; i++) {
     const name = i === 1 ? `${base}.${ext}` : `${base} (${i}).${ext}`;
     const full = path.join(dir, name);
     try {
       const fh = await fs.promises.open(full, 'wx');
-      await fh.close();
-      return full;
+      try {
+        const st = await fh.stat();
+        return { path: full, dev: st.dev, ino: st.ino };
+      } finally {
+        await fh.close();
+      }
     } catch (e) {
       if ((e as { code?: string }).code === 'EEXIST') continue;
       throw e;
@@ -153,16 +164,56 @@ async function reserveFile(dir: string, base: string, ext: string): Promise<stri
   throw new UserFacingError('Could not find a free file name', 'PATH_ERROR');
 }
 
+async function removeRegularFile(target: string): Promise<void> {
+  try {
+    const st = await fs.promises.lstat(target);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      await fs.promises.unlink(target);
+    }
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+async function removeReservedFile(reserved: ReservedFile): Promise<void> {
+  try {
+    const st = await fs.promises.lstat(reserved.path);
+    if (st.isFile() && !st.isSymbolicLink() && st.size === 0 && st.dev === reserved.dev && st.ino === reserved.ino) {
+      await fs.promises.unlink(reserved.path);
+    }
+  } catch {
+    /* best-effort cleanup of the reservation */
+  }
+}
+
 export async function moveFile(src: string, dest: string): Promise<void> {
   try {
     await fs.promises.rename(src, dest);
   } catch (e) {
     if ((e as { code?: string }).code === 'EXDEV') {
+      const dir = path.dirname(dest);
+      const base = path.basename(dest);
+      let tmp: string | undefined;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const candidate = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+        try {
+          await fs.promises.copyFile(src, candidate, fs.constants.COPYFILE_EXCL);
+          tmp = candidate;
+          break;
+        } catch (copyErr) {
+          if ((copyErr as { code?: string }).code === 'EEXIST') continue;
+          await removeRegularFile(candidate);
+          throw copyErr;
+        }
+      }
+      if (!tmp) {
+        throw new UserFacingError('Could not create temporary file for publish', 'PATH_ERROR');
+      }
       try {
-        await fs.promises.copyFile(src, dest);
-      } catch (copyErr) {
-        await fs.promises.rm(dest, { force: true }).catch(() => {});
-        throw copyErr;
+        await fs.promises.rename(tmp, dest);
+      } catch (renameErr) {
+        await removeRegularFile(tmp);
+        throw renameErr;
       }
       await fs.promises.rm(src, { force: true });
     } else throw e;
@@ -182,19 +233,15 @@ export async function publishReservedOutput(
   base: string,
   ext: string,
 ): Promise<string> {
-  const finalPath = await reserveFile(outDir, base, ext);
+  const reserved = await reserveFile(outDir, base, ext);
   let published = false;
   try {
-    await moveFile(finalTmp, finalPath);
+    await moveFile(finalTmp, reserved.path);
     published = true;
-    return finalPath;
+    return reserved.path;
   } finally {
     if (!published) {
-      try {
-        await fs.promises.rm(finalPath, { force: true });
-      } catch {
-        /* best-effort cleanup of the reservation */
-      }
+      await removeReservedFile(reserved);
     }
   }
 }
@@ -595,19 +642,17 @@ export class DownloadJob {
     // ---- Publish ----
     // Processing/verification can finish just before a cancel/pause lands; never publish in that case.
     this.assertNotAborted();
-    const finalPath = await publishReservedOutput(finalTmp, outDir, finalBase, ext);
+    const publishDir = validateOutputDirForPublish(outDir);
+    const finalPath = await publishReservedOutput(finalTmp, publishDir, finalBase, ext);
     if (req.subtitleMode === 'separate') {
       for (const s of subs) {
+        const subtitleDir = validateOutputDirForPublish(outDir);
         const lang = sanitizeFilename(s.language || s.label || 'sub', 20);
-        const target = await reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
+        const reservedSub = await reserveFile(subtitleDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
         try {
-          await moveFile(s.file, target);
+          await moveFile(s.file, reservedSub.path);
         } catch (e) {
-          try {
-            await fs.promises.rm(target, { force: true });
-          } catch {
-            /* best-effort cleanup of the reservation */
-          }
+          await removeReservedFile(reservedSub);
           throw e;
         }
       }
