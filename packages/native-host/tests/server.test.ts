@@ -418,4 +418,45 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('handles download.forceStart RPC via TaskManager.forceStart', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-forcestart-'));
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server = new HostServer(input, output, { home: tmpHome });
+    const replies: { type?: string; id?: string; ok?: boolean; error?: string; data?: { state?: string } }[] = [];
+    const decoder = new MessageDecoder(
+      (msg) =>
+        replies.push(msg as { type?: string; id?: string; ok?: boolean; error?: string; data?: { state?: string } }),
+      () => {},
+    );
+    output.on('data', (chunk) => decoder.push(chunk));
+
+    try {
+      const forceSpy = vi.spyOn(server.manager, 'forceStart').mockReturnValueOnce({
+        id: 'task_fs_1',
+        title: 'Queued Video',
+        state: 'preparing',
+        progress: { bytesDownloaded: 0, bytesPerSec: 0, segmentsDone: 0, segmentsTotal: 0, percent: 0, elapsedMs: 0 },
+        createdAt: 1,
+        updatedAt: 2,
+      });
+
+      await server.handle({ id: 'req_fs_ok', type: 'download.forceStart', taskId: 'task_fs_1' });
+      expect(forceSpy).toHaveBeenCalledWith('task_fs_1');
+      const okReply = replies.find((r) => r.type === 'reply' && r.id === 'req_fs_ok');
+      expect(okReply?.ok).toBe(true);
+      expect(okReply?.data?.state).toBe('preparing');
+
+      forceSpy.mockRestore();
+      await server.handle({ id: 'req_fs_missing', type: 'download.forceStart', taskId: 'missing_task' });
+      const errReply = replies.find((r) => r.type === 'reply' && r.id === 'req_fs_missing');
+      expect(errReply?.ok).toBe(false);
+      expect(errReply?.error).toContain('Unknown task');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

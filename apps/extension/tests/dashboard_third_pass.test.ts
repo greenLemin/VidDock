@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadTask, NativeStatus } from '@viddock/shared';
 import {
   DashboardController,
+  cancelDownloadConfirmation,
   completedClearConfirmation,
   countFinishedTasks,
   failedCancelledClearConfirmation,
@@ -14,6 +15,8 @@ import {
   isPrivateNetworkHost,
   progressFillClass,
   sanitizePosterUrl,
+  sanitizeStatusMessage,
+  shouldConfirmCancel,
   taskSnapshotSignature,
 } from '../src/dashboard/index.ts';
 import { SettingsController, companionInstallCommand } from '../src/settings/index.ts';
@@ -656,6 +659,206 @@ describe('Dashboard third pass: re-download, accessible names, empty states', ()
     expect(css).toMatch(/\.dashboard-header\s*{[^}]*flex-wrap:\s*wrap/);
     expect(css).toContain('.progress-track.indeterminate');
     expect(css).toContain('@media (max-width: 720px)');
+  });
+});
+
+describe('Dashboard guarded actions, cancel confirmation, pageUrl search, and Paused tab', () => {
+  it('disables clicked button with aria-busy during executeAction and surfaces error in #dashboard-status', async () => {
+    vi.useFakeTimers();
+    const { container } = dashboardDom();
+    const controller = new DashboardController();
+    const completed = makeTask({
+      id: 'done-missing',
+      title: 'Moved Lecture',
+      state: 'completed',
+      outputPath: '/tmp/moved.mp4',
+    });
+    (controller as unknown as { applyTasks: (tasks: DownloadTask[]) => void }).applyTasks([completed]);
+
+    let resolveMsg!: (value: { ok: boolean; error?: string }) => void;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMsg = resolve as (value: { ok: boolean; error?: string }) => void;
+        }),
+    );
+
+    const openBtn = container.querySelector('[data-action="open"]')!;
+    openBtn.click();
+
+    // Button is disabled and aria-busy while request is in flight
+    expect(openBtn.disabled).toBe(true);
+    expect(openBtn.getAttribute('aria-busy')).toBe('true');
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'taskAction', taskId: 'done-missing', action: 'open' });
+
+    resolveMsg({ ok: false, error: 'File no longer exists' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(openBtn.disabled).toBe(false);
+    expect(openBtn.getAttribute('aria-busy')).toBeNull();
+    const status = fakeDocument.getElementById('dashboard-status')!;
+    expect(status.classList.contains('hidden')).toBe(false);
+    expect(status.classList.contains('dashboard-status-error')).toBe(true);
+    expect(status.getAttribute('role')).toBe('alert');
+    expect(status.textContent).toContain('Could not open file: File no longer exists');
+
+    // Messaging throw is also surfaced and strips cookie/credential leaks
+    sendSpy.mockRejectedValueOnce(
+      new Error('Request failed Cookie: session=secret123 for https://alice:pw@example.edu/v'),
+    );
+    const revealBtn = container.querySelector('[data-action="reveal"]')!;
+    revealBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(revealBtn.disabled).toBe(false);
+    expect(status.textContent).not.toContain('session=secret123');
+    expect(status.textContent).not.toContain('alice:pw');
+    expect(sanitizeStatusMessage('Authorization: Bearer tok')).toBe('[redacted]');
+    controller.dispose();
+  });
+
+  it('guards Cancel on active, paused, and partial queued tasks with confirmDestructive', async () => {
+    vi.useFakeTimers();
+    const { container } = dashboardDom();
+    const controller = new DashboardController();
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true });
+
+    const activeTask = makeTask({ id: 't-active', title: 'Active Video', state: 'downloading' });
+    const pausedTask = makeTask({ id: 't-paused', title: 'Paused Video', state: 'paused' });
+    const partialQueued = makeTask({
+      id: 't-q-partial',
+      title: 'Partial Queued',
+      state: 'queued',
+      progress: { ...makeTask().progress, bytesDownloaded: 2048 },
+    });
+    const freshQueued = makeTask({
+      id: 't-q-fresh',
+      title: 'Fresh Queued',
+      state: 'queued',
+      progress: { ...makeTask().progress, bytesDownloaded: 0 },
+    });
+
+    expect(shouldConfirmCancel(activeTask)).toBe(true);
+    expect(shouldConfirmCancel(pausedTask)).toBe(true);
+    expect(shouldConfirmCancel(partialQueued)).toBe(true);
+    expect(shouldConfirmCancel(freshQueued)).toBe(false);
+    expect(cancelDownloadConfirmation('Active Video')).toContain('Active Video');
+    expect(cancelDownloadConfirmation('Active Video')).toContain('partial files');
+
+    (controller as unknown as { applyTasks: (tasks: DownloadTask[]) => void }).applyTasks([
+      activeTask,
+      pausedTask,
+      partialQueued,
+      freshQueued,
+    ]);
+
+    // Dismissing confirmation leaves active/paused/partial queued tasks untouched
+    fakeWindow.confirm.mockReturnValue(false);
+    for (const id of ['t-active', 't-paused', 't-q-partial']) {
+      const card = container.querySelectorAll('.task-card').find((c) => c.getAttribute('data-task-id') === id)!;
+      card.querySelector('[data-action="cancel"]')!.click();
+    }
+    await Promise.resolve();
+    expect(fakeWindow.confirm).toHaveBeenCalledTimes(3);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Confirming active cancel sends taskAction and updates #dashboard-status
+    fakeWindow.confirm.mockReturnValue(true);
+    const activeCard = container
+      .querySelectorAll('.task-card')
+      .find((c) => c.getAttribute('data-task-id') === 't-active')!;
+    activeCard.querySelector('[data-action="cancel"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'taskAction', taskId: 't-active', action: 'cancel' });
+    expect(fakeDocument.getElementById('dashboard-status')!.textContent).toContain('Cancelled “Active Video”.');
+
+    // Fresh queued task with 0 bytes cancels without prompting
+    fakeWindow.confirm.mockClear();
+    sendSpy.mockClear();
+    const freshCard = container
+      .querySelectorAll('.task-card')
+      .find((c) => c.getAttribute('data-task-id') === 't-q-fresh')!;
+    freshCard.querySelector('[data-action="cancel"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeWindow.confirm).not.toHaveBeenCalled();
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'taskAction', taskId: 't-q-fresh', action: 'cancel' });
+    controller.dispose();
+  });
+
+  it('filters tasks by pageUrl host or path segment in search', () => {
+    const { container } = dashboardDom();
+    const searchInput = fakeDocument.register('search-input', 'input');
+    const controller = new DashboardController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    (controller as unknown as { applyTasks: (tasks: DownloadTask[]) => void }).applyTasks([
+      makeTask({ id: 't-1', title: 'Week 1', pageUrl: 'https://courses.stanford.edu/cs101/lecture-1' }),
+      makeTask({ id: 't-2', title: 'Week 2', pageUrl: 'https://video.mit.edu/6001/recitation' }),
+    ]);
+
+    searchInput.value = 'stanford.edu';
+    searchInput.dispatchEvent({ type: 'input' });
+    expect(container.querySelectorAll('.task-card').map((c) => c.getAttribute('data-task-id'))).toEqual(['t-1']);
+
+    searchInput.value = '6001/recitation';
+    searchInput.dispatchEvent({ type: 'input' });
+    expect(container.querySelectorAll('.task-card').map((c) => c.getAttribute('data-task-id'))).toEqual(['t-2']);
+    controller.dispose();
+  });
+
+  it('supports the Paused filter tab with ARIA state and keyboard navigation', () => {
+    const { container } = dashboardDom();
+    const tabList = fakeDocument.register('filter-tabs', 'div');
+    const filters = ['all', 'active', 'paused', 'queued', 'completed', 'failed'];
+    const tabs = filters.map((filter, idx) => {
+      const btn = fakeDocument.register(`tab-${filter}`, 'button');
+      btn.className = idx === 0 ? 'segment-btn active' : 'segment-btn';
+      btn.setAttribute('data-filter', filter);
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+      btn.tabIndex = idx === 0 ? 0 : -1;
+      tabList.appendChild(btn);
+      return btn;
+    });
+    fakeDocument.segmentButtons = tabs;
+
+    const controller = new DashboardController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    (controller as unknown as { applyTasks: (tasks: DownloadTask[]) => void }).applyTasks([
+      makeTask({ id: 't-active', state: 'downloading' }),
+      makeTask({ id: 't-paused', state: 'paused' }),
+      makeTask({ id: 't-queued', state: 'queued' }),
+    ]);
+
+    // Click Paused tab
+    const pausedTab = tabs[2]!;
+    pausedTab.click();
+    expect(container.querySelectorAll('.task-card').map((c) => c.getAttribute('data-task-id'))).toEqual(['t-paused']);
+    expect(pausedTab.getAttribute('aria-selected')).toBe('true');
+    expect(pausedTab.tabIndex).toBe(0);
+    expect(container.getAttribute('aria-labelledby')).toBe('tab-paused');
+
+    // ArrowRight moves from Paused -> Queued
+    pausedTab.focus();
+    tabList.dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: pausedTab, preventDefault: vi.fn() });
+    expect(fakeDocument.activeElement).toBe(tabs[3]);
+    expect(tabs[3]!.getAttribute('aria-selected')).toBe('true');
+    expect(container.getAttribute('aria-labelledby')).toBe('tab-queued');
+
+    // ArrowLeft moves back to Paused
+    tabList.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', target: tabs[3], preventDefault: vi.fn() });
+    expect(fakeDocument.activeElement).toBe(pausedTab);
+    expect(pausedTab.getAttribute('aria-selected')).toBe('true');
+    expect(container.getAttribute('aria-labelledby')).toBe('tab-paused');
+
+    // Verify markup includes #tab-paused with ARIA attributes
+    const html = fs.readFileSync(path.resolve(__dirname, '../src/dashboard/index.html'), 'utf8');
+    expect(html).toContain('id="tab-paused"');
+    expect(html).toContain('data-filter="paused"');
+    controller.dispose();
   });
 });
 

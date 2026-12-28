@@ -9,9 +9,15 @@ import {
   formatSpeed,
 } from '../ui/formatters.ts';
 
+export function sanitizeStatusMessage(message: string): string {
+  return message
+    .replace(/(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[redacted]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+(?::[^/\s@]*)?)@/gi, '$1[redacted]@');
+}
+
 function describeUiError(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  if (typeof error === 'string' && error) return error;
+  if (error instanceof Error && error.message) return sanitizeStatusMessage(error.message);
+  if (typeof error === 'string' && error) return sanitizeStatusMessage(error);
   return 'The background service did not respond.';
 }
 
@@ -181,6 +187,16 @@ export function failedCancelledClearConfirmation(failed: number, cancelled: numb
   return `Remove ${failed} failed and ${cancelled} cancelled download${total === 1 ? '' : 's'}? This cannot be undone.`;
 }
 
+export function cancelDownloadConfirmation(title: string): string {
+  return `Cancel “${title}”? Downloaded partial files will be permanently deleted.`;
+}
+
+export function shouldConfirmCancel(task: Pick<DownloadTask, 'state' | 'progress'>): boolean {
+  if (isActive(task.state) || task.state === 'paused') return true;
+  if (task.state === 'queued' && (task.progress?.bytesDownloaded ?? 0) > 0) return true;
+  return false;
+}
+
 /**
  * First-party poster gate (mirrors the popup's privacy posture, plus origin
  * binding for the dashboard where tasks carry page/media URLs):
@@ -258,7 +274,7 @@ interface FocusDescriptor {
 
 export class DashboardController {
   private tasks: DownloadTask[] = [];
-  private currentFilter: 'all' | 'active' | 'queued' | 'completed' | 'failed' = 'all';
+  private currentFilter: 'all' | 'active' | 'paused' | 'queued' | 'completed' | 'failed' = 'all';
   private searchQuery = '';
   private currentSort: 'newest' | 'oldest' | 'name' | 'size' = 'newest';
   private uiPort: chrome.runtime.Port | null = null;
@@ -739,6 +755,7 @@ export class DashboardController {
   private getFilteredTasks(): DownloadTask[] {
     let filtered = this.tasks.filter((task) => {
       if (this.currentFilter === 'active') return isActive(task.state);
+      if (this.currentFilter === 'paused') return task.state === 'paused';
       if (this.currentFilter === 'queued') return task.state === 'queued';
       if (this.currentFilter === 'completed') return task.state === 'completed';
       if (this.currentFilter === 'failed') return task.state === 'failed';
@@ -750,6 +767,7 @@ export class DashboardController {
         (t) =>
           t.title.toLowerCase().includes(this.searchQuery) ||
           t.outputPath?.toLowerCase().includes(this.searchQuery) ||
+          t.pageUrl?.toLowerCase().includes(this.searchQuery) ||
           t.id.toLowerCase().includes(this.searchQuery),
       );
     }
@@ -985,7 +1003,7 @@ export class DashboardController {
       action: string,
       label: string,
       className: string,
-      onClick: () => void,
+      onClick: (button: HTMLButtonElement) => void,
       ariaLabel = `${label}: ${task.title}`,
     ): HTMLButtonElement => {
       const button = document.createElement('button');
@@ -993,7 +1011,7 @@ export class DashboardController {
       button.textContent = label;
       button.setAttribute('data-action', action);
       button.setAttribute('aria-label', ariaLabel);
-      button.addEventListener('click', onClick);
+      button.addEventListener('click', () => onClick(button));
       actions.appendChild(button);
       return button;
     };
@@ -1004,7 +1022,9 @@ export class DashboardController {
           'stop',
           'Stop & Save',
           'btn-primary btn-sm btn-stop',
-          () => this.executeAction(task.id, 'stop'),
+          (btn) => {
+            void this.executeAction(task.id, 'stop', btn);
+          },
           `Stop and save live recording: ${task.title}`,
         );
       } else {
@@ -1014,7 +1034,9 @@ export class DashboardController {
           'pause',
           'Pause',
           'btn-secondary btn-sm btn-pause',
-          () => this.executeAction(task.id, 'pause'),
+          (btn) => {
+            void this.executeAction(task.id, 'pause', btn);
+          },
           `Pause download: ${task.title}`,
         );
       }
@@ -1022,7 +1044,9 @@ export class DashboardController {
         'cancel',
         'Cancel',
         'btn-danger btn-sm btn-cancel',
-        () => this.executeAction(task.id, 'cancel'),
+        (btn) => {
+          void this.cancelTask(task, btn);
+        },
         `Cancel download: ${task.title}`,
       );
     } else if (task.state === 'paused') {
@@ -1032,30 +1056,40 @@ export class DashboardController {
           'retry',
           'Start New',
           'btn-primary btn-sm',
-          () => this.executeAction(task.id, 'retry'),
+          (btn) => {
+            void this.executeAction(task.id, 'retry', btn);
+          },
           `Start a new live capture for ${task.title}`,
         );
       } else {
-        addAction('resume', 'Resume', 'btn-primary btn-sm', () => this.executeAction(task.id, 'resume'));
+        addAction('resume', 'Resume', 'btn-primary btn-sm', (btn) => {
+          void this.executeAction(task.id, 'resume', btn);
+        });
       }
       addAction(
         'cancel',
         'Cancel',
         'btn-danger btn-sm btn-cancel',
-        () => this.executeAction(task.id, 'cancel'),
+        (btn) => {
+          void this.cancelTask(task, btn);
+        },
         `Cancel download: ${task.title}`,
       );
     } else if (task.state === 'completed') {
       if (task.outputPath) {
-        addAction('open', 'Open', 'btn-secondary btn-sm', () => this.executeAction(task.id, 'open'));
-        addAction('reveal', 'Reveal', 'btn-secondary btn-sm', () => this.executeAction(task.id, 'reveal'));
+        addAction('open', 'Open', 'btn-secondary btn-sm', (btn) => {
+          void this.executeAction(task.id, 'open', btn);
+        });
+        addAction('reveal', 'Reveal', 'btn-secondary btn-sm', (btn) => {
+          void this.executeAction(task.id, 'reveal', btn);
+        });
       }
-      const btnRedownload = addAction(
+      addAction(
         'redownload',
         'Download again',
         'btn-secondary btn-sm btn-redownload',
-        () => {
-          void this.redownloadTask(task, btnRedownload);
+        (btn) => {
+          void this.redownloadTask(task, btn);
         },
         `Download again: ${task.title}`,
       );
@@ -1069,7 +1103,9 @@ export class DashboardController {
         'force-start',
         'Start Now',
         `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
-        () => this.executeAction(task.id, 'force-start'),
+        (btn) => {
+          void this.executeAction(task.id, 'force-start', btn);
+        },
         companionOffline
           ? `Start Now disabled for ${task.title}: companion is offline`
           : isInterruptedRecovery
@@ -1084,7 +1120,9 @@ export class DashboardController {
         'cancel',
         'Cancel',
         'btn-secondary btn-sm btn-cancel',
-        () => this.executeAction(task.id, 'cancel'),
+        (btn) => {
+          void this.cancelTask(task, btn);
+        },
         `Cancel download: ${task.title}`,
       );
       this.appendRemoveButton(actions, task);
@@ -1093,7 +1131,9 @@ export class DashboardController {
         'retry',
         'Retry',
         'btn-secondary btn-sm btn-retry',
-        () => this.executeAction(task.id, 'retry'),
+        (btn) => {
+          void this.executeAction(task.id, 'retry', btn);
+        },
         `Retry download: ${task.title}`,
       );
       this.appendRemoveButton(actions, task);
@@ -1146,7 +1186,7 @@ export class DashboardController {
         btnRetry.className = 'btn-secondary btn-sm btn-error-action';
         btnRetry.textContent = 'Retry Download';
         btnRetry.addEventListener('click', () => {
-          this.executeAction(task.id, 'retry');
+          void this.executeAction(task.id, 'retry', btnRetry);
         });
         errBanner.appendChild(btnRetry);
       } else if (code === 'DISK_FULL') {
@@ -1214,7 +1254,9 @@ export class DashboardController {
     button.setAttribute('data-action', 'remove');
     button.setAttribute('aria-label', `Remove download: ${task.title}`);
     button.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
-    button.addEventListener('click', () => this.executeAction(task.id, 'remove'));
+    button.addEventListener('click', () => {
+      void this.executeAction(task.id, 'remove', button);
+    });
     actions.appendChild(button);
   }
 
@@ -1492,17 +1534,71 @@ export class DashboardController {
     }
   }
 
+  private async cancelTask(task: DownloadTask, button?: HTMLButtonElement): Promise<void> {
+    if (shouldConfirmCancel(task) && !this.confirmDestructive(cancelDownloadConfirmation(task.title))) {
+      return;
+    }
+    await this.executeAction(task.id, 'cancel', button);
+  }
+
+  private actionErrorPrefix(
+    action: 'pause' | 'resume' | 'cancel' | 'stop' | 'retry' | 'remove' | 'open' | 'reveal' | 'force-start' | 'start',
+  ): string {
+    switch (action) {
+      case 'open':
+        return 'Could not open file';
+      case 'reveal':
+        return 'Could not reveal file';
+      case 'force-start':
+      case 'start':
+        return 'Could not start download';
+      case 'cancel':
+        return 'Could not cancel download';
+      case 'pause':
+        return 'Could not pause download';
+      case 'resume':
+        return 'Could not resume download';
+      case 'stop':
+        return 'Could not stop recording';
+      case 'retry':
+        return 'Could not retry download';
+      case 'remove':
+        return 'Could not remove download';
+    }
+  }
+
   private async executeAction(
     taskId: string,
     action: 'pause' | 'resume' | 'cancel' | 'stop' | 'retry' | 'remove' | 'open' | 'reveal' | 'force-start' | 'start',
+    button?: HTMLButtonElement,
   ): Promise<void> {
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    const task = this.tasks.find((t) => t.id === taskId);
     try {
-      await chrome.runtime.sendMessage({
+      const res = (await chrome.runtime.sendMessage({
         type: 'taskAction',
         taskId,
         action,
-      });
-    } catch {}
+      })) as BgResponse | undefined;
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'The background service rejected the request.');
+      }
+      if (action === 'force-start' || action === 'start') {
+        this.showStatus(task ? `Started “${task.title}”.` : 'Started download.');
+      } else if (action === 'cancel') {
+        this.showStatus(task ? `Cancelled “${task.title}”.` : 'Cancelled download.');
+      }
+    } catch (error) {
+      this.showStatus(`${this.actionErrorPrefix(action)}: ${describeUiError(error)}`, 'error');
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    }
   }
 }
 

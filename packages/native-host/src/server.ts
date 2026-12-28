@@ -295,6 +295,9 @@ export class HostServer {
         case 'download.resume':
           this.reply(id, this.manager.resume(this.taskId(m)));
           break;
+        case 'download.forceStart':
+          this.reply(id, this.manager.forceStart(this.taskId(m)));
+          break;
         case 'download.cancel':
           this.reply(id, this.manager.cancel(this.taskId(m)));
           break;

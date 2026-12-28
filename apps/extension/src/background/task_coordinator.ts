@@ -1080,7 +1080,24 @@ export class TaskCoordinator {
       return;
     }
 
-    if (action === 'start' || action === 'force-start' || action === 'retry') {
+    if (action === 'force-start') {
+      this.chromeSamples.delete(taskId);
+
+      if (task.engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
+        await this.queueTaskOperation(taskId, () => this.restartChromeTask(task, entryGeneration));
+        return;
+      }
+
+      if (task.engine === 'native') {
+        this.provisioningTasks.add(taskId);
+        await this.queueTaskOperation(taskId, () => this.forceStartNativeTask(task, entryGeneration)).finally(() =>
+          this.provisioningTasks.delete(taskId),
+        );
+      }
+      return;
+    }
+
+    if (action === 'start' || action === 'retry') {
       this.chromeSamples.delete(taskId);
 
       if (task.engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
@@ -1277,10 +1294,36 @@ export class TaskCoordinator {
   }
 
   /**
+   * Explicitly start a queued native task immediately. If the task is already queued on the host,
+   * send `download.forceStart` directly; otherwise (or if the host forgot the task), submit a fresh
+   * run and force-start it.
+   */
+  private async forceStartNativeTask(task: DownloadTask, generation: number): Promise<void> {
+    if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+
+    const alreadyQueuedOnHost =
+      task.state === 'queued' && task.interrupted !== true && Boolean(task.request) && Boolean(task.runId);
+
+    if (alreadyQueuedOnHost) {
+      try {
+        await this.client.sendRequest({ type: 'download.forceStart', taskId: task.id });
+        return;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/unknown task/i.test(msg)) {
+          throw err;
+        }
+      }
+    }
+
+    await this.restartNativeTask(task, generation, true);
+  }
+
+  /**
    * Restart a native task in a brand-new host run. The old host job is cancelled/removed first so
    * the host cannot treat the new start as a duplicate of a still-running job.
    */
-  private async restartNativeTask(task: DownloadTask, generation: number): Promise<void> {
+  private async restartNativeTask(task: DownloadTask, generation: number, forceStart = false): Promise<void> {
     if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
 
     const request = this.ensureNativeRequest(task);
@@ -1314,6 +1357,24 @@ export class TaskCoordinator {
 
     // The new attempt is ready: stop suppressing host updates, then send without further awaits.
     this.cancelledByUser.delete(task.id);
+    if (forceStart) {
+      try {
+        await this.client.sendRequest({
+          type: 'download.start',
+          request,
+        });
+      } catch (err: unknown) {
+        this.handleNativeStartError(task, err, runId);
+        throw err;
+      }
+      if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+      await this.client.sendRequest({
+        type: 'download.forceStart',
+        taskId: task.id,
+      });
+      return;
+    }
+
     this.client
       .sendRequest({
         type: 'download.start',

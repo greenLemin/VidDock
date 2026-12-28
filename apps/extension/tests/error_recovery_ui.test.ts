@@ -236,7 +236,7 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       expect(btn?.textContent).toBe('Retry Download');
 
       btn?.dispatchEvent({ type: 'click' });
-      expect(executeSpy).toHaveBeenCalledWith('task_err_1', 'retry');
+      expect(executeSpy).toHaveBeenCalledWith('task_err_1', 'retry', btn);
       executeSpy.mockRestore();
     });
 

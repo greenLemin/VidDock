@@ -144,6 +144,20 @@ export class TaskManager {
     return job.info;
   }
 
+  /** Explicitly start a queued download immediately, bypassing maxSimultaneous for user-initiated clicks. */
+  forceStart(taskId: string): TaskInfo {
+    if (this.shuttingDown) throw new Error('Host is shutting down; cannot start a download');
+    const job = this.require(taskId);
+    if (isActive(job.state) || this.running.has(taskId)) {
+      return job.info;
+    }
+    if (job.state === 'queued') {
+      this.startJob(job);
+      return job.info;
+    }
+    throw new Error(`Task ${taskId} is ${job.state} and cannot be force-started`);
+  }
+
   cancel(id: string): TaskInfo {
     const job = this.require(id);
     if (isActive(job.state)) job.abort('cancel');
@@ -216,21 +230,27 @@ export class TaskManager {
     return job;
   }
 
+  private startJob(job: DownloadJob): void {
+    const id = job.req.taskId;
+    if (this.running.has(id)) return;
+    const pendingCleanup = this.taskCleanups.get(id);
+    const startRun = pendingCleanup ? pendingCleanup.catch(() => {}).then(() => job.run()) : job.run();
+    const run = startRun.finally(() => {
+      this.running.delete(id);
+      this.schedule();
+    });
+    // DownloadJob.run never rejects by contract; keep an unexpected rejection from becoming unhandled.
+    void run.catch(() => {});
+    this.running.set(id, run);
+  }
+
   private schedule(): void {
     if (this.shuttingDown) return;
     for (const job of this.jobs.values()) {
       if (this.running.size >= this.maxSimultaneous) return;
       const id = job.req.taskId;
       if (job.state !== 'queued' || this.running.has(id)) continue;
-      const pendingCleanup = this.taskCleanups.get(id);
-      const startRun = pendingCleanup ? pendingCleanup.catch(() => {}).then(() => job.run()) : job.run();
-      const run = startRun.finally(() => {
-        this.running.delete(id);
-        this.schedule();
-      });
-      // DownloadJob.run never rejects by contract; keep an unexpected rejection from becoming unhandled.
-      void run.catch(() => {});
-      this.running.set(id, run);
+      this.startJob(job);
     }
   }
   getCacheInfo(): Promise<WorkDirCacheInfo> {

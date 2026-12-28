@@ -888,7 +888,7 @@ async function verifyDashboardTabs(page) {
   const controls = await tabs.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-controls')));
   record(
     'dashboard tabs: every tab points to the task tabpanel',
-    controls.length === 5 && controls.every((value) => value === 'tasks-container'),
+    controls.length === 6 && controls.every((value) => value === 'tasks-container'),
     controls.join(', '),
   );
   record(

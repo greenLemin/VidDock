@@ -23,7 +23,13 @@ export type HostRequest =
   | { type: 'hello'; id: string }
   | { type: 'download.start'; id: string; request: NativeDownloadRequest }
   | {
-      type: 'download.pause' | 'download.resume' | 'download.cancel' | 'download.remove' | 'download.stop';
+      type:
+        | 'download.pause'
+        | 'download.resume'
+        | 'download.cancel'
+        | 'download.remove'
+        | 'download.stop'
+        | 'download.forceStart';
       id: string;
       taskId: string;
     }
