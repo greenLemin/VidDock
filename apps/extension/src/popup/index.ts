@@ -1993,7 +1993,7 @@ export class PopupController {
     } else {
       taskCountEl.textContent = `${queuedTasks.length} Queued Task${queuedTasks.length > 1 ? 's' : ''}`;
       speedEl.textContent = 'Queued';
-      progressFill.className = 'progress-fill';
+      progressFill.className = 'progress-fill queued';
       progressFill.style.width = '0%';
       progressTrack?.setAttribute('aria-valuenow', '0');
       progressTrack?.setAttribute('aria-valuetext', 'Queued');

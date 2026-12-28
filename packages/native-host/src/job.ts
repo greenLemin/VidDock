@@ -27,7 +27,12 @@ export interface JobContext {
   ffmpeg?: string;
   ffprobe?: string;
   /** Injectable runner used by tests; defaults to ffmpeg.runFfmpeg. */
-  runFfmpeg?: (bin: string, args: string[], signal: AbortSignal) => Promise<FfmpegResult>;
+  runFfmpeg?: (
+    bin: string,
+    args: string[],
+    signal: AbortSignal,
+    onProgress?: (outTimeSec: number) => void,
+  ) => Promise<FfmpegResult>;
   /** Injectable assembler used by tests; defaults to plans.assembleStream. */
   assemble?: (stream: StreamPlan) => Promise<AssembleResult>;
   /** Test override for live playlist poll cadence (production follows the target duration). */
@@ -53,6 +58,14 @@ export class ProgressTracker {
   segDone = 0;
   segTotal = 0;
   stage = '';
+  /** When true (FFmpeg runs), allocate 0..85% download, 85..95% processing, 95..99% verifying, 100% completed. */
+  weightedStages = false;
+  /** 0..1 progress within FFmpeg processing. */
+  processFraction = 0;
+  /** 0..1 progress within output verification. */
+  verifyFraction = 0;
+  /** True when processing/verifying duration is unknown (e.g. live capture or direct remux without duration). */
+  postProcessIndeterminate = false;
   private samples: { t: number; b: number }[] = [];
   private startedAt = Date.now();
 
@@ -71,16 +84,43 @@ export class ProgressTracker {
     return Math.max(0, ((last.b - first.b) / (last.t - first.t)) * 1000);
   }
 
-  snapshot(downloadDone: boolean, now = Date.now()): TaskProgress {
+  snapshot(downloadDone: boolean, now = Date.now(), state?: TaskState): TaskProgress {
     const rate = this.rate(now);
     let total = this.totalBytes;
     if (this.segTotal > 1 && this.segDone > 0)
       total = Math.max(this.bytes, (this.bytes / this.segDone) * this.segTotal);
     let percent: number;
-    if (downloadDone) percent = 100;
-    else if (this.segTotal > 1) percent = (this.segDone / this.segTotal) * 100;
-    else if (total && total > 0) percent = (this.bytes / total) * 100;
-    else percent = 0;
+    if (this.weightedStages) {
+      if (state === 'completed') {
+        percent = 100;
+      } else if (state === 'verifying') {
+        percent = this.postProcessIndeterminate ? 0 : 95 + Math.min(1, Math.max(0, this.verifyFraction)) * 4;
+      } else if (state === 'processing') {
+        percent = this.postProcessIndeterminate ? 0 : 85 + Math.min(1, Math.max(0, this.processFraction)) * 10;
+      } else if (downloadDone) {
+        if (this.verifyFraction > 0 && !this.postProcessIndeterminate) {
+          percent = 95 + Math.min(1, Math.max(0, this.verifyFraction)) * 4;
+        } else if (this.processFraction > 0 && !this.postProcessIndeterminate) {
+          percent = 85 + Math.min(1, Math.max(0, this.processFraction)) * 10;
+        } else {
+          percent = 85;
+        }
+      } else {
+        let rawPercent: number;
+        if (this.segTotal > 1) rawPercent = (this.segDone / this.segTotal) * 100;
+        else if (total && total > 0) rawPercent = (this.bytes / total) * 100;
+        else rawPercent = 0;
+        percent = Math.min(100, Math.max(0, rawPercent)) * 0.85;
+      }
+    } else if (downloadDone) {
+      percent = 100;
+    } else if (this.segTotal > 1) {
+      percent = (this.segDone / this.segTotal) * 100;
+    } else if (total && total > 0) {
+      percent = (this.bytes / total) * 100;
+    } else {
+      percent = 0;
+    }
     percent = Math.min(100, Math.max(0, percent));
     const remaining = total ? Math.max(0, total - this.bytes) : undefined;
     return {
@@ -205,7 +245,11 @@ export class DownloadJob {
     const now = Date.now();
     if (!force && now - this.lastEmit < 250) return;
     this.lastEmit = now;
-    this.info = { ...this.info, progress: this.tracker.snapshot(this.downloadDone), updatedAt: now };
+    this.info = {
+      ...this.info,
+      progress: this.tracker.snapshot(this.downloadDone, now, this.info.state),
+      updatedAt: now,
+    };
     this.ctx.onUpdate(this.info);
   }
 
@@ -346,6 +390,14 @@ export class DownloadJob {
       plans.push(await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
     }
     const streams = plans.flatMap((p) => p.streams.map((s) => ({ ...s, label: s.label || p.label })));
+    const single = plans.length === 1 ? plans[0] : undefined;
+    const singleStream = single?.streams.length === 1 ? single.streams[0] : undefined;
+    const keepOriginal = !!(
+      single?.originalExt &&
+      singleStream &&
+      req.container === 'auto' &&
+      req.subtitleMode !== 'embed'
+    );
     const needsFfmpeg =
       !(plans.length === 1 && plans[0]?.originalExt && req.container === 'auto' && req.subtitleMode !== 'embed') ||
       streams.some((s) => !s.direct);
@@ -366,6 +418,10 @@ export class DownloadJob {
     this.tracker.segTotal = allParts.length;
     const totalDur = Math.max(0, ...plans.map((p) => p.durationSec ?? 0));
     const expectedDuration = totalDur > 0 ? totalDur : req.expectedDurationSec;
+    this.tracker.weightedStages = !keepOriginal;
+    this.tracker.postProcessIndeterminate =
+      this.isLive ||
+      !(typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 0);
 
     // ---- Download ----
     this.setState('downloading');
@@ -461,19 +517,12 @@ export class DownloadJob {
 
     // ---- Process ----
     this.tracker.stage = 'Processing';
+    this.tracker.processFraction = 0;
     this.setState('processing');
     const finalBase = sanitizeFilename(req.fileName || req.title || 'video');
 
     let finalTmp: string;
     let ext: string;
-    const single = plans.length === 1 ? plans[0] : undefined;
-    const singleStream = single?.streams.length === 1 ? single.streams[0] : undefined;
-    const keepOriginal = !!(
-      single?.originalExt &&
-      singleStream &&
-      req.container === 'auto' &&
-      req.subtitleMode !== 'embed'
-    );
     let inputs: MuxInput[] = [];
     if (keepOriginal && single && singleStream) {
       finalTmp = singleStream.file;
@@ -485,7 +534,7 @@ export class DownloadJob {
       if (choice.note) warnings.push(choice.note);
       ext = choice.ext;
       finalTmp = path.join(this.workDir, `output.${ext}`);
-      const args = buildMuxArgs({
+      const muxArgs = buildMuxArgs({
         inputs,
         subtitles: embed,
         choice,
@@ -493,14 +542,31 @@ export class DownloadJob {
         title: req.title,
         layout: req.layout,
       });
-      const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal);
+      const args = ['-progress', 'pipe:1', ...muxArgs];
+      let lastEmittedFraction = 0;
+      const onFfmpegProgress = (outTimeSec: number) => {
+        if (this.tracker.postProcessIndeterminate || !expectedDuration || expectedDuration <= 0) return;
+        const frac = Math.min(1, Math.max(0, outTimeSec / expectedDuration));
+        if (frac > this.tracker.processFraction) {
+          this.tracker.processFraction = frac;
+          const force = frac - lastEmittedFraction >= 0.05;
+          if (force) lastEmittedFraction = frac;
+          this.emit(force);
+        }
+      };
+      const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal, onFfmpegProgress);
       if (r.code !== 0) {
         throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${lastLine(r.stderr)}`, 'FFMPEG_FAILED');
+      }
+      if (!this.tracker.postProcessIndeterminate && this.tracker.processFraction < 1) {
+        this.tracker.processFraction = 1;
+        this.emit(true);
       }
     }
 
     // ---- Verify ----
     this.tracker.stage = 'Verifying';
+    this.tracker.verifyFraction = 0;
     this.setState('verifying');
     if (ffmpeg && ffprobe) {
       const p = inputs.length > 0 ? inputs : await this.probeInputs(streams, ffprobe, procSignal);
@@ -520,6 +586,10 @@ export class DownloadJob {
       warnings = [...warnings, ...v.warnings];
     } else {
       warnings.push('FFmpeg not available: output was not verified');
+    }
+    if (!this.tracker.postProcessIndeterminate) {
+      this.tracker.verifyFraction = 1;
+      this.emit(true);
     }
 
     // ---- Publish ----
@@ -542,7 +612,8 @@ export class DownloadJob {
         }
       }
     }
-    if (warnings.length) this.info = { ...this.info, warnings };
+    const mergedWarnings = Array.from(new Set([...(this.info.warnings ?? []), ...warnings]));
+    if (mergedWarnings.length) this.info = { ...this.info, warnings: mergedWarnings };
     return finalPath;
   }
 

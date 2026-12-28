@@ -55,6 +55,7 @@ export function taskSnapshotSignature(task: DownloadTask): string {
     task.outputBytes ?? 0,
     task.errorCode ?? '',
     task.error ?? '',
+    (task.warnings ?? []).join('\n'),
     task.interrupted ? 1 : 0,
     task.qualityLabel ?? '',
     p?.percent ?? 0,
@@ -63,6 +64,7 @@ export function taskSnapshotSignature(task: DownloadTask): string {
     p?.bytesPerSec ?? 0,
     p?.segmentsDone ?? 0,
     p?.segmentsTotal ?? 0,
+    p?.stage ?? '',
     p?.etaMs ?? 0,
   ].join('|');
 }
@@ -76,16 +78,80 @@ export function hasKnownTotal(task: DownloadTask): boolean {
 /**
  * Live captures with an unknown total (e.g. until-stopped) report percent 0
  * forever; rendering that as "0%" is false. They get an indeterminate bar.
+ * Processing/verifying tasks without known duration metadata also report
+ * percent 0 and fall back to an indeterminate bar.
  * A VOD task with a meaningful percent (derived from segment counts) stays
  * determinate even when the exact total byte count is unknown.
  */
 export function isIndeterminateProgress(task: DownloadTask): boolean {
   const activeOrPaused = isActive(task.state) || task.state === 'paused';
   if (task.isLive && activeOrPaused) return true;
-  if (hasKnownTotal(task)) return false;
   const percent = task.progress?.percent;
-  if (typeof percent === 'number' && Number.isFinite(percent) && percent > 0) return false;
+  const hasPositivePercent = typeof percent === 'number' && Number.isFinite(percent) && percent > 0;
+  if ((task.state === 'processing' || task.state === 'verifying') && !hasPositivePercent) {
+    return true;
+  }
+  if (hasKnownTotal(task)) return false;
+  if (hasPositivePercent) return false;
   return activeOrPaused;
+}
+
+export function progressFillClass(task: DownloadTask, indeterminate = isIndeterminateProgress(task)): string {
+  const classes = ['progress-fill'];
+  if (task.state === 'completed') classes.push('success');
+  else if (task.state === 'failed') classes.push('failed');
+  else if (task.state === 'paused') classes.push('paused');
+  else if (task.state === 'queued') classes.push('queued');
+  else if (task.state === 'cancelled') classes.push('cancelled');
+  if (indeterminate) classes.push('indeterminate');
+  return classes.join(' ');
+}
+
+function getKnownTotalBytes(task: DownloadTask): number | undefined {
+  if (typeof task.outputBytes === 'number' && Number.isFinite(task.outputBytes) && task.outputBytes > 0) {
+    return task.outputBytes;
+  }
+  const total = task.progress?.totalBytes;
+  if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+    return total;
+  }
+  return undefined;
+}
+
+export function formatProgressLeft(task: DownloadTask): string {
+  const stage = task.progress?.stage?.trim() || '';
+  const segmentsTotal = task.progress?.segmentsTotal ?? 0;
+  const segmentsDone = task.progress?.segmentsDone ?? 0;
+  const segmentText = segmentsTotal > 1 ? `${segmentsDone} / ${segmentsTotal} segments` : '';
+  const downloadedText = formatBytes(task.progress?.bytesDownloaded);
+  const knownTotal = getKnownTotalBytes(task);
+  const bytesText = knownTotal ? `${downloadedText} of ${formatBytes(knownTotal)}` : downloadedText;
+
+  if (isIndeterminateProgress(task)) {
+    if (task.state === 'processing' || task.state === 'verifying') {
+      const stageLabel = stage || (task.state === 'processing' ? 'Processing' : 'Verifying');
+      const hasBytes = (task.progress?.bytesDownloaded ?? 0) > 0 || knownTotal !== undefined;
+      return [stageLabel, hasBytes ? bytesText : '', segmentText].filter(Boolean).join(' • ');
+    }
+    return [stage, `${downloadedText} captured`, segmentText].filter(Boolean).join(' • ');
+  }
+
+  const percent = Math.round(task.progress?.percent || 0);
+  return [stage, `${percent}%`, bytesText, segmentText].filter(Boolean).join(' • ');
+}
+
+export function formatProgressRight(task: DownloadTask): string {
+  const elapsedMs = task.progress?.elapsedMs;
+  const elapsed = elapsedMs ? `${formatDuration(Math.round(elapsedMs / 1000))} elapsed` : '';
+  if (task.state === 'processing' || task.state === 'verifying') {
+    return elapsed;
+  }
+  const speed = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
+  if (isIndeterminateProgress(task)) {
+    return [speed, elapsed].filter(Boolean).join(' • ');
+  }
+  const eta = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
+  return [speed, eta].filter(Boolean).join(' • ');
 }
 
 export interface FinishedCounts {
@@ -1099,6 +1165,9 @@ export class DashboardController {
       card.appendChild(errBanner);
     }
 
+    // Warning banner if any
+    this.updateWarningBanner(card, task);
+
     // Progress Section (determinate, or indeterminate for live/unknown totals)
     card.appendChild(this.buildProgressSection(task));
 
@@ -1149,27 +1218,84 @@ export class DashboardController {
     actions.appendChild(button);
   }
 
+  private renderWarningBannerContent(banner: HTMLElement, warnings: readonly string[]): void {
+    banner.innerHTML = '';
+    const label = document.createElement('span');
+    label.className = 'task-warning-label';
+    label.textContent = warnings.length === 1 ? 'Warning:' : 'Warnings:';
+    banner.appendChild(label);
+
+    if (warnings.length === 1) {
+      const text = document.createElement('span');
+      text.className = 'task-warning-text';
+      text.textContent = warnings[0]!;
+      banner.appendChild(text);
+    } else {
+      const list = document.createElement('ul');
+      list.className = 'task-warning-list';
+      for (const warning of warnings) {
+        const item = document.createElement('li');
+        item.textContent = warning;
+        list.appendChild(item);
+      }
+      banner.appendChild(list);
+    }
+  }
+
+  private updateWarningBanner(card: HTMLElement, task: DownloadTask): void {
+    const warnings = (task.warnings ?? []).filter((w) => typeof w === 'string' && w.trim().length > 0);
+    let banner = card.querySelector<HTMLElement>('.task-warning-banner');
+    if (warnings.length === 0) {
+      if (banner) {
+        if (typeof banner.remove === 'function') banner.remove();
+        else if (banner.parentElement && typeof banner.parentElement.removeChild === 'function') {
+          banner.parentElement.removeChild(banner);
+        } else {
+          banner.classList.add('hidden');
+          banner.innerHTML = '';
+        }
+      }
+      return;
+    }
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.className = 'task-warning-banner';
+      banner.setAttribute('role', 'status');
+      const progressSection = card.querySelector<HTMLElement>('.task-progress-section');
+      if (progressSection && typeof card.insertBefore === 'function') {
+        card.insertBefore(banner, progressSection);
+      } else {
+        card.appendChild(banner);
+      }
+    }
+    banner.classList.remove('hidden');
+    this.renderWarningBannerContent(banner, warnings);
+  }
+
   private liveProgressText(task: DownloadTask): string {
     return `Live capture — ${formatBytes(task.progress?.bytesDownloaded)} captured`;
   }
 
-  private progressLeftText(task: DownloadTask): string {
-    if (isIndeterminateProgress(task)) {
-      return `${formatBytes(task.progress?.bytesDownloaded)} captured`;
+  private indeterminateValueText(task: DownloadTask): string {
+    if (task.state === 'processing' || task.state === 'verifying') {
+      return task.progress?.stage?.trim() || (task.state === 'processing' ? 'Processing' : 'Verifying');
     }
-    const percent = Math.round(task.progress?.percent || 0);
-    return `${percent}% • ${formatBytes(task.progress?.bytesDownloaded)} of ${formatBytes(task.outputBytes || task.progress?.totalBytes)}`;
+    return this.liveProgressText(task);
+  }
+
+  private indeterminateAriaLabel(task: DownloadTask): string {
+    if (task.isLive && task.state !== 'processing' && task.state !== 'verifying') {
+      return `Live capture progress for ${task.title}`;
+    }
+    return `Download progress for ${task.title}`;
+  }
+
+  private progressLeftText(task: DownloadTask): string {
+    return formatProgressLeft(task);
   }
 
   private progressRightText(task: DownloadTask): string {
-    const speed = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
-    if (isIndeterminateProgress(task)) {
-      const elapsedMs = task.progress?.elapsedMs;
-      const elapsed = elapsedMs ? `${formatDuration(Math.round(elapsedMs / 1000))} elapsed` : '';
-      return [speed, elapsed].filter(Boolean).join(' • ');
-    }
-    const eta = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
-    return [speed, eta].filter(Boolean).join(' • ');
+    return formatProgressRight(task);
   }
 
   private buildProgressSection(task: DownloadTask): HTMLElement {
@@ -1185,16 +1311,16 @@ export class DashboardController {
 
     const fill = document.createElement('div');
     if (indeterminate) {
-      track.setAttribute('aria-valuetext', this.liveProgressText(task));
-      track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
-      fill.className = 'progress-fill indeterminate';
+      track.setAttribute('aria-valuetext', this.indeterminateValueText(task));
+      track.setAttribute('aria-label', this.indeterminateAriaLabel(task));
+      fill.className = progressFillClass(task, true);
       fill.style.width = '';
     } else {
       const percent = Math.round(task.progress?.percent || 0);
       track.setAttribute('aria-valuenow', String(percent));
       track.setAttribute('aria-label', `Download progress for ${task.title}`);
       if (task.state === 'failed') track.setAttribute('aria-valuetext', `Failed at ${percent}%`);
-      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : ''}`;
+      fill.className = progressFillClass(task, false);
       fill.style.width = `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
     }
     track.appendChild(fill);
@@ -1225,6 +1351,7 @@ export class DashboardController {
       titleEl.textContent = task.title;
       titleEl.title = task.title;
     }
+    this.updateWarningBanner(card, task);
     this.updateProgressSection(card, task);
   }
 
@@ -1239,8 +1366,8 @@ export class DashboardController {
     if (track) {
       if (indeterminate) {
         track.removeAttribute('aria-valuenow');
-        track.setAttribute('aria-valuetext', this.liveProgressText(task));
-        track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
+        track.setAttribute('aria-valuetext', this.indeterminateValueText(task));
+        track.setAttribute('aria-label', this.indeterminateAriaLabel(task));
         track.classList.add('indeterminate');
       } else {
         track.setAttribute('aria-valuenow', String(percent));
@@ -1251,7 +1378,7 @@ export class DashboardController {
       }
     }
     if (fill) {
-      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : indeterminate ? ' indeterminate' : ''}`;
+      fill.className = progressFillClass(task, indeterminate);
       fill.style.width = indeterminate ? '' : `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
     }
     if (left) left.textContent = this.progressLeftText(task);
