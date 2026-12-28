@@ -7,6 +7,7 @@ import type {
   NativeStatus,
   PopupState,
   Quality,
+  RefreshResult,
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
@@ -198,9 +199,12 @@ export class PopupController {
   private unselectedItemIds = new Set<string>();
   private allDeselected = false;
   private isDownloadingAll = false;
+  private isRescanning = false;
   private uiPort: chrome.runtime.Port | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private stateRefreshResolve: ((completed: boolean) => void) | null = null;
+  private rescanStatusTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeStatusTimer: ReturnType<typeof setInterval> | null = null;
   private nativeStatusPollInFlight = false;
   private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -233,9 +237,10 @@ export class PopupController {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.stateRefreshTimer !== null) {
-      clearTimeout(this.stateRefreshTimer);
-      this.stateRefreshTimer = null;
+    this.cancelPendingStateRefresh();
+    if (this.rescanStatusTimer !== null) {
+      clearTimeout(this.rescanStatusTimer);
+      this.rescanStatusTimer = null;
     }
     if (this.nativeStatusTimer !== null) {
       clearInterval(this.nativeStatusTimer);
@@ -603,7 +608,20 @@ export class PopupController {
     this.pendingTimers.add(timer);
   }
 
+  private cancelPendingStateRefresh(): void {
+    if (this.stateRefreshTimer !== null) {
+      clearTimeout(this.stateRefreshTimer);
+      this.stateRefreshTimer = null;
+    }
+    if (this.stateRefreshResolve !== null) {
+      const resolve = this.stateRefreshResolve;
+      this.stateRefreshResolve = null;
+      resolve(false);
+    }
+  }
+
   private async refreshState(): Promise<void> {
+    this.cancelPendingStateRefresh();
     try {
       const response = await chrome.runtime.sendMessage<unknown, BgResponse<PopupState>>({
         type: 'getState',
@@ -670,10 +688,12 @@ export class PopupController {
    */
   private setFatalErrorSurface(fatal: boolean): void {
     const section = document.getElementById('media-section-header');
+    const rescanStatus = document.getElementById('rescan-status');
     const list = document.getElementById('media-list');
     const empty = document.getElementById('empty-state');
     if (fatal) {
       section?.classList.add('hidden');
+      rescanStatus?.classList.add('hidden');
       list?.classList.add('hidden');
       empty?.classList.add('hidden');
     } else {
@@ -699,21 +719,109 @@ export class PopupController {
     }
   }
 
+  private setRescanButtonsBusy(scanning: boolean): void {
+    this.isRescanning = scanning;
+    const refreshBtn = document.getElementById('btn-refresh-media') as HTMLButtonElement | null;
+    if (refreshBtn) {
+      refreshBtn.disabled = scanning;
+      refreshBtn.classList.toggle('is-scanning', scanning);
+      if (scanning) {
+        refreshBtn.setAttribute('aria-busy', 'true');
+      } else if (typeof refreshBtn.removeAttribute === 'function') {
+        refreshBtn.removeAttribute('aria-busy');
+      }
+      const label = document.getElementById('btn-refresh-media-label');
+      if (label) {
+        label.textContent = scanning ? 'Scanning…' : 'Rescan';
+      } else {
+        refreshBtn.textContent = scanning ? 'Scanning…' : 'Rescan';
+      }
+    }
+
+    const emptyRescanBtn = document.getElementById('btn-empty-rescan') as HTMLButtonElement | null;
+    if (emptyRescanBtn) {
+      emptyRescanBtn.disabled = scanning;
+      if (scanning) {
+        emptyRescanBtn.setAttribute('aria-busy', 'true');
+      } else if (typeof emptyRescanBtn.removeAttribute === 'function') {
+        emptyRescanBtn.removeAttribute('aria-busy');
+      }
+      emptyRescanBtn.textContent = scanning ? 'Scanning…' : 'Rescan Current Page';
+    }
+  }
+
+  private setRescanStatus(message: string | null, isError = false): void {
+    if (this.rescanStatusTimer !== null) {
+      clearTimeout(this.rescanStatusTimer);
+      this.rescanStatusTimer = null;
+    }
+    const statusEl = document.getElementById('rescan-status');
+    if (!statusEl) return;
+    if (!message) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+      statusEl.classList.remove('is-error');
+      return;
+    }
+    statusEl.textContent = message;
+    statusEl.classList.remove('hidden');
+    statusEl.classList.toggle('is-error', isError);
+  }
+
   private async rescanMedia(): Promise<void> {
-    if (!this.state) return;
+    if (!this.state || this.isRescanning) return;
+    this.cancelPendingStateRefresh();
+    this.setRescanButtonsBusy(true);
+    this.setRescanStatus('Scanning page for media…');
+
     try {
-      await chrome.runtime.sendMessage({
+      const response = await chrome.runtime.sendMessage<unknown, BgResponse<RefreshResult | undefined>>({
         type: 'refresh',
         tabId: this.state.tabId,
       });
-      if (this.stateRefreshTimer !== null) {
-        clearTimeout(this.stateRefreshTimer);
+      if (this.disposed) return;
+
+      if (response && !response.ok) {
+        this.setRescanStatus(response.error || 'Could not scan this page.', true);
+        return;
       }
-      this.stateRefreshTimer = setTimeout(() => {
-        this.stateRefreshTimer = null;
-        void this.refreshState();
-      }, 300);
-    } catch {}
+
+      if (response?.ok && response.data && response.data.injected === false) {
+        this.setRescanStatus('This page cannot be scanned for embedded media.', true);
+        await this.refreshState();
+        return;
+      }
+
+      const completedWait = await new Promise<boolean>((resolve) => {
+        this.stateRefreshResolve = resolve;
+        this.stateRefreshTimer = setTimeout(() => {
+          this.stateRefreshTimer = null;
+          this.stateRefreshResolve = null;
+          resolve(true);
+        }, 300);
+      });
+      if (!completedWait || this.disposed) return;
+
+      await this.refreshState();
+      if (this.disposed) return;
+
+      const count = this.state?.items.length ?? 0;
+      const summary =
+        count === 0
+          ? 'Scan complete — no media found.'
+          : `Scan complete — ${count} ${count === 1 ? 'item' : 'items'} detected.`;
+      this.setRescanStatus(summary);
+    } catch {
+      if (!this.disposed) {
+        this.setRescanStatus('Could not scan this page.', true);
+      }
+    } finally {
+      if (!this.disposed) {
+        this.setRescanButtonsBusy(false);
+      } else {
+        this.isRescanning = false;
+      }
+    }
   }
 
   private render(): void {

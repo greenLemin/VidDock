@@ -119,14 +119,25 @@
               title="Rescan page (Alt+R)"
               aria-label="Rescan current page"
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <svg
+                class="rescan-icon"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                aria-hidden="true"
+              >
                 <path d="M23 4v6h-6M1 20v-6h6" />
                 <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
               </svg>
-              Rescan
+              <span id="btn-refresh-media-label">Rescan</span>
             </button>
           </div>
         </div>
+
+        <div id="rescan-status" class="rescan-status hidden" role="status" aria-live="polite"></div>
 
         <!-- Media Cards List -->
         <div id="media-list" class="media-list"></div>

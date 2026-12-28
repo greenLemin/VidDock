@@ -250,20 +250,42 @@ describe('Background Message Routing & Handlers', () => {
       expect(res.data.tabTitle).toBe('Active Window Tab');
     });
 
-    it('handles refresh with valid tabId and reinjects detector scripts', async () => {
-      const clearSpy = vi.spyOn(mediaStore, 'clearTabMedia').mockResolvedValue();
+    it('handles refresh with valid tabId by clearing only dom media and reinjecting detector scripts', async () => {
+      const clearBySourceSpy = vi.spyOn(mediaStore, 'clearTabMediaBySource').mockResolvedValue(1);
+      const clearAllSpy = vi.spyOn(mediaStore, 'clearTabMedia').mockResolvedValue();
       const req: BgRequest = { type: 'refresh', tabId: 12 };
 
-      const res = await new Promise<TestResponse>((resolve) => {
-        handleRuntimeMessage(req, extensionSender, (response) => resolve(response as TestResponse));
+      const res = await new Promise<TestResponse<{ injected: boolean; error?: string }>>((resolve) => {
+        handleRuntimeMessage(req, extensionSender, (response) =>
+          resolve(response as TestResponse<{ injected: boolean; error?: string }>),
+        );
       });
 
       expect(res.ok).toBe(true);
-      expect(clearSpy).toHaveBeenCalledWith(12);
+      expect(res.data).toEqual({ injected: true });
+      expect(clearBySourceSpy).toHaveBeenCalledWith(12, ['dom']);
+      expect(clearAllSpy).not.toHaveBeenCalled();
       expect(mockChrome.scripting.executeScript).toHaveBeenCalledWith({
         target: { tabId: 12, allFrames: true },
         files: ['content_video.js', 'content_mediasite.js'],
       });
+    });
+
+    it('reports restricted tabs cleanly when executeScript fails during refresh', async () => {
+      const clearBySourceSpy = vi.spyOn(mediaStore, 'clearTabMediaBySource').mockResolvedValue(0);
+      mockChrome.scripting.executeScript.mockRejectedValue(new Error('Cannot access a chrome:// URL'));
+      const req: BgRequest = { type: 'refresh', tabId: 14 };
+
+      const res = await new Promise<TestResponse<{ injected: boolean; error?: string }>>((resolve) => {
+        handleRuntimeMessage(req, extensionSender, (response) =>
+          resolve(response as TestResponse<{ injected: boolean; error?: string }>),
+        );
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.data.injected).toBe(false);
+      expect(res.data.error).toContain('chrome://');
+      expect(clearBySourceSpy).toHaveBeenCalledWith(14, ['dom']);
     });
 
     it('rejects refresh when tabId <= 0', async () => {

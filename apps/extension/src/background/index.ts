@@ -301,16 +301,23 @@ export function handleRuntimeMessage(
             sendResponse({ ok: false, error: 'Invalid tab ID' });
             break;
           }
-          await mediaStore.clearTabMedia(req.tabId);
+          await mediaStore.clearTabMediaBySource(req.tabId, ['dom']);
+          let injected = false;
+          let error: string | undefined;
           try {
             if (typeof chrome !== 'undefined' && chrome.scripting?.executeScript) {
               await chrome.scripting.executeScript({
                 target: { tabId: req.tabId, allFrames: true },
                 files: ['content_video.js', 'content_mediasite.js'],
               });
+              injected = true;
+            } else {
+              error = 'Page scanning is unavailable in this browser context.';
             }
-          } catch {}
-          sendResponse({ ok: true, data: undefined });
+          } catch (err: unknown) {
+            error = err instanceof Error && err.message ? err.message : 'This page cannot be scanned.';
+          }
+          sendResponse({ ok: true, data: error ? { injected, error } : { injected } });
           break;
         }
 

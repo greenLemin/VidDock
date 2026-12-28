@@ -213,7 +213,9 @@ describe('Popup Controller & Host Warning Tests', () => {
       'btn-open-dashboard',
       'btn-open-settings',
       'btn-refresh-media',
+      'btn-refresh-media-label',
       'btn-empty-rescan',
+      'rescan-status',
       'btn-download-all',
       'dock-view-all',
       'media-count',
@@ -236,6 +238,7 @@ describe('Popup Controller & Host Warning Tests', () => {
         id === 'dashboard-empty-state' ||
         id === 'popup-error-banner' ||
         id === 'popup-reconnect-status' ||
+        id === 'rescan-status' ||
         id === 'dashboard-error-banner' ||
         id === 'dashboard-reconnect-status'
       ) {
@@ -1154,5 +1157,221 @@ describe('Popup Controller & Host Warning Tests', () => {
 
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
+  });
+
+  it('rescanMedia disables rescan buttons, prevents overlapping runs, and announces scan status', async () => {
+    vi.useFakeTimers();
+    const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+    expect(htmlContent).toMatch(/<div[^>]*id="rescan-status"[^>]*aria-live="polite"/);
+
+    const detectedItem: MediaItem = {
+      id: 'net_1',
+      tabId: 15,
+      kind: 'hls',
+      url: 'https://cdn.example.com/master.m3u8',
+      title: 'Preserved Stream',
+      pageUrl: 'https://example.com/watch',
+      qualities: [{ id: 'q1', label: '1080p', ref: 'https://cdn.example.com/1080.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const initialState: PopupState = {
+      tabId: 15,
+      tabTitle: 'Watch Page',
+      tabUrl: 'https://example.com/watch',
+      items: [detectedItem],
+      tasks: [],
+      settings: {
+        preferredQuality: 'best',
+        container: 'auto',
+        filenameTemplate: '{title}',
+        maxSimultaneous: 3,
+        segmentConcurrency: 6,
+        maxRetries: 5,
+        retryBaseMs: 1000,
+        notifications: true,
+        theme: 'system',
+        subtitleMode: 'separate',
+        outputDir: '',
+        directViaChrome: true,
+        minDirectBytes: 262144,
+        dualStreamLayout: 'side-by-side',
+      },
+      native: { connected: true, version: '1.1.0', ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+      scanning: false,
+    };
+
+    let resolveRefresh!: (val: unknown) => void;
+    const refreshMessagePromise = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const req = msg as { type?: string };
+      if (req.type === 'refresh') {
+        return refreshMessagePromise;
+      }
+      if (req.type === 'getState') {
+        return { ok: true, data: initialState };
+      }
+      return { ok: true, data: undefined };
+    });
+
+    const controller = new PopupController();
+    (controller as unknown as { state: PopupState }).state = initialState;
+
+    const refreshBtn = elements.get('btn-refresh-media')!;
+    const refreshLabel = elements.get('btn-refresh-media-label')!;
+    const emptyRescanBtn = elements.get('btn-empty-rescan')!;
+    const statusEl = elements.get('rescan-status')!;
+
+    const firstRun = (controller as unknown as { rescanMedia: () => Promise<void> }).rescanMedia();
+
+    // While scanning, buttons are disabled, spinner class is active, and status announces scanning
+    expect(refreshBtn.disabled).toBe(true);
+    expect(emptyRescanBtn.disabled).toBe(true);
+    expect(refreshBtn.classList.contains('is-scanning')).toBe(true);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(refreshLabel.textContent).toBe('Scanning…');
+    expect(statusEl.classList.contains('hidden')).toBe(false);
+    expect(statusEl.textContent).toContain('Scanning');
+
+    // Overlapping call is ignored while first rescan is in flight
+    await (controller as unknown as { rescanMedia: () => Promise<void> }).rescanMedia();
+    expect(sendSpy.mock.calls.filter((c) => (c[0] as { type?: string })?.type === 'refresh')).toHaveLength(1);
+
+    resolveRefresh({ ok: true, data: { injected: true } });
+    await vi.advanceTimersByTimeAsync(300);
+    await firstRun;
+
+    // After completion, buttons are re-enabled and status reports detected item count
+    expect(refreshBtn.disabled).toBe(false);
+    expect(emptyRescanBtn.disabled).toBe(false);
+    expect(refreshBtn.classList.contains('is-scanning')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-busy')).toBeNull();
+    expect(refreshLabel.textContent).toBe('Rescan');
+    expect(statusEl.classList.contains('hidden')).toBe(false);
+    expect(statusEl.textContent).toBe('Scan complete — 1 item detected.');
+
+    controller.dispose();
+  });
+
+  it('rescanMedia restores buttons and reports restricted pages cleanly when injection fails', async () => {
+    const restrictedState: PopupState = {
+      tabId: 22,
+      tabTitle: 'Extensions',
+      tabUrl: 'chrome://extensions',
+      items: [],
+      tasks: [],
+      settings: {
+        preferredQuality: 'best',
+        container: 'auto',
+        filenameTemplate: '{title}',
+        maxSimultaneous: 3,
+        segmentConcurrency: 6,
+        maxRetries: 5,
+        retryBaseMs: 1000,
+        notifications: true,
+        theme: 'system',
+        subtitleMode: 'separate',
+        outputDir: '',
+        directViaChrome: true,
+        minDirectBytes: 262144,
+        dualStreamLayout: 'side-by-side',
+      },
+      native: { connected: true, version: '1.1.0', ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+      scanning: false,
+    };
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const req = msg as { type?: string };
+      if (req.type === 'refresh') {
+        return { ok: true, data: { injected: false, error: 'Cannot access a chrome:// URL' } };
+      }
+      if (req.type === 'getState') {
+        return { ok: true, data: restrictedState };
+      }
+      return { ok: true, data: undefined };
+    });
+
+    const controller = new PopupController();
+    (controller as unknown as { state: PopupState }).state = restrictedState;
+
+    const refreshBtn = elements.get('btn-refresh-media')!;
+    const emptyRescanBtn = elements.get('btn-empty-rescan')!;
+    const statusEl = elements.get('rescan-status')!;
+
+    await (controller as unknown as { rescanMedia: () => Promise<void> }).rescanMedia();
+
+    expect(refreshBtn.disabled).toBe(false);
+    expect(emptyRescanBtn.disabled).toBe(false);
+    expect(refreshBtn.classList.contains('is-scanning')).toBe(false);
+    expect(statusEl.classList.contains('hidden')).toBe(false);
+    expect(statusEl.classList.contains('is-error')).toBe(true);
+    expect(statusEl.textContent).toContain('cannot be scanned');
+
+    controller.dispose();
+  });
+
+  it('cancels pending rescan refresh timer when refreshState runs first', async () => {
+    vi.useFakeTimers();
+    const baseState: PopupState = {
+      tabId: 30,
+      tabTitle: 'Page',
+      tabUrl: 'https://example.com',
+      items: [],
+      tasks: [],
+      settings: {
+        preferredQuality: 'best',
+        container: 'auto',
+        filenameTemplate: '{title}',
+        maxSimultaneous: 3,
+        segmentConcurrency: 6,
+        maxRetries: 5,
+        retryBaseMs: 1000,
+        notifications: true,
+        theme: 'system',
+        subtitleMode: 'separate',
+        outputDir: '',
+        directViaChrome: true,
+        minDirectBytes: 262144,
+        dualStreamLayout: 'side-by-side',
+      },
+      native: { connected: true, version: '1.1.0', ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+      scanning: false,
+    };
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const req = msg as { type?: string };
+      if (req.type === 'refresh') return { ok: true, data: { injected: true } };
+      if (req.type === 'getState') return { ok: true, data: baseState };
+      return { ok: true, data: undefined };
+    });
+
+    const controller = new PopupController();
+    (controller as unknown as { state: PopupState }).state = baseState;
+
+    const rescanPromise = (controller as unknown as { rescanMedia: () => Promise<void> }).rescanMedia();
+    // Flush the refresh sendMessage microtask so rescanMedia is waiting on the 300ms timer
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // External refreshState runs before the 300ms timer fires
+    await (controller as unknown as { refreshState: () => Promise<void> }).refreshState();
+    await rescanPromise;
+
+    // Advancing past 300ms should NOT trigger a second getState
+    await vi.advanceTimersByTimeAsync(500);
+    const getStateCalls = sendSpy.mock.calls.filter((c) => (c[0] as { type?: string })?.type === 'getState');
+    expect(getStateCalls).toHaveLength(1);
+    expect(elements.get('btn-refresh-media')!.disabled).toBe(false);
+
+    controller.dispose();
   });
 });
