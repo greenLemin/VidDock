@@ -260,50 +260,107 @@ export function routeKey(url: string): string {
   return `${u.origin}${u.pathname}${qs ? `?${qs}` : ''}${routeLikeFragment}`;
 }
 
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!v4) return undefined;
+  const octets = v4.slice(1).map(Number);
+  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) return undefined;
+  return octets as [number, number, number, number];
+}
+
+function parseIpv6Groups(host: string): number[] | undefined {
+  let normalized = host;
+  const trailingV4 = /:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(normalized);
+  if (trailingV4) {
+    const octets = parseIpv4Octets(trailingV4[1]!);
+    if (!octets) return undefined;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, trailingV4.index)}:${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return undefined;
+  const parsePart = (part: string): number[] | undefined => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]!);
+  if (!left) return undefined;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  const right = parsePart(halves[1]!);
+  if (!right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 /**
- * True for literal private/loopback/link-local/dev addresses and `localhost` names.
+ * True for literal private/loopback/link-local/multicast/reserved/dev addresses and local names.
  *
- * Used both for poster privacy (SEC-D1) and native-host request filtering (SEC-D2). DNS names are
- * not resolved here; this only classifies the literal hostname the URL parser produced (URL
- * normalisation already turns decimal/hex IPv4 variants into dotted-quad form).
+ * Used both for poster privacy (SEC-D1) and native-host request filtering (SEC-D2). Synchronous
+ * and browser-safe; DNS resolution is handled separately in the native host.
  */
 export function isPrivateOrLocalHostname(rawHostname: string): boolean {
   let host = (rawHostname ?? '').trim().toLowerCase().replace(/\.$/, '');
   if (!host) return false;
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
 
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === 'local' || host.endsWith('.local')) return true;
   if (host === '::1' || host === '::' || host === '0.0.0.0') return true;
 
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
-  if (mapped) return isPrivateOrLocalHostname(mapped[1]!);
-
-  // IPv4-mapped IPv6 in canonical hex form (`[::ffff:7f00:1]`), which is how WHATWG URL normalises
-  // `[::ffff:127.0.0.1]`. Without this, loopback/private addresses are reachable via mapped IPv6.
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1]!, 16);
-    const lo = parseInt(mappedHex[2]!, 16);
-    return isPrivateOrLocalHostname(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
-  }
-
-  // IPv6 with an embedded dotted IPv4 tail (e.g. `64:ff9b::192.168.1.1`).
   if (host.includes(':')) {
+    const groups = parseIpv6Groups(host);
+    if (groups) {
+      const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ];
+      // Unspecified (::) and loopback (::1).
+      if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+        return true;
+      }
+      // IPv4-mapped IPv6 (::ffff:0:0/96), including WHATWG hex-normalized forms.
+      if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+        return isPrivateOrLocalHostname(`${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`);
+      }
+      // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48).
+      if (g0 === 0x0064 && g1 === 0xff9b) {
+        if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+        if (g2 === 0x0001) return true;
+      }
+      // Link-local (fe80::/10), deprecated site-local (fec0::/10), unique-local (fc00::/7), multicast (ff00::/8).
+      if ((g0 & 0xffc0) === 0xfe80) return true;
+      if ((g0 & 0xffc0) === 0xfec0) return true;
+      if ((g0 & 0xfe00) === 0xfc00) return true;
+      if ((g0 & 0xff00) === 0xff00) return true;
+      return false;
+    }
     const trailingV4 = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
     if (trailingV4) return isPrivateOrLocalHostname(trailingV4[1]!);
-  }
-
-  if (/^[0-9a-f:]+$/i.test(host) && host.includes(':')) {
-    // IPv6 link-local (fe80::/10), unique-local (fc00::/7), and deprecated site-local (fec0::/10).
-    if (/^(?:fe[89ab][0-9a-f]?:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fec[0-9a-f]?:)/i.test(host)) return true;
     return false;
   }
 
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!v4) return false;
-  const octets = v4.slice(1).map(Number);
-  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) return false;
-  const [a, b] = octets as [number, number, number, number];
+  // Single-label hostnames without dots (e.g. `intranet`, `nas`, `metadata`) are local/private.
+  if (!host.includes('.')) return true;
+
+  const octets = parseIpv4Octets(host);
+  if (!octets) return false;
+  const [a, b] = octets;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
@@ -311,6 +368,7 @@ export function isPrivateOrLocalHostname(rawHostname: string): boolean {
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
   if (a === 192 && b === 0) return true; // 192.0.0.0/24 + 192.0.2.0/24 documentation
   if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved & broadcast
   return false;
 }
 

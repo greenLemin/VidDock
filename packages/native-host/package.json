@@ -10,6 +10,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@viddock/shared": "*"
+    "@viddock/shared": "*",
+    "undici": "^7.30.5"
   }
 }

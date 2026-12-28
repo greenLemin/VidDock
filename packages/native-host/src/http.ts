@@ -1,8 +1,10 @@
+import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { backoffDelay, isPrivateOrLocalHostname, isRetryableStatus, parseRetryAfter } from '@viddock/shared';
+import { Agent } from 'undici';
+import { backoffDelay, isHttpUrl, isPrivateOrLocalHostname, isRetryableStatus, parseRetryAfter } from '@viddock/shared';
 import type { DownloadOptions, RequestHeaders } from '@viddock/shared';
 
 export class HttpError extends Error {
@@ -33,6 +35,8 @@ export interface FetchTarget {
   range?: RangeSpec;
 }
 
+export type DnsLookupFn = (hostname: string, options: { all: true; verbatim: true }) => Promise<dns.LookupAddress[]>;
+
 export interface HttpClientOptions {
   /** Origin that may receive the deprecated `headers.cookie` value (normally the primary track). */
   legacyCookieOrigin?: string;
@@ -47,6 +51,8 @@ export interface HttpClientOptions {
   requestTimeoutMs?: number;
   /** Idle threshold for streaming media downloads: a download is only aborted when no bytes arrive for this long. */
   downloadTimeoutMs?: number;
+  /** Optional DNS lookup implementation used by the DNS-pinning dispatcher (defaults to `node:dns`). */
+  dnsLookup?: DnsLookupFn;
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
@@ -81,6 +87,132 @@ function safeHostname(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function defaultDnsLookup(hostname: string, options: { all: true; verbatim: true }): Promise<dns.LookupAddress[]> {
+  return dns.promises.lookup(hostname, options);
+}
+
+type LookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | dns.LookupAddress[],
+  family?: number,
+) => void;
+
+/**
+ * Custom `connect.lookup` hook for `undici.Agent` that resolves all A/AAAA records once, rejects
+ * any private/reserved address with non-retryable `PRIVATE_ADDRESS_BLOCKED`, and returns the
+ * validated IP directly to the socket to prevent DNS rebinding between check and connect.
+ */
+export function createPinnedLookup(
+  dnsLookup: DnsLookupFn = defaultDnsLookup,
+  isBlocked: (host: string) => boolean = isPrivateOrLocalHostname,
+) {
+  return (hostname: string, options: dns.LookupOptions | number | LookupCallback, callback?: LookupCallback): void => {
+    let opts: dns.LookupOptions;
+    let cb: LookupCallback;
+    if (typeof options === 'function') {
+      opts = {};
+      cb = options;
+    } else if (typeof options === 'number') {
+      opts = { family: options };
+      cb = callback!;
+    } else {
+      opts = options ?? {};
+      cb = callback!;
+    }
+
+    if (isBlocked(hostname)) {
+      cb(
+        new HttpError(
+          `Blocked request to a private/loopback address (${hostname}); the manifest origin is public`,
+          undefined,
+          'PRIVATE_ADDRESS_BLOCKED',
+          false,
+        ) as NodeJS.ErrnoException,
+        opts.all ? [] : '',
+      );
+      return;
+    }
+
+    dnsLookup(hostname, { all: true, verbatim: true })
+      .then((records) => {
+        if (!Array.isArray(records) || records.length === 0) {
+          const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`) as NodeJS.ErrnoException;
+          err.code = 'ENOTFOUND';
+          cb(err, opts.all ? [] : '');
+          return;
+        }
+        for (const record of records) {
+          if (isBlocked(record.address)) {
+            cb(
+              new HttpError(
+                `Blocked request to a private/loopback address (${hostname} -> ${record.address}); the manifest origin is public`,
+                undefined,
+                'PRIVATE_ADDRESS_BLOCKED',
+                false,
+              ) as NodeJS.ErrnoException,
+              opts.all ? [] : '',
+            );
+            return;
+          }
+        }
+        const family = opts.family === 4 || opts.family === 6 ? opts.family : undefined;
+        const filtered = family ? records.filter((r) => r.family === family) : records;
+        if (filtered.length === 0) {
+          const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`) as NodeJS.ErrnoException;
+          err.code = 'ENOTFOUND';
+          cb(err, opts.all ? [] : '');
+          return;
+        }
+        if (opts.all) {
+          cb(null, filtered);
+        } else {
+          cb(null, filtered[0]!.address, filtered[0]!.family);
+        }
+      })
+      .catch((err: unknown) => {
+        cb(err as NodeJS.ErrnoException, opts.all ? [] : '');
+      });
+  };
+}
+
+/**
+ * Apply `strict-origin-when-cross-origin` to a `Referer` header value:
+ * - same-origin: full URL with credentials and fragment stripped
+ * - cross-origin HTTPS -> HTTP downgrade: omitted (`undefined`)
+ * - other cross-origin: origin only (`https://example.com/`)
+ */
+export function formatReferer(rawReferer: string | undefined, targetUrl: string): string | undefined {
+  if (!rawReferer) return undefined;
+  let ref: URL;
+  let target: URL;
+  try {
+    ref = new URL(rawReferer);
+    target = new URL(targetUrl);
+  } catch {
+    return undefined;
+  }
+  if (ref.protocol !== 'http:' && ref.protocol !== 'https:') return undefined;
+  ref.username = '';
+  ref.password = '';
+  ref.hash = '';
+  if (ref.origin.toLowerCase() === target.origin.toLowerCase()) {
+    return ref.toString();
+  }
+  if (ref.protocol === 'https:' && target.protocol !== 'https:') {
+    return undefined;
+  }
+  return `${ref.origin}/`;
+}
+
+function findHttpError(e: unknown): HttpError | undefined {
+  let cur: unknown = e;
+  for (let depth = 0; depth < 6 && cur != null; depth++) {
+    if (cur instanceof HttpError) return cur;
+    cur = typeof cur === 'object' ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return undefined;
 }
 
 interface RequestContext {
@@ -211,6 +343,8 @@ export class HttpClient {
   private readonly requestTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
   private readonly privateAddressesAllowed: boolean;
+  private readonly dnsLookup: DnsLookupFn;
+  private dispatcher?: Agent;
 
   constructor(
     private readonly headers: RequestHeaders,
@@ -219,6 +353,7 @@ export class HttpClient {
   ) {
     this.requestTimeoutMs = Math.max(1, Math.floor(clientOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
     this.downloadTimeoutMs = Math.max(1, Math.floor(clientOptions.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS));
+    this.dnsLookup = clientOptions.dnsLookup ?? defaultDnsLookup;
     const primaryHost = clientOptions.primaryUrl ? safeHostname(clientOptions.primaryUrl) : undefined;
     // No primary URL supplied -> legacy/direct client behavior (private targets allowed). The job
     // pipeline always supplies one, which is where the SSRF/CSRF-safety property matters.
@@ -235,6 +370,33 @@ export class HttpClient {
     for (const [origin, cookie] of Object.entries(headers.cookies ?? {})) {
       const key = normalizeOrigin(origin);
       if (key && cookie) this.cookiesByOrigin.set(key, cookie);
+    }
+  }
+
+  private getDispatcher(): Agent | undefined {
+    if (this.privateAddressesAllowed) return undefined;
+    if (!this.dispatcher) {
+      this.dispatcher = new Agent({
+        connect: {
+          lookup: createPinnedLookup(this.dnsLookup) as never,
+        },
+      });
+    }
+    return this.dispatcher;
+  }
+
+  /** Close the DNS-pinning `undici` Agent so idle sockets do not keep the process alive. */
+  async close(): Promise<void> {
+    const dispatcher = this.dispatcher;
+    this.dispatcher = undefined;
+    if (dispatcher) {
+      await dispatcher.close();
+    }
+  }
+
+  private assertHttpUrl(url: string): void {
+    if (!isHttpUrl(url)) {
+      throw new HttpError('Only http and https URLs are supported', undefined, 'BAD_URL', false);
     }
   }
 
@@ -255,7 +417,8 @@ export class HttpClient {
   private buildHeaders(url: string, range?: RangeSpec, rangeFrom?: number, ifRange?: string): Record<string, string> {
     const h: Record<string, string> = { accept: '*/*', 'accept-encoding': 'identity' };
     if (this.headers.userAgent) h['user-agent'] = this.headers.userAgent;
-    if (this.headers.referer) h.referer = this.headers.referer;
+    const referer = formatReferer(this.headers.referer, url);
+    if (referer) h.referer = referer;
     const origin = normalizeOrigin(url);
     const cookie = origin ? this.cookiesByOrigin.get(origin) : undefined;
     if (cookie) h.cookie = cookie;
@@ -329,7 +492,8 @@ export class HttpClient {
 
   private transferFailure(e: unknown, ctx: RequestContext): Error {
     if (ctx.jobSignal.aborted) return new AbortedError(String(ctx.jobSignal.reason ?? 'aborted'));
-    if (e instanceof HttpError) return e;
+    const httpErr = findHttpError(e);
+    if (httpErr) return httpErr;
     if (e instanceof AbortedError) return e;
     if (ctx.timedOut())
       return new HttpError(
@@ -353,18 +517,24 @@ export class HttpClient {
   ): Promise<{ res: Response; finalUrl: string }> {
     let url = target.url;
     for (let hop = 0; hop < 6; hop++) {
-      // Checked for the initial request and for every redirect hop before any bytes are fetched.
+      // Checked for the initial request (hop 0) and for every redirect hop before any bytes are fetched.
+      this.assertHttpUrl(url);
       this.assertAddressAllowed(url);
       let res: Response;
       try {
-        res = await fetch(url, {
+        const dispatcher = this.getDispatcher();
+        const init: RequestInit & { dispatcher?: Agent } = {
           method: 'GET',
           headers: this.buildHeaders(url, target.range, rangeFrom, ifRange),
           redirect: 'manual',
           signal: ctx.signal,
-        });
+        };
+        if (dispatcher) init.dispatcher = dispatcher;
+        res = await fetch(url, init);
       } catch (e) {
         if (ctx.jobSignal.aborted) throw new AbortedError(String(ctx.jobSignal.reason ?? 'aborted'));
+        const httpErr = findHttpError(e);
+        if (httpErr) throw httpErr;
         if (ctx.timedOut())
           throw new HttpError(
             `${ctx.idle ? 'Network idle timeout' : 'Network timeout'} after ${ctx.timeoutMs}ms`,
