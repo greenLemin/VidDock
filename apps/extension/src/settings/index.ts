@@ -148,8 +148,7 @@ export class SettingsController {
           if (typeof targetBtn?.click === 'function') {
             targetBtn.click();
           } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
+            targetBtn.dispatchEvent(new Event('click'));
           }
         }
       });
@@ -174,8 +173,7 @@ export class SettingsController {
         if (typeof targetBtn?.click === 'function') {
           targetBtn.click();
         } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
+          targetBtn.dispatchEvent(new Event('click'));
         }
       }
     });
@@ -293,8 +291,7 @@ export class SettingsController {
           if (typeof targetBtn?.click === 'function') {
             targetBtn.click();
           } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
+            targetBtn.dispatchEvent(new Event('click'));
           }
         }
       });
@@ -319,8 +316,7 @@ export class SettingsController {
         if (typeof targetBtn?.click === 'function') {
           targetBtn.click();
         } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
+          targetBtn.dispatchEvent(new Event('click'));
         }
       }
     });
@@ -382,8 +378,7 @@ export class SettingsController {
           if (typeof target.click === 'function') {
             target.click();
           } else if (typeof target.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            target.dispatchEvent(evt);
+            target.dispatchEvent(new Event('click'));
           }
         }
       });

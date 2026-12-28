@@ -18,6 +18,7 @@ interface MockElement {
   value: string;
   checked: boolean;
   disabled: boolean;
+  tabIndex?: number;
   attributes: Map<string, string>;
   listeners: Map<string, ((e?: unknown) => void)[]>;
   classList: {
@@ -31,7 +32,7 @@ interface MockElement {
   removeAttribute: (name: string) => void;
   hasAttribute: (name: string) => boolean;
   addEventListener: (event: string, fn: (e?: unknown) => void) => void;
-  dispatchEvent: (event: { type: string }) => void;
+  dispatchEvent: (event: { type: string; [key: string]: unknown }) => void;
 }
 
 function createMockElement(id = '', tagName = 'div'): MockElement {
@@ -86,7 +87,17 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
       list.push(fn);
       listeners.set(event, list);
     },
-    dispatchEvent: (event: { type: string }) => {
+    dispatchEvent: (event: { type: string; [key: string]: unknown }) => {
+      if (event.currentTarget == null) {
+        try {
+          Object.defineProperty(event, 'currentTarget', {
+            value: el,
+            configurable: true,
+          });
+        } catch {
+          // Ignore non-configurable currentTarget
+        }
+      }
       const list = listeners.get(event.type) || [];
       for (const fn of list) fn(event);
     },
@@ -97,10 +108,16 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
 
 describe('Settings Controller & Diagnostics Tests', () => {
   const elements = new Map<string, MockElement>();
+  let themeButtons: MockElement[] = [];
+  let layoutButtons: MockElement[] = [];
+  let tokenChips: MockElement[] = [];
   let mockClipboardText = '';
 
   beforeEach(() => {
     elements.clear();
+    themeButtons = [];
+    layoutButtons = [];
+    tokenChips = [];
     mockClipboardText = '';
 
     const ids = [
@@ -148,6 +165,8 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'template-preview-text',
       'diag-cache-size',
       'btn-clear-cache',
+      'theme-segmented',
+      'mediasite-layout-segmented',
     ];
 
     for (const id of ids) {
@@ -166,8 +185,9 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const mockDocument = {
       getElementById: (id: string) => elements.get(id) || null,
       querySelectorAll: (sel: string) => {
-        if (sel.includes('segment-btn')) return [];
-        if (sel.includes('token-chip')) return [];
+        if (sel.includes('#theme-segmented')) return themeButtons;
+        if (sel.includes('#mediasite-layout-segmented')) return layoutButtons;
+        if (sel.includes('token-chip')) return tokenChips;
         return [];
       },
       querySelector: () => null,
@@ -635,5 +655,98 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('activates theme and mediasite segmented controls via arrow keys using native Event dispatch', () => {
+    const systemBtn = createMockElement('', 'button');
+    systemBtn.setAttribute('data-theme', 'system');
+    systemBtn.classList.add('active');
+    const lightBtn = createMockElement('', 'button');
+    lightBtn.setAttribute('data-theme', 'light');
+    const darkBtn = createMockElement('', 'button');
+    darkBtn.setAttribute('data-theme', 'dark');
+    themeButtons = [systemBtn, lightBtn, darkBtn];
+
+    const sideBySideBtn = createMockElement('', 'button');
+    sideBySideBtn.setAttribute('data-layout', 'side-by-side');
+    sideBySideBtn.classList.add('active');
+    const pipBtn = createMockElement('', 'button');
+    pipBtn.setAttribute('data-layout', 'pip');
+    layoutButtons = [sideBySideBtn, pipBtn];
+
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true } as never);
+
+    // ArrowRight on theme button moves from system -> light
+    const preventThemeBtn = vi.fn();
+    systemBtn.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault: preventThemeBtn });
+    expect(preventThemeBtn).toHaveBeenCalledTimes(1);
+    expect(lightBtn.classList.contains('active')).toBe(true);
+    expect(lightBtn.getAttribute('aria-checked')).toBe('true');
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'setSettings', settings: { theme: 'light' } });
+
+    // ArrowDown on theme container moves from active (light) -> dark
+    const preventThemeContainer = vi.fn();
+    elements.get('theme-segmented')!.dispatchEvent({
+      type: 'keydown',
+      key: 'ArrowDown',
+      defaultPrevented: false,
+      preventDefault: preventThemeContainer,
+    });
+    expect(preventThemeContainer).toHaveBeenCalledTimes(1);
+    expect(darkBtn.classList.contains('active')).toBe(true);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'setSettings', settings: { theme: 'dark' } });
+
+    // ArrowRight on mediasite layout button moves from side-by-side -> pip
+    const preventLayoutBtn = vi.fn();
+    sideBySideBtn.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault: preventLayoutBtn });
+    expect(preventLayoutBtn).toHaveBeenCalledTimes(1);
+    expect(pipBtn.classList.contains('active')).toBe(true);
+    expect(pipBtn.getAttribute('aria-checked')).toBe('true');
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'setSettings', settings: { dualStreamLayout: 'pip' } });
+
+    // ArrowLeft on mediasite layout container moves from active (pip) -> side-by-side
+    const preventLayoutContainer = vi.fn();
+    elements.get('mediasite-layout-segmented')!.dispatchEvent({
+      type: 'keydown',
+      key: 'ArrowLeft',
+      defaultPrevented: false,
+      preventDefault: preventLayoutContainer,
+    });
+    expect(preventLayoutContainer).toHaveBeenCalledTimes(1);
+    expect(sideBySideBtn.classList.contains('active')).toBe(true);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'setSettings', settings: { dualStreamLayout: 'side-by-side' } });
+  });
+
+  it('activates token chips via Enter and Space keys using native Event dispatch', () => {
+    const titleChip = createMockElement('', 'button');
+    titleChip.setAttribute('data-token', '{title}');
+    const qualityChip = createMockElement('', 'button');
+    qualityChip.setAttribute('data-token', '{quality}');
+    tokenChips = [titleChip, qualityChip];
+
+    const templateInput = elements.get('filename-template-input')!;
+    templateInput.value = '';
+
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    const preventEnter = vi.fn();
+    titleChip.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault: preventEnter });
+    expect(preventEnter).toHaveBeenCalledTimes(1);
+    expect(templateInput.value).toBe('{title}');
+    expect(elements.get('template-preview-text')!.textContent).toBe('CS101 Lecture 03.mp4');
+
+    const preventSpace = vi.fn();
+    qualityChip.dispatchEvent({ type: 'keydown', key: ' ', preventDefault: preventSpace });
+    expect(preventSpace).toHaveBeenCalledTimes(1);
+    expect(templateInput.value).toBe('{title} - {quality}');
+    expect(elements.get('template-preview-text')!.textContent).toBe('CS101 Lecture 03 - 1080p.mp4');
+
+    const preventOther = vi.fn();
+    titleChip.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault: preventOther });
+    expect(preventOther).not.toHaveBeenCalled();
+    expect(templateInput.value).toBe('{title} - {quality}');
   });
 });
