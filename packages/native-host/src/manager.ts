@@ -20,6 +20,9 @@ export class TaskManager {
   private jobs = new Map<string, DownloadJob>();
   /** Live run promises, keyed by task id, so shutdown can drain real work. */
   private running = new Map<string, Promise<void>>();
+  /** In-flight work-dir cleanup promises, tracked so shutdown settles cleanly and retries do not race. */
+  private pendingCleanups = new Set<Promise<void>>();
+  private taskCleanups = new Map<string, Promise<void>>();
   private shuttingDown = false;
   private shutdownPromise?: Promise<void>;
   private readonly shutdownGraceMs: number;
@@ -42,14 +45,28 @@ export class TaskManager {
    * with a new runId reuses `workRoot/<taskId>`). Only delete the directory when this job is still
    * the registered owner; otherwise the replacement's work dir must survive.
    */
-  private releaseWorkDir(taskId: string, job: DownloadJob): void {
+  private releaseWorkDir(taskId: string, job: DownloadJob): Promise<void> {
     const current = this.jobs.get(taskId);
-    if (current && current !== job) return;
-    try {
-      fs.rmSync(path.join(this.ctx.workRoot, taskId), { recursive: true, force: true });
-    } catch {
-      /* best-effort cleanup */
-    }
+    if (current && current !== job) return Promise.resolve();
+    const prev = this.taskCleanups.get(taskId) ?? Promise.resolve();
+    const cleanup = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await fs.promises.rm(path.join(this.ctx.workRoot, taskId), { recursive: true, force: true });
+        } catch {
+          /* best-effort cleanup */
+        }
+      })
+      .finally(() => {
+        this.pendingCleanups.delete(cleanup);
+        if (this.taskCleanups.get(taskId) === cleanup) {
+          this.taskCleanups.delete(taskId);
+        }
+      });
+    this.pendingCleanups.add(cleanup);
+    this.taskCleanups.set(taskId, cleanup);
+    return cleanup;
   }
 
   get isShuttingDown(): boolean {
@@ -88,7 +105,7 @@ export class TaskManager {
       // its replacement starts. Terminal/paused jobs are simply replaced.
       if (active) {
         if (existing.state === 'queued') {
-          existing.cleanup();
+          void existing.cleanup();
           existing.info = { ...existing.info, state: 'cancelled', updatedAt: Date.now() };
           this.ctx.onUpdate(existing.info);
         } else {
@@ -148,9 +165,9 @@ export class TaskManager {
       job.info = { ...job.info, state: 'cancelled', updatedAt: Date.now() };
       this.ctx.onUpdate(job.info);
     }
-    // Synchronous cleanup: an async rm could outlive a fast retry and delete the replacement job's
-    // freshly created work directory.
-    job.cleanup();
+    // Tracked async cleanup: per-task cleanup serialization and ownership checks prevent a late
+    // removal from deleting a replacement job's freshly created work directory.
+    void job.cleanup();
     return job.info;
   }
 
@@ -165,7 +182,7 @@ export class TaskManager {
     if (!job) return;
     if (!isTerminal(job.state)) this.cancel(taskId);
     this.jobs.delete(taskId);
-    job.cleanup();
+    void job.cleanup();
   }
 
   /** Pause everything (used when the browser disconnects); segment caches are kept for resume. */
@@ -190,10 +207,14 @@ export class TaskManager {
       if (isActive(job.state)) job.abort('shutdown');
     }
     await this.waitForRunning(this.shutdownAbortWaitMs);
+    await this.waitForPromises([...this.pendingCleanups], this.shutdownAbortWaitMs);
   }
 
   private async waitForRunning(timeoutMs: number): Promise<void> {
-    const pending = [...this.running.values()];
+    await this.waitForPromises([...this.running.values()], timeoutMs);
+  }
+
+  private async waitForPromises(pending: Promise<unknown>[], timeoutMs: number): Promise<void> {
     if (pending.length === 0) return;
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<void>((resolve) => {
@@ -212,7 +233,9 @@ export class TaskManager {
   private startJob(job: DownloadJob): void {
     const id = job.req.taskId;
     if (this.running.has(id)) return;
-    const run = job.run().finally(() => {
+    const pendingCleanup = this.taskCleanups.get(id);
+    const startRun = pendingCleanup ? pendingCleanup.catch(() => {}).then(() => job.run()) : job.run();
+    const run = startRun.finally(() => {
       this.running.delete(id);
       this.schedule();
     });
@@ -230,11 +253,11 @@ export class TaskManager {
       this.startJob(job);
     }
   }
-  getCacheInfo(): WorkDirCacheInfo {
+  getCacheInfo(): Promise<WorkDirCacheInfo> {
     return getWorkDirCacheInfo(this.ctx.workRoot);
   }
 
-  clearCache(): ClearCacheResult {
+  clearCache(): Promise<ClearCacheResult> {
     const keep = new Set<string>();
     for (const [id, job] of this.jobs) {
       if (!isTerminal(job.state)) {
@@ -257,17 +280,17 @@ export interface ClearCacheResult {
   freedBytes: number;
 }
 
-function getDirSizeBytes(dirPath: string): number {
+async function getDirSizeBytes(dirPath: string): Promise<number> {
   let total = 0;
   try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(dirPath, entry.name);
       try {
         if (entry.isDirectory()) {
-          total += getDirSizeBytes(full);
+          total += await getDirSizeBytes(full);
         } else if (entry.isFile()) {
-          total += fs.statSync(full).size;
+          total += (await fs.promises.stat(full)).size;
         }
       } catch {}
     }
@@ -275,42 +298,49 @@ function getDirSizeBytes(dirPath: string): number {
   return total;
 }
 
-export function getWorkDirCacheBytes(workRoot: string): number {
-  return getWorkDirCacheInfo(workRoot).bytes;
+export async function getWorkDirCacheBytes(workRoot: string): Promise<number> {
+  return (await getWorkDirCacheInfo(workRoot)).bytes;
 }
 
-export function getWorkDirCacheInfo(workRoot: string): WorkDirCacheInfo {
+export async function getWorkDirCacheInfo(workRoot: string): Promise<WorkDirCacheInfo> {
   let bytes = 0;
   let dirCount = 0;
-  if (!fs.existsSync(workRoot)) return { bytes: 0, dirCount: 0 };
+  let entries: fs.Dirent[];
   try {
-    const entries = fs.readdirSync(workRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(workRoot, entry.name);
-      try {
-        if (entry.isDirectory()) {
-          dirCount++;
-          bytes += getDirSizeBytes(full);
-        } else if (entry.isFile()) {
-          bytes += fs.statSync(full).size;
-        }
-      } catch {}
-    }
-  } catch {}
+    entries = await fs.promises.readdir(workRoot, { withFileTypes: true });
+  } catch {
+    return { bytes: 0, dirCount: 0 };
+  }
+  for (const entry of entries) {
+    const full = path.join(workRoot, entry.name);
+    try {
+      if (entry.isDirectory()) {
+        dirCount++;
+        bytes += await getDirSizeBytes(full);
+      } else if (entry.isFile()) {
+        bytes += (await fs.promises.stat(full)).size;
+      }
+    } catch {}
+  }
   return { bytes, dirCount };
 }
 
-export function clearInactiveWorkDirs(workRoot: string, activeTaskIds: Set<string>): ClearCacheResult {
+export async function clearInactiveWorkDirs(workRoot: string, activeTaskIds: Set<string>): Promise<ClearCacheResult> {
   let removed = 0;
   let freedBytes = 0;
-  if (!fs.existsSync(workRoot)) return { removed: 0, freedBytes: 0 };
-  for (const name of fs.readdirSync(workRoot)) {
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(workRoot);
+  } catch {
+    return { removed: 0, freedBytes: 0 };
+  }
+  for (const name of names) {
     if (activeTaskIds.has(name)) continue;
     const full = path.join(workRoot, name);
     try {
-      const st = fs.statSync(full);
-      const size = st.isDirectory() ? getDirSizeBytes(full) : st.size;
-      fs.rmSync(full, { recursive: true, force: true });
+      const st = await fs.promises.stat(full);
+      const size = st.isDirectory() ? await getDirSizeBytes(full) : st.size;
+      await fs.promises.rm(full, { recursive: true, force: true });
       removed++;
       freedBytes += size;
     } catch {}
@@ -319,16 +349,25 @@ export function clearInactiveWorkDirs(workRoot: string, activeTaskIds: Set<strin
 }
 
 /** Remove stale work directories (older than `maxAgeMs`) that no task refers to. */
-export function pruneWorkDirs(workRoot: string, keep: Set<string>, maxAgeMs = DEFAULT_WORK_DIR_MAX_AGE_MS): number {
+export async function pruneWorkDirs(
+  workRoot: string,
+  keep: Set<string>,
+  maxAgeMs = DEFAULT_WORK_DIR_MAX_AGE_MS,
+): Promise<number> {
   let removed = 0;
-  if (!fs.existsSync(workRoot)) return 0;
-  for (const name of fs.readdirSync(workRoot)) {
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(workRoot);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
     if (keep.has(name)) continue;
     const full = path.join(workRoot, name);
     try {
-      const st = fs.statSync(full);
+      const st = await fs.promises.stat(full);
       if (Date.now() - st.mtimeMs > maxAgeMs) {
-        fs.rmSync(full, { recursive: true, force: true });
+        await fs.promises.rm(full, { recursive: true, force: true });
         removed++;
       }
     } catch {

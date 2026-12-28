@@ -9,8 +9,11 @@ import {
   completedClearConfirmation,
   countFinishedTasks,
   failedCancelledClearConfirmation,
+  formatProgressLeft,
+  formatProgressRight,
   isIndeterminateProgress,
   isPrivateNetworkHost,
+  progressFillClass,
   sanitizePosterUrl,
   sanitizeStatusMessage,
   shouldConfirmCancel,
@@ -113,6 +116,25 @@ class FakeElement {
     child.parentElement = this;
     this.children.push(child);
     return child;
+  }
+
+  insertBefore(child: FakeElement, reference: FakeElement | null): FakeElement {
+    child.parentElement = this;
+    const idx = reference ? this.children.indexOf(reference) : -1;
+    if (idx === -1) this.children.push(child);
+    else this.children.splice(idx, 0, child);
+    return child;
+  }
+
+  removeChild(child: FakeElement): FakeElement {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) this.children.splice(idx, 1);
+    child.parentElement = null;
+    return child;
+  }
+
+  remove(): void {
+    this.parentElement?.removeChild(this);
   }
 
   addEventListener(type: string, listener: Listener): void {
@@ -946,5 +968,161 @@ describe('Settings third pass: debounce, platform copy, ARIA radiogroup', () => 
     expect(html).not.toContain('aria-label="Use Chrome for direct files"');
     expect(html).toContain('Companion download folder for HLS/DASH/Mediasite captures');
     expect(html).toContain('Applied to companion downloads');
+  });
+});
+
+describe('Dashboard: stage-aware progress, non-active bars, and warning banners', () => {
+  it('updates taskSnapshotSignature when progress.stage or task.warnings changes', () => {
+    const base = makeTask({ progress: { ...makeTask().progress, stage: 'Downloading' } });
+    const processing = makeTask({ progress: { ...makeTask().progress, stage: 'Processing' } });
+    const withWarning = makeTask({
+      progress: { ...makeTask().progress, stage: 'Downloading' },
+      warnings: ['Saved as MKV: codec incompatible with MP4'],
+    });
+
+    expect(taskSnapshotSignature(base)).not.toBe(taskSnapshotSignature(processing));
+    expect(taskSnapshotSignature(base)).not.toBe(taskSnapshotSignature(withWarning));
+  });
+
+  it('shows stage and segment counts in progressLeftText and omits "of 0 B" when totals are missing or zero', () => {
+    const vodUnknownTotal = makeTask({
+      outputBytes: undefined,
+      progress: {
+        bytesDownloaded: 2_097_152,
+        totalBytes: undefined,
+        bytesPerSec: 1_048_576,
+        segmentsDone: 4,
+        segmentsTotal: 10,
+        percent: 34,
+        stage: 'Downloading',
+        elapsedMs: 4_000,
+      },
+    });
+    const left = formatProgressLeft(vodUnknownTotal);
+    expect(left).toContain('Downloading');
+    expect(left).toContain('34%');
+    expect(left).toContain('2.0 MB');
+    expect(left).toContain('4 / 10 segments');
+    expect(left).not.toContain('of 0 B');
+
+    const zeroTotals = makeTask({
+      state: 'processing',
+      outputBytes: 0,
+      progress: {
+        bytesDownloaded: 1024,
+        totalBytes: 0,
+        bytesPerSec: 0,
+        segmentsDone: 1,
+        segmentsTotal: 1,
+        percent: 50,
+        stage: 'Processing',
+        elapsedMs: 10_000,
+      },
+    });
+    expect(formatProgressLeft(zeroTotals)).toBe('Processing • 50% • 1.0 KB');
+    expect(formatProgressRight(zeroTotals)).toBe('00:10 elapsed');
+  });
+
+  it('renders an indeterminate bar with stage aria-valuetext during processing/verifying when duration is unknown', () => {
+    const processingUnknown = makeTask({
+      state: 'processing',
+      progress: {
+        bytesDownloaded: 5_242_880,
+        totalBytes: 5_242_880,
+        bytesPerSec: 0,
+        segmentsDone: 1,
+        segmentsTotal: 1,
+        percent: 0,
+        stage: 'Processing',
+        elapsedMs: 12_000,
+      },
+    });
+    expect(isIndeterminateProgress(processingUnknown)).toBe(true);
+
+    const controller = new DashboardController();
+    const card = (controller as unknown as { createTaskCard: (task: DownloadTask) => FakeElement }).createTaskCard(
+      processingUnknown,
+    );
+    const track = card.querySelector('.progress-track')!;
+    expect(track.classList.contains('indeterminate')).toBe(true);
+    expect(track.getAttribute('aria-valuenow')).toBeNull();
+    expect(track.getAttribute('aria-valuetext')).toBe('Processing');
+
+    const verifyingUnknown = makeTask({
+      state: 'verifying',
+      progress: { ...processingUnknown.progress, stage: 'Verifying' },
+    });
+    const verifyCard = (
+      controller as unknown as { createTaskCard: (task: DownloadTask) => FakeElement }
+    ).createTaskCard(verifyingUnknown);
+    expect(verifyCard.querySelector('.progress-track')!.getAttribute('aria-valuetext')).toBe('Verifying');
+  });
+
+  it('applies non-active fill classes for paused, queued, and cancelled tasks and excludes them from CSS shimmer', () => {
+    const controller = new DashboardController();
+    for (const state of ['paused', 'queued', 'cancelled'] as const) {
+      const task = makeTask({ state });
+      expect(progressFillClass(task, false)).toContain(state);
+      const card = (controller as unknown as { createTaskCard: (task: DownloadTask) => FakeElement }).createTaskCard(
+        task,
+      );
+      const fill = card.querySelector('.progress-fill')!;
+      expect(fill.classList.contains(state)).toBe(true);
+    }
+
+    const componentsCss = fs.readFileSync(path.resolve(__dirname, '../src/styles/components.css'), 'utf8');
+    expect(componentsCss).toContain(
+      '.progress-fill:not(.success):not(.failed):not(.paused):not(.queued):not(.cancelled)',
+    );
+  });
+
+  it('renders .task-warning-banner on initial render and patches it in place without losing focus', () => {
+    vi.useFakeTimers();
+    const { container } = dashboardDom();
+    const controller = new DashboardController();
+    const apply = (tasks: DownloadTask[]) =>
+      (controller as unknown as { applyTasks: (tasks: DownloadTask[]) => void }).applyTasks(tasks);
+
+    // Initial render with no warnings
+    apply([makeTask({ id: 'w1', state: 'downloading', warnings: undefined })]);
+    const card = container.querySelector('.task-card')!;
+    expect(card.querySelector('.task-warning-banner')).toBeNull();
+
+    const pauseBtn = card.querySelector('.btn-pause')!;
+    pauseBtn.focus();
+
+    // In-place update adds two warnings (subtitle + container)
+    apply([
+      makeTask({
+        id: 'w1',
+        state: 'downloading',
+        warnings: ['Subtitle "English" could not be downloaded', 'Saved as MKV: codec fallback'],
+      }),
+    ]);
+
+    expect(container.querySelector('.task-card')).toBe(card);
+    expect(fakeDocument.activeElement).toBe(pauseBtn);
+
+    const banner = card.querySelector('.task-warning-banner')!;
+    expect(banner).not.toBeNull();
+    const items = banner.querySelectorAll('li').map((li) => li.textContent);
+    expect(items).toEqual(['Subtitle "English" could not be downloaded', 'Saved as MKV: codec fallback']);
+
+    // Warning banner remains visible on completed card
+    apply([
+      makeTask({
+        id: 'w1',
+        state: 'completed',
+        warnings: ['Subtitle "English" could not be downloaded', 'Saved as MKV: codec fallback'],
+      }),
+    ]);
+    const completedCard = container.querySelector('.task-card')!;
+    const completedBanner = completedCard.querySelector('.task-warning-banner')!;
+    expect(completedBanner).not.toBeNull();
+    expect(completedBanner.querySelectorAll('li').map((li) => li.textContent)).toEqual([
+      'Subtitle "English" could not be downloaded',
+      'Saved as MKV: codec fallback',
+    ]);
+    controller.dispose();
   });
 });
