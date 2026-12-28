@@ -143,6 +143,7 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'pref-output-dir',
       'pref-direct-chrome',
       'pref-notifications',
+      'pref-use-cookies',
       'filename-template-input',
       'btn-test-companion',
       'template-preview-text',
@@ -635,5 +636,83 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('populates and persists the Forward Browser Cookies toggle', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    (controller as unknown as { settings: Settings }).settings = {
+      ...DEFAULT_SETTINGS,
+      useCookies: false,
+    };
+    (controller as unknown as { populateForm: () => void }).populateForm();
+
+    const useCookiesCheck = elements.get('pref-use-cookies')!;
+    expect(useCookiesCheck.checked).toBe(false);
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: { ...DEFAULT_SETTINGS, useCookies: true },
+    } as never);
+
+    useCookiesCheck.checked = true;
+    useCookiesCheck.dispatchEvent({ type: 'change' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'setSettings',
+        settings: { useCookies: true },
+      });
+    });
+  });
+
+  it('requests optional notifications permission when enabled and reverts if denied', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    const requestSpy = vi.fn().mockResolvedValue(false);
+    (chrome as unknown as { permissions: { request: typeof requestSpy } }).permissions = {
+      request: requestSpy,
+    };
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+
+    const notifCheck = elements.get('pref-notifications')!;
+    notifCheck.checked = true;
+    notifCheck.dispatchEvent({ type: 'change' });
+
+    await vi.waitFor(() => {
+      expect(requestSpy).toHaveBeenCalledWith({ permissions: ['notifications'] });
+      expect(notifCheck.checked).toBe(false);
+    });
+    expect(sendSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'setSettings', settings: { notifications: true } }),
+    );
+  });
+
+  it('persists notifications:true only after optional notifications permission is granted', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    const requestSpy = vi.fn().mockResolvedValue(true);
+    (chrome as unknown as { permissions: { request: typeof requestSpy } }).permissions = {
+      request: requestSpy,
+    };
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: { ...DEFAULT_SETTINGS, notifications: true },
+    } as never);
+
+    const notifCheck = elements.get('pref-notifications')!;
+    notifCheck.checked = true;
+    notifCheck.dispatchEvent({ type: 'change' });
+
+    await vi.waitFor(() => {
+      expect(requestSpy).toHaveBeenCalledWith({ permissions: ['notifications'] });
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'setSettings',
+        settings: { notifications: true },
+      });
+    });
+    expect(notifCheck.checked).toBe(true);
   });
 });

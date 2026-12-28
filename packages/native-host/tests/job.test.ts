@@ -366,94 +366,100 @@ seg_init_0.ts
     }
   });
 
-  it('DownloadJob rejects missing segment exceeding tolerance rate (2/5 = 40% > 2%)', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-fail-'));
-    process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'DownloadJob rejects missing segment exceeding tolerance rate (2/5 = 40% > 2%)',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-fail-'));
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
 
-    const req: NativeDownloadRequest = {
-      taskId: 'job_fail_1',
-      title: 'Intolerant Stream',
-      fileName: 'fail_video',
-      container: 'mp4',
-      headers: {},
-      subtitles: [],
-      subtitleMode: 'none',
-      outputDir: tmpDir,
-      tracks: [
-        {
-          type: 'hls',
-          url: `${serverUrl}/playlist_5.m3u8`,
+      const req: NativeDownloadRequest = {
+        taskId: 'job_fail_1',
+        title: 'Intolerant Stream',
+        fileName: 'fail_video',
+        container: 'mp4',
+        headers: {},
+        subtitles: [],
+        subtitleMode: 'none',
+        outputDir: tmpDir,
+        tracks: [
+          {
+            type: 'hls',
+            url: `${serverUrl}/playlist_5.m3u8`,
+          },
+        ],
+        options: {
+          maxRetries: 0,
+          retryBaseMs: 10,
+          segmentConcurrency: 2,
+          segmentToleranceRate: 0.02,
         },
-      ],
-      options: {
-        maxRetries: 0,
-        retryBaseMs: 10,
-        segmentConcurrency: 2,
-        segmentToleranceRate: 0.02,
-      },
-    };
+      };
 
-    const ctx: JobContext = {
-      workRoot: tmpDir,
-      ffmpeg: ffmpegBin ?? 'ffmpeg',
-      ffprobe: ffprobeBin ?? 'ffprobe',
-      onUpdate: () => {},
-    };
+      const ctx: JobContext = {
+        workRoot: tmpDir,
+        ffmpeg: ffmpegBin ?? 'ffmpeg',
+        ffprobe: ffprobeBin ?? 'ffprobe',
+        onUpdate: () => {},
+      };
 
-    try {
-      const job = new DownloadJob(req, ctx);
-      await job.run();
-      expect(job.state).toBe('failed');
-      expect(job.info.errorCode).toBe('SEGMENT_MISSING');
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+      try {
+        const job = new DownloadJob(req, ctx);
+        await job.run();
+        expect(job.state).toBe('failed');
+        expect(job.info.errorCode).toBe('SEGMENT_MISSING');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
-  it('DownloadJob fails immediately when initialization segment is missing (HTTP 404)', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-init-'));
-    process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'DownloadJob fails immediately when initialization segment is missing (HTTP 404)',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-init-'));
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
 
-    const req: NativeDownloadRequest = {
-      taskId: 'job_init_1',
-      title: 'Init Missing Stream',
-      fileName: 'init_video',
-      container: 'mp4',
-      headers: {},
-      subtitles: [],
-      subtitleMode: 'none',
-      outputDir: tmpDir,
-      tracks: [
-        {
-          type: 'hls',
-          url: `${serverUrl}/playlist_init_404.m3u8`,
+      const req: NativeDownloadRequest = {
+        taskId: 'job_init_1',
+        title: 'Init Missing Stream',
+        fileName: 'init_video',
+        container: 'mp4',
+        headers: {},
+        subtitles: [],
+        subtitleMode: 'none',
+        outputDir: tmpDir,
+        tracks: [
+          {
+            type: 'hls',
+            url: `${serverUrl}/playlist_init_404.m3u8`,
+          },
+        ],
+        options: {
+          maxRetries: 0,
+          retryBaseMs: 10,
+          segmentConcurrency: 1,
+          segmentToleranceRate: 0.5, // Even with 50% tolerance, init 404 must abort
         },
-      ],
-      options: {
-        maxRetries: 0,
-        retryBaseMs: 10,
-        segmentConcurrency: 1,
-        segmentToleranceRate: 0.5, // Even with 50% tolerance, init 404 must abort
-      },
-    };
+      };
 
-    const ctx: JobContext = {
-      workRoot: tmpDir,
-      ffmpeg: ffmpegBin ?? 'ffmpeg',
-      ffprobe: ffprobeBin ?? 'ffprobe',
-      onUpdate: () => {},
-    };
+      const ctx: JobContext = {
+        workRoot: tmpDir,
+        ffmpeg: ffmpegBin ?? 'ffmpeg',
+        ffprobe: ffprobeBin ?? 'ffprobe',
+        onUpdate: () => {},
+      };
 
-    try {
-      const job = new DownloadJob(req, ctx);
-      await job.run();
-      expect(job.state).toBe('failed');
-      expect(job.info.errorCode).toBe('SEGMENT_MISSING');
-      expect(job.info.error).toContain('Initialization segment is missing');
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+      try {
+        const job = new DownloadJob(req, ctx);
+        await job.run();
+        expect(job.state).toBe('failed');
+        expect(job.info.errorCode).toBe('SEGMENT_MISSING');
+        expect(job.info.error).toContain('Initialization segment is missing');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('reports a real failure after pause/resume instead of a stale abort reason', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-stale-abort-'));

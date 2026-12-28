@@ -356,6 +356,17 @@ export function initMediasiteDetector(
   const detector = new MediasiteDetector(undefined, doc ?? win.document, win);
   guard.__VIDDOCK_MEDIASITE_INSTANCE__ = detector;
   detector.start();
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+    chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+      if (message && typeof message === 'object' && (message as { type?: unknown }).type === 'rescan') {
+        const active = guard.__VIDDOCK_MEDIASITE_INSTANCE__;
+        if (active) active.reset();
+        sendResponse?.({ ok: true });
+      }
+    });
+  }
+
   return detector;
 }
 

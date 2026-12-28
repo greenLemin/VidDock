@@ -480,6 +480,17 @@ export function initVideoDetector(
   const detector = new VideoDetector(undefined, doc ?? win.document, win);
   guard.__VIDDOCK_DETECTOR_INSTANCE__ = detector;
   detector.start();
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+    chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+      if (message && typeof message === 'object' && (message as { type?: unknown }).type === 'rescan') {
+        const active = guard.__VIDDOCK_DETECTOR_INSTANCE__;
+        if (active) active.reset();
+        sendResponse?.({ ok: true });
+      }
+    });
+  }
+
   return detector;
 }
 

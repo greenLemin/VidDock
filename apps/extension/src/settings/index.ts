@@ -257,10 +257,37 @@ export class SettingsController {
       this.savePartialSettings({ directViaChrome: directChromeCheck.checked });
     });
 
-    // Notifications
+    // Notifications (requests optional notifications permission on user gesture when enabled)
     const notifCheck = document.getElementById('pref-notifications') as HTMLInputElement;
     notifCheck?.addEventListener('change', () => {
-      this.savePartialSettings({ notifications: notifCheck.checked });
+      if (!notifCheck.checked) {
+        void this.savePartialSettings({ notifications: false });
+        return;
+      }
+
+      if (typeof chrome !== 'undefined' && typeof chrome.permissions?.request === 'function') {
+        const requestPromise = chrome.permissions.request({ permissions: ['notifications'] });
+        void Promise.resolve(requestPromise)
+          .then((granted) => {
+            if (!granted) {
+              notifCheck.checked = false;
+              return;
+            }
+            void this.savePartialSettings({ notifications: true });
+          })
+          .catch(() => {
+            notifCheck.checked = false;
+          });
+        return;
+      }
+
+      void this.savePartialSettings({ notifications: true });
+    });
+
+    // Forward Browser Cookies
+    const useCookiesCheck = document.getElementById('pref-use-cookies') as HTMLInputElement;
+    useCookiesCheck?.addEventListener('change', () => {
+      this.savePartialSettings({ useCookies: useCookiesCheck.checked });
     });
 
     // Mediasite Layout Segmented Control
@@ -606,6 +633,7 @@ export class SettingsController {
         this.persistedSettings = { ...res.data };
         this.settingsError = null;
         this.populateForm();
+        await this.syncNotificationsPermissionState();
       } else {
         this.settingsError = res && !res.ok ? res.error : 'The background service did not return settings.';
       }
@@ -707,6 +735,10 @@ export class SettingsController {
     const notifCheck = document.getElementById('pref-notifications') as HTMLInputElement;
     if (notifCheck) notifCheck.checked = this.settings.notifications;
 
+    // Forward Browser Cookies
+    const useCookiesCheck = document.getElementById('pref-use-cookies') as HTMLInputElement;
+    if (useCookiesCheck) useCookiesCheck.checked = this.settings.useCookies ?? true;
+
     // Filename Template
     const templateInput = document.getElementById('filename-template-input') as HTMLInputElement;
     if (templateInput) {
@@ -717,6 +749,18 @@ export class SettingsController {
     // Mediasite Layout
     const layout = this.settings.dualStreamLayout || 'side-by-side';
     this.applyMediasiteLayout(layout);
+  }
+
+  private async syncNotificationsPermissionState(): Promise<void> {
+    if (!this.settings.notifications) return;
+    if (typeof chrome === 'undefined' || typeof chrome.permissions?.contains !== 'function') return;
+    try {
+      const granted = await chrome.permissions.contains({ permissions: ['notifications'] });
+      if (!granted) {
+        const notifCheck = document.getElementById('pref-notifications') as HTMLInputElement | null;
+        if (notifCheck) notifCheck.checked = false;
+      }
+    } catch {}
   }
 
   private showSaveToast(): void {

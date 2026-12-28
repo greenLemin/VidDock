@@ -25,8 +25,9 @@ companion app's scratch directory. Nothing is transmitted off your device by Vid
 ### 1. Extension settings (`chrome.storage.local`)
 
 Your preferences: preferred quality, container (Auto/MP4/MKV), output folder, subtitle mode, audio
-only, minimum direct-download size, segment tolerance, concurrency, filename template, theme, and the
-"onboarding seen" flag. Retained until you change them, clear the extension's data, or uninstall.
+only, minimum direct-download size, segment tolerance, concurrency, filename template, theme,
+cookie forwarding (`useCookies`), completion notifications, and the "onboarding seen" flag.
+Retained until you change them, clear the extension's data, or uninstall.
 
 ### 2. Download history (`chrome.storage.local`)
 
@@ -84,6 +85,39 @@ session.
 - This is standard request authentication, equivalent to your browser loading the same media. VidDock
   cannot read cookies for sites you have not authenticated with, and does not use cookies for
   tracking, profiling, or advertising.
+- You can disable cookie forwarding at any time via **Forward Browser Cookies** in VidDock Settings.
+  When turned off, VidDock skips `chrome.cookies.getAll` and strips any cookie headers from native
+  download requests.
+
+## Browser Permissions
+
+VidDock follows the Principle of Least Privilege and requests only the permissions required for its
+local media detection and download features:
+
+### Required permissions
+
+- **`storage`**: Stores your extension settings, local download history (`chrome.storage.local`), and
+  in-memory per-tab detected media lists (`chrome.storage.session`).
+- **`webRequest`**: Observes media-relevant request URLs and response headers (`Content-Type`,
+  `Content-Length`) to detect HLS, DASH, Smooth Streaming, Mediasite, and direct media streams.
+  VidDock does **not** subscribe to or read HTTP request bodies (`requestBody`).
+- **`cookies`**: Reads origin-scoped browser cookies only when you start a download and **Forward
+  Browser Cookies** is enabled in Settings (see “Cookies” above).
+- **`nativeMessaging`**: Communicates over local stdio with the optional VidDock native companion
+  host on your device for HLS/DASH/Mediasite downloading and lossless FFmpeg remuxing.
+- **`downloads`**: Downloads plain direct MP4/WebM files through Chrome's built-in download manager
+  when **Direct Downloads via Chrome** is enabled, and tracks progress/completion state.
+- **`alarms`**: Schedules periodic watchdog and stale-tab cleanup checks in the Manifest V3 service
+  worker while active work exists.
+
+### Optional permissions
+
+- **`notifications`**: Requested only when you enable **Completion Notifications** in Settings. Used
+  solely to display local desktop notifications when a download finishes or fails. If denied or not
+  granted, downloads continue normally without notifications.
+- **`scripting`**: Optional fallback for manual tab Refresh in the popup. Refresh first sends a
+  `rescan` message to already-loaded content scripts without needing `scripting`; it only falls back
+  to `chrome.scripting.executeScript` if message delivery fails and you have granted `scripting`.
 
 ## Network Requests
 
@@ -113,8 +147,13 @@ agent, cookies) they would see if you played the media in the browser.
   clears `chrome.storage` for the extension) or use the browser's site-data/extension-data controls.
 - **Remove companion data:** delete the app data folder listed above, or run the companion uninstaller
   (`scripts/uninstall-macos.sh` on macOS/Linux). Completed media files are not deleted automatically.
-- **Stop using cookies:** downloads of sites that require sign-in will then fail with an authentication
-  error; no other feature changes.
+- **Stop using cookies:** open VidDock Settings and turn off **Forward Browser Cookies**. VidDock
+  will stop calling `chrome.cookies.getAll` and strip cookie headers from subsequent download
+  requests. Public streams still download normally; downloads of sites that require sign-in will fail
+  with an authentication error.
+- **Control desktop notifications:** open VidDock Settings and toggle **Completion Notifications**.
+  Enabling it prompts Chrome for the optional `notifications` permission; turning it off disables
+  notifications immediately.
 
 ## Children
 

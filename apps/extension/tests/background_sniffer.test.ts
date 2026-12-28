@@ -154,6 +154,57 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
     expect(IS_AAC_SEGMENT.test('https://example.com/CHUNK-001.aac')).toBe(true);
   });
 
+  it('detects HLS, DASH, Smooth, and Mediasite GET requests in onBeforeRequest without requestBody', async () => {
+    const sniffer = new MediaSniffer();
+    const internal = sniffer as unknown as {
+      processMediaUrl: (
+        tabId: number,
+        url: string,
+        mimeType?: string,
+        sizeBytes?: number,
+        frameId?: number,
+      ) => Promise<void>;
+      fetchAndProcessMediasite: (tabId: number, url: string, init: RequestInit, frameId?: number) => Promise<void>;
+    };
+    const processSpy = vi.spyOn(internal, 'processMediaUrl').mockResolvedValue(undefined);
+    const mediasiteSpy = vi.spyOn(internal, 'fetchAndProcessMediasite').mockResolvedValue(undefined);
+
+    const makeDetails = (url: string, method = 'GET'): chrome.webRequest.WebRequestDetails =>
+      ({
+        requestId: 'req-1',
+        tabId: 7,
+        frameId: 0,
+        parentFrameId: -1,
+        url,
+        method,
+        type: 'xmlhttprequest',
+        timeStamp: Date.now(),
+      }) as chrome.webRequest.WebRequestDetails;
+
+    sniffer.onBeforeRequest(makeDetails('https://cdn.example.com/live/master.m3u8'));
+    sniffer.onBeforeRequest(makeDetails('https://dash.example.com/stream.mpd'));
+    sniffer.onBeforeRequest(makeDetails('https://smooth.example.com/video.ism/manifest'));
+    sniffer.onBeforeRequest(
+      makeDetails('https://mediasite.edu/Mediasite/PlayerService.svc/json/GetPlayerOptions?id=123', 'GET'),
+    );
+
+    expect(processSpy).toHaveBeenCalledWith(7, 'https://cdn.example.com/live/master.m3u8', undefined, undefined, 0);
+    expect(processSpy).toHaveBeenCalledWith(7, 'https://dash.example.com/stream.mpd', undefined, undefined, 0);
+    expect(processSpy).toHaveBeenCalledWith(
+      7,
+      'https://smooth.example.com/video.ism/manifest',
+      undefined,
+      undefined,
+      0,
+    );
+    expect(mediasiteSpy).toHaveBeenCalledWith(
+      7,
+      'https://mediasite.edu/Mediasite/PlayerService.svc/json/GetPlayerOptions?id=123',
+      { method: 'GET' },
+      0,
+    );
+  });
+
   it('parses total byte size from valid Content-Range headers and rejects unknown or invalid totals', () => {
     expect(parseContentRangeTotal('bytes 0-65535/52428800')).toBe(52428800);
     expect(parseContentRangeTotal('bytes */52428800')).toBe(52428800);
