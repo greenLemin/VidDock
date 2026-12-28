@@ -220,7 +220,7 @@ fi
 SEARCH_PATH="$PATH"
 for p in "${EXTRA_SEARCH_PATHS[@]}"; do
   if [ -d "$p" ]; then
-    SEARCH_PATH="$p:$SEARCH_PATH"
+    SEARCH_PATH="$SEARCH_PATH:$p"
   fi
 done
 
@@ -232,14 +232,26 @@ fi
 
 if [ -n "$NODE_BIN" ]; then
   NODE_VER=$("$NODE_BIN" -v 2>/dev/null || echo "unknown")
-  NODE_MAJOR=$(echo "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')
-  if [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
+  NODE_MAJOR=""
+  NODE_MINOR=""
+  case "$NODE_VER" in
+    v[0-9]*.[0-9]*)
+      _ver="${NODE_VER#v}"
+      NODE_MAJOR="${_ver%%.*}"
+      _ver="${_ver#*.}"
+      NODE_MINOR="${_ver%%.*}"
+      NODE_MAJOR="${NODE_MAJOR%%[!0-9]*}"
+      NODE_MINOR="${NODE_MINOR%%[!0-9]*}"
+      ;;
+  esac
+  if [ -n "$NODE_MAJOR" ] && [ -n "$NODE_MINOR" ] && { [ "$NODE_MAJOR" -gt 20 ] || { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -ge 3 ]; }; }; then
     echo "      [✓] Node.js: $NODE_BIN ($NODE_VER)"
   else
-    echo "      [!] Warning: Node.js version is $NODE_VER (< 20). VidDock requires Node.js >= 20." >&2
+    echo "      [✗] Error: Node.js version is $NODE_VER (< 20.3.0). VidDock requires Node.js >= 20.3.0." >&2
+    exit 1
   fi
 else
-  echo "      [✗] Error: Node.js (>=20) runtime not found. Install via: brew install node" >&2
+  echo "      [✗] Error: Node.js (>= 20.3.0) runtime not found. Install via: brew install node" >&2
   exit 1
 fi
 

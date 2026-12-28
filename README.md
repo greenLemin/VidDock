@@ -9,7 +9,7 @@ _A 100% free, privacy-first, open-source Chrome extension and cross-platform com
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-success.svg)](apps/extension/manifest.json)
-[![Node.js: >=20](https://img.shields.io/badge/Node.js-%3E%3D20-green.svg)](package.json)
+[![Node.js: >=20.3.0](https://img.shields.io/badge/Node.js-%3E%3D20.3.0-green.svg)](package.json)
 [![FFmpeg: Required](https://img.shields.io/badge/FFmpeg-Lossless%20Remuxing-orange.svg)](https://ffmpeg.org)
 
 [Quickstart](#quickstart) •
@@ -146,7 +146,7 @@ VidDock automatically detects dual-feed Mediasite presentations and provides thr
 
 - **macOS 12+ / Windows 10+ / Linux:** macOS is tested on Apple Silicon and Intel; Windows uses the native `.cmd` launcher and Registry registration (`node scripts/install-host.mjs`); Linux uses the POSIX launcher and manifest.
 - **Google Chrome** (or Chromium, Brave, Microsoft Edge).
-- **Node.js >= 20.0.0 to run the native companion** (macOS: `brew install node`; Windows: [nodejs.org](https://nodejs.org); Linux: your package manager). **Building and testing from source requires Node.js >= 22.18.0** (see `package.json` `engines`).
+- **Node.js >= 20.3.0 to run the native companion** (macOS: `brew install node`; Windows: [nodejs.org](https://nodejs.org); Linux: your package manager). **Building and testing from source requires Node.js >= 22.18.0** (see `package.json` `engines`).
 - **FFmpeg & ffprobe** (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg` or place binaries in `%LOCALAPPDATA%\\VidDock\\bin`; Linux: your package manager).
 
 ### 1. Download Release Bundle

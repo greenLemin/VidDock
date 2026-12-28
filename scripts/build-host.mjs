@@ -90,9 +90,11 @@ EXTRA_PATHS=(
   "$HOME/.fnm/current/bin"
 )
 
+ORIG_PATH="$PATH"
+
 # Detect highest installed NVM Node version
 if [ -d "$HOME/.nvm/versions/node" ]; then
-  LATEST_NVM_NODE=$(ls -d "$HOME/.nvm/versions/node"/v* 2>/dev/null | sort -V | tail -n 1)
+  LATEST_NVM_NODE="$(ls -d "$HOME/.nvm/versions/node"/v* 2>/dev/null | sort -V | tail -n 1 || true)"
   if [ -n "$LATEST_NVM_NODE" ] && [ -d "$LATEST_NVM_NODE/bin" ]; then
     EXTRA_PATHS+=("$LATEST_NVM_NODE/bin")
   fi
@@ -106,21 +108,89 @@ for p in "\${EXTRA_PATHS[@]}"; do
 done
 export PATH
 
-# Resolve Node.js binary
+# Validate that a candidate Node.js binary is executable and >= 20.3.0 (bash 3.2 compatible)
+is_supported_node() {
+  local bin="$1"
+  local ver major minor
+  if [ -z "$bin" ] || [ ! -x "$bin" ] || [ -d "$bin" ]; then
+    return 1
+  fi
+  ver="$("$bin" -v 2>/dev/null || true)"
+  case "$ver" in
+    v[0-9]*.[0-9]*)
+      ver="\${ver#v}"
+      major="\${ver%%.*}"
+      ver="\${ver#*.}"
+      minor="\${ver%%.*}"
+      major="\${major%%[!0-9]*}"
+      minor="\${minor%%[!0-9]*}"
+      if [ -n "$major" ] && [ -n "$minor" ]; then
+        if [ "$major" -gt 20 ] || { [ "$major" -eq 20 ] && [ "$minor" -ge 3 ]; }; then
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  return 1
+}
+
+# Resolve Node.js binary (>= 20.3.0) in priority order:
+# 1. host.json, 2. VIDDOCK_NODE, 3. every PATH entry, 4. NVM/Homebrew/Volta/asdf/fnm/system fallbacks
 NODE_BIN=""
 CONFIG_NODE=""
 if [ -f "$DIR/host.json" ]; then
-  CONFIG_NODE="$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$DIR/host.json")"
+  CONFIG_NODE="$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$DIR/host.json" | head -n 1 || true)"
 fi
-if [ -n "$CONFIG_NODE" ] && [ -x "$CONFIG_NODE" ]; then
+if [ -n "$CONFIG_NODE" ] && is_supported_node "$CONFIG_NODE"; then
   NODE_BIN="$CONFIG_NODE"
-elif [ -n "$VIDDOCK_NODE" ] && [ -x "$VIDDOCK_NODE" ]; then
+fi
+
+if [ -z "$NODE_BIN" ] && [ -n "\${VIDDOCK_NODE:-}" ] && is_supported_node "$VIDDOCK_NODE"; then
   NODE_BIN="$VIDDOCK_NODE"
-elif command -v node >/dev/null 2>&1; then
-  NODE_BIN="$(command -v node)"
-else
-  for candidate in "/opt/homebrew/bin/node" "/usr/local/bin/node" "/usr/bin/node"; do
-    if [ -x "$candidate" ]; then
+fi
+
+if [ -z "$NODE_BIN" ] && [ -n "$ORIG_PATH" ]; then
+  OLD_IFS="$IFS"
+  IFS=':'
+  set -f
+  for dir in $ORIG_PATH; do
+    set +f
+    IFS="$OLD_IFS"
+    if [ -n "$dir" ] && is_supported_node "$dir/node"; then
+      NODE_BIN="$dir/node"
+      break
+    fi
+    IFS=':'
+    set -f
+  done
+  set +f
+  IFS="$OLD_IFS"
+fi
+
+if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+  NVM_DIRS="$(ls -d "$HOME/.nvm/versions/node"/v* 2>/dev/null | sort -V -r 2>/dev/null || ls -d "$HOME/.nvm/versions/node"/v* 2>/dev/null | sort -r || true)"
+  if [ -n "$NVM_DIRS" ]; then
+    while IFS= read -r nvm_dir; do
+      if [ -n "$nvm_dir" ] && is_supported_node "$nvm_dir/bin/node"; then
+        NODE_BIN="$nvm_dir/bin/node"
+        break
+      fi
+    done <<EOF
+$NVM_DIRS
+EOF
+  fi
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  for candidate in \
+    "/opt/homebrew/bin/node" \
+    "/usr/local/bin/node" \
+    "$HOME/.volta/bin/node" \
+    "$HOME/.asdf/shims/node" \
+    "$HOME/.fnm/current/bin/node" \
+    "$HOME/.local/bin/node" \
+    "/usr/bin/node"; do
+    if is_supported_node "$candidate"; then
       NODE_BIN="$candidate"
       break
     fi
@@ -128,8 +198,8 @@ else
 fi
 
 if [ -z "$NODE_BIN" ]; then
-  echo "[viddock-host-launcher] Fatal error: Node.js runtime not found in PATH or standard locations." >&2
-  echo "[viddock-host-launcher] Please install Node.js (>=20) or set VIDDOCK_NODE environment variable." >&2
+  echo "[viddock-host-launcher] Fatal error: Node.js (>= 20.3.0) runtime not found in PATH or standard locations." >&2
+  echo "[viddock-host-launcher] Please install Node.js (>= 20.3.0) or set VIDDOCK_NODE environment variable." >&2
   exit 1
 fi
 
@@ -202,8 +272,8 @@ if not defined NODE_BIN (
 )
 
 if not defined NODE_BIN (
-  echo [viddock-host-launcher] Fatal error: Node.js runtime not found in PATH or standard locations. >&2
-  echo [viddock-host-launcher] Please install Node.js 20 or higher or set VIDDOCK_NODE environment variable. >&2
+  echo [viddock-host-launcher] Fatal error: Node.js ^>= 20.3.0 runtime not found in PATH or standard locations. >&2
+  echo [viddock-host-launcher] Please install Node.js ^>= 20.3.0 or set VIDDOCK_NODE environment variable. >&2
   exit /b 1
 )
 

@@ -43,12 +43,23 @@ fi
 
 # 2. Node.js Environment
 if command -v node >/dev/null 2>&1; then
-  NODE_VER="$(node -v)"
-  NODE_MAJOR="$(echo "$NODE_VER" | tr -d 'v' | cut -d'.' -f1)"
-  if [[ "$NODE_MAJOR" -ge 20 ]]; then
-    check_pass "Node.js runtime: $NODE_VER (>= v20 required)"
+  NODE_VER="$(node -v 2>/dev/null || echo "unknown")"
+  NODE_MAJOR=""
+  NODE_MINOR=""
+  case "$NODE_VER" in
+    v[0-9]*.[0-9]*)
+      _ver="${NODE_VER#v}"
+      NODE_MAJOR="${_ver%%.*}"
+      _ver="${_ver#*.}"
+      NODE_MINOR="${_ver%%.*}"
+      NODE_MAJOR="${NODE_MAJOR%%[!0-9]*}"
+      NODE_MINOR="${NODE_MINOR%%[!0-9]*}"
+      ;;
+  esac
+  if [ -n "$NODE_MAJOR" ] && [ -n "$NODE_MINOR" ] && { [ "$NODE_MAJOR" -gt 20 ] || { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -ge 3 ]; }; }; then
+    check_pass "Node.js runtime: $NODE_VER (>= v20.3.0 required)"
   else
-    check_warn "Node.js runtime: $NODE_VER (Node >= v20 recommended)"
+    check_fail "Node.js runtime: $NODE_VER (Node >= v20.3.0 required)"
   fi
 else
   check_fail "Node.js runtime is NOT found on PATH"
