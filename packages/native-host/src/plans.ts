@@ -114,7 +114,7 @@ async function planHlsMedia(url: string, kind: StreamPlan['kind'], id: string, c
     throw new UserFacingError('Expected a media playlist but found a master playlist', 'BAD_PLAYLIST');
   assertDownloadableHls(pl);
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`, id);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const parts: Part[] = [];
   let lastMap = '';
   let idx = 0;
@@ -345,16 +345,16 @@ export function assertMultiPeriodJoinable(
   }
 }
 
-function dashStream(
+async function dashStream(
   reps: DashRepresentation[],
   kind: 'video' | 'audio',
   id: string,
   ctx: PlanContext,
   label?: string,
   liveOpts?: { isLive?: boolean; pollUrl?: string; targetDuration?: number },
-): StreamPlan {
+): Promise<StreamPlan> {
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`, id);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, 'stream.mp4');
   if (reps.length === 1 && reps[0]!.singleFile) {
     return {
@@ -515,21 +515,21 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
   const liveOpts = { isLive: mpd.isLive, pollUrl: track.url, targetDuration: 2 };
   const streams: StreamPlan[] = [];
   if (videoRepsToChain.length > 0)
-    streams.push(dashStream(videoRepsToChain, 'video', 'video', ctx, track.label, liveOpts));
+    streams.push(await dashStream(videoRepsToChain, 'video', 'video', ctx, track.label, liveOpts));
   if (audioRepsToChain.length > 0)
-    streams.push(dashStream(audioRepsToChain, 'audio', 'audio', ctx, track.label || 'Audio', liveOpts));
+    streams.push(await dashStream(audioRepsToChain, 'audio', 'audio', ctx, track.label || 'Audio', liveOpts));
 
   const durationSec = mpd.durationSec || streams[0]?.durationSec;
   return { label: track.label, streams, durationSec };
 }
 
-function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanContext): TrackPlan {
+async function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanContext): Promise<TrackPlan> {
   const ext = mediaTypeExt(track.url, 'mp4');
   const safeExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : 'mp4';
   const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
   const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `direct.${safeExt}`);
   return {
     label: track.label,
@@ -584,7 +584,14 @@ export async function assembleStream(stream: StreamPlan): Promise<AssembleResult
   try {
     outHandle = await fs.promises.open(tmp, 'w', 0o600);
     for (const part of stream.parts) {
-      if (!fs.existsSync(part.dest) || fs.statSync(part.dest).size === 0) {
+      let partSize = 0;
+      try {
+        partSize = (await fs.promises.stat(part.dest)).size;
+      } catch {
+        skippedParts++;
+        continue;
+      }
+      if (partSize === 0) {
         skippedParts++;
         continue;
       }
@@ -603,15 +610,15 @@ export async function assembleStream(stream: StreamPlan): Promise<AssembleResult
         // ignore
       }
     }
-    fs.rmSync(tmp, { force: true });
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
     if ((e as { code?: string }).code === 'ENOSPC')
       throw new UserFacingError('Disk is full while assembling the download', 'DISK_FULL');
     throw e;
   }
   if (assembledParts === 0) {
-    fs.rmSync(tmp, { force: true });
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
     throw new UserFacingError('No stream segments could be assembled', 'BAD_MEDIA');
   }
-  fs.renameSync(tmp, stream.file);
+  await fs.promises.rename(tmp, stream.file);
   return { totalParts: stream.parts.length, assembledParts, skippedParts };
 }
