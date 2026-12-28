@@ -500,6 +500,7 @@ export class PopupController {
           taskId?: string;
           tabId?: number;
           item?: MediaItem;
+          native?: NativeStatus;
         }) => {
           // Ignore late messages from a port that already disconnected.
           if (this.uiPort !== port) return;
@@ -510,7 +511,20 @@ export class PopupController {
 
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks) && this.state) {
             this.state.tasks = msg.tasks;
+            if (msg.native) {
+              this.state.native = msg.native;
+              this.renderHostStatus(msg.native);
+              this.renderMediaList();
+            }
             this.renderTasksDock();
+          } else if (msg.type === 'native.status' && msg.native) {
+            if (this.state) {
+              this.state.native = msg.native;
+            }
+            this.renderHostStatus(msg.native);
+            if (this.state) {
+              this.renderMediaList();
+            }
           } else if (msg.type === 'task.update' && msg.task && this.state) {
             const idx = this.state.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -593,6 +607,7 @@ export class PopupController {
       if (res && res.ok && res.data) {
         if (this.state) this.state.native = res.data;
         this.renderHostStatus(res.data);
+        if (this.state) this.renderMediaList();
       }
     } catch {
       // Keep the last known status; the next interval retries.
@@ -813,6 +828,16 @@ export class PopupController {
     this.updateBatchSelectionUI();
   }
 
+  itemNeedsCompanion(item: MediaItem): boolean {
+    if (this.state?.native === undefined || this.state.native.connected) {
+      return false;
+    }
+    if (item.source === 'mediasite') {
+      return true;
+    }
+    return item.kind !== 'direct' || !this.state.settings?.directViaChrome || Boolean(item.isLive);
+  }
+
   getDownloadableIds(): string[] {
     if (!this.state?.items) return [];
     const ids: string[] = [];
@@ -822,12 +847,12 @@ export class PopupController {
         const g = mediasiteGroups.get(item.groupId) || [];
         g.push(item);
         mediasiteGroups.set(item.groupId, g);
-      } else if (!item.unsupportedReason) {
+      } else if (!item.unsupportedReason && !this.itemNeedsCompanion(item)) {
         ids.push(item.id);
       }
     }
     for (const [groupId, gItems] of mediasiteGroups.entries()) {
-      if (!gItems.some((i) => i.unsupportedReason)) {
+      if (!gItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
         ids.push(groupId);
       }
     }
@@ -888,6 +913,8 @@ export class PopupController {
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
       dualStreamLayout: settings?.dualStreamLayout,
+      directViaChrome: settings?.directViaChrome,
+      nativeConnected: this.state.native?.connected,
       activeLiveTaskIds: (this.state.tasks || [])
         .filter((task) => task.isLive && isActive(task.state))
         .map((task) => task.id),
@@ -1101,7 +1128,7 @@ export class PopupController {
     const topLeft = document.createElement('div');
     topLeft.className = 'media-top-left';
 
-    if (showSelection && !item.unsupportedReason) {
+    if (showSelection && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.className = 'media-select-checkbox';
@@ -1481,10 +1508,7 @@ export class PopupController {
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const needsCompanion =
-      this.state?.native !== undefined &&
-      !this.state.native.connected &&
-      (item.kind !== 'direct' || !this.state.settings?.directViaChrome || item.isLive);
+    const needsCompanion = this.itemNeedsCompanion(item);
     if (item.unsupportedReason) {
       btnDownload.disabled = true;
       btnDownload.style.opacity = '0.6';
@@ -1509,8 +1533,8 @@ export class PopupController {
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
       btnDownload.addEventListener('click', async () => {
-        const started = await this.downloadMediaItem(item, card);
-        if (started) {
+        const result = await this.downloadMediaItem(item, card);
+        if (result.ok) {
           this.scheduleTimer(() => {
             void this.refreshState();
           }, 500);
@@ -1536,7 +1560,8 @@ export class PopupController {
     topLeft.className = 'media-top-left';
 
     const isUnsupported = items.some((i) => i.unsupportedReason);
-    if (showSelection && !isUnsupported) {
+    const groupNeedsCompanion = items.some((i) => this.itemNeedsCompanion(i));
+    if (showSelection && !isUnsupported && !groupNeedsCompanion) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.className = 'media-select-checkbox';
@@ -1783,7 +1808,7 @@ export class PopupController {
     btnDownload.style.width = '100%';
 
     const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
-    const needsCompanion = this.state?.native !== undefined && !this.state.native.connected;
+    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
     if (unsupported) {
       btnDownload.disabled = true;
       btnDownload.style.opacity = '0.6';
@@ -1802,8 +1827,8 @@ export class PopupController {
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
       btnDownload.addEventListener('click', async () => {
-        const started = await this.downloadMediasiteGroup(groupId, items, card);
-        if (started) {
+        const result = await this.downloadMediasiteGroup(groupId, items, card);
+        if (result.ok) {
           this.scheduleTimer(() => {
             void this.refreshState();
           }, 500);
@@ -1975,7 +2000,7 @@ export class PopupController {
     } else {
       taskCountEl.textContent = `${queuedTasks.length} Queued Task${queuedTasks.length > 1 ? 's' : ''}`;
       speedEl.textContent = 'Queued';
-      progressFill.className = 'progress-fill';
+      progressFill.className = 'progress-fill queued';
       progressFill.style.width = '0%';
       progressTrack?.setAttribute('aria-valuenow', '0');
       progressTrack?.setAttribute('aria-valuetext', 'Queued');
@@ -2013,20 +2038,33 @@ export class PopupController {
         }
       }
 
+      let queuedCount = 0;
+      let failedCount = 0;
+
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
-        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
-          await this.downloadMediasiteGroup(groupId, groupItems);
+        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
+          const result = await this.downloadMediasiteGroup(groupId, groupItems);
+          if (result.ok) queuedCount += 1;
+          else failedCount += 1;
         }
       }
 
       for (const item of otherItems) {
-        if (targetIds.includes(item.id) && !item.unsupportedReason) {
-          await this.downloadMediaItem(item);
+        if (targetIds.includes(item.id) && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
+          const result = await this.downloadMediaItem(item);
+          if (result.ok) queuedCount += 1;
+          else failedCount += 1;
         }
       }
 
       if (btnDownloadAll) {
-        btnDownloadAll.textContent = 'All Queued';
+        if (failedCount === 0 && queuedCount > 0) {
+          btnDownloadAll.textContent = 'All Queued';
+        } else if (queuedCount > 0 && failedCount > 0) {
+          btnDownloadAll.textContent = `Queued ${queuedCount}, ${failedCount} Failed`;
+        } else {
+          btnDownloadAll.textContent = 'Failed to Queue';
+        }
         this.scheduleTimer(() => {
           this.isDownloadingAll = false;
           this.updateBatchSelectionUI();
@@ -2116,7 +2154,7 @@ export class PopupController {
     btnDownload.disabled = false;
   }
 
-  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<boolean> {
+  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<{ ok: boolean; error?: string }> {
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
@@ -2217,20 +2255,22 @@ export class PopupController {
             targetCard.appendChild(btnStop);
           }
         }
-        return true;
+        return { ok: true };
       }
 
+      const errorMessage = res?.error || 'Unable to start the download.';
       this.restoreDownloadButton(btnDownload, originalHtml, originalText);
-      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, res?.error, () => {
+      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, errorMessage, () => {
         void this.downloadMediaItem(item, targetCard ?? undefined);
       });
-      return false;
+      return { ok: false, error: errorMessage };
     } catch (err: unknown) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
       this.restoreDownloadButton(btnDownload, originalHtml, originalText);
       this.renderCardError(targetCard, undefined, err, () => {
         void this.downloadMediaItem(item, targetCard ?? undefined);
       });
-      return false;
+      return { ok: false, error: errorMessage };
     }
   }
 
@@ -2238,7 +2278,7 @@ export class PopupController {
     presentationId: string,
     items: MediaItem[],
     card?: HTMLElement,
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; error?: string }> {
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
     const targetCard =
       card ||
@@ -2309,20 +2349,21 @@ export class PopupController {
       });
       if (res && res.ok) {
         if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
-        return true;
+        return { ok: true };
       }
 
+      const errorMessage = res?.error || 'Error starting download';
       this.restoreDownloadButton(btnDownload, originalHtml, originalText);
-      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, res?.error, () => {
+      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, errorMessage, () => {
         void this.downloadMediasiteGroup(presentationId, items, targetCard ?? undefined);
       });
-      return false;
+      return { ok: false, error: errorMessage };
     } catch (err: unknown) {
       this.restoreDownloadButton(btnDownload, originalHtml, originalText);
       this.renderCardError(targetCard, undefined, err, () => {
         void this.downloadMediasiteGroup(presentationId, items, targetCard ?? undefined);
       });
-      return false;
+      return { ok: false, error: err instanceof Error ? err.message : 'Download Failed' };
     }
   }
 }
