@@ -177,9 +177,16 @@ if defined ProgramFiles(x86) (
 rem Resolve Node.js binary
 set "NODE_BIN="
 if exist "%DIR%host.json" (
-  for /f "tokens=2 delims=:" %%I in ('findstr /c:"node" "%DIR%host.json"') do set "NODE_BIN=%%~I"
-  set "NODE_BIN=!NODE_BIN:,=!"
-  set "NODE_BIN=!NODE_BIN:"=!"
+  for /f "tokens=1,* delims=:" %%A in ('findstr /c:"\\"node\\"" "%DIR%host.json" 2^>nul') do (
+    if not defined NODE_BIN (
+      set "NODE_BIN=%%B"
+      set "NODE_BIN=!NODE_BIN:"=!"
+      if defined NODE_BIN for /f "tokens=* delims= 	" %%V in ("!NODE_BIN!") do set "NODE_BIN=%%V"
+      if defined NODE_BIN if "!NODE_BIN:~-1!"=="," set "NODE_BIN=!NODE_BIN:~0,-1!"
+      if defined NODE_BIN set "NODE_BIN=!NODE_BIN:\\\\=\\!"
+      if defined NODE_BIN if not exist "!NODE_BIN!" set "NODE_BIN="
+    )
+  )
 )
 if defined VIDDOCK_NODE (
   if not defined NODE_BIN if exist "%VIDDOCK_NODE%" set "NODE_BIN=%VIDDOCK_NODE%"
@@ -209,7 +216,7 @@ if not defined NODE_BIN (
 
 "%NODE_BIN%" "%HOST_SCRIPT%" %*
 `;
-fs.writeFileSync(launcherCmdPath, launcherCmdScript);
+fs.writeFileSync(launcherCmdPath, launcherCmdScript.replace(/\r?\n/g, '\r\n'));
 
 // 4. Generate manifest template com.viddock.host.json
 const manifestTemplate = {
