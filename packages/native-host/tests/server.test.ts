@@ -338,6 +338,7 @@ describe('packages/native-host: server.ts & framing.ts', () => {
   it('allows Windows reveal when Explorer reports its normal non-zero select status', async () => {
     if (process.platform !== 'win32') return;
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-reveal-'));
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
     const input = new PassThrough();
     const output = new PassThrough();
     const server = new HostServer(input, output, {
