@@ -396,6 +396,8 @@ seg_init_0.ts
     const ctx: JobContext = {
       workRoot: tmpDir,
       onUpdate: () => {},
+      ffmpeg: ffmpegBin ?? 'ffmpeg',
+      ffprobe: ffprobeBin ?? 'ffprobe',
     };
 
     try {
@@ -438,6 +440,8 @@ seg_init_0.ts
     const ctx: JobContext = {
       workRoot: tmpDir,
       onUpdate: () => {},
+      ffmpeg: ffmpegBin ?? 'ffmpeg',
+      ffprobe: ffprobeBin ?? 'ffprobe',
     };
 
     try {
