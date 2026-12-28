@@ -470,8 +470,10 @@ function buildRepresentation(
   } else if (list) {
     const timescale = parseTimescale(list['@_timescale'], `Representation ${id} SegmentList`);
     const dur = Number(list['@_duration'] ?? 0) / timescale;
-    const init = list.Initialization?.['@_sourceURL'];
-    if (init) out.init = resolveUrl(init, repBase);
+    if (list.Initialization !== undefined && list.Initialization !== null) {
+      const init = typeof list.Initialization === 'object' ? list.Initialization['@_sourceURL'] : undefined;
+      out.init = init ? resolveUrl(init, repBase) : repBase;
+    }
     if (!out.initRange) {
       const initRange = parseByteRange(tpl?.Initialization?.['@_range'] ?? list?.Initialization?.['@_range']);
       if (initRange) out.initRange = initRange;
@@ -486,19 +488,22 @@ function buildRepresentation(
     reserveSegments(out, budget, 0, segmentUrls.length);
     out.timelineDurationSec = segmentUrls.length * dur;
     if (expandSegments) {
-      out.segments = segmentUrls.map((su) => ({
-        url: resolveUrl(su['@_media'], repBase),
-        duration: dur,
-        range: su['@_mediaRange'],
-      }));
+      out.segments = segmentUrls.map((su) => {
+        const mediaRef = typeof su === 'object' ? su?.['@_media'] : undefined;
+        return {
+          url: mediaRef ? resolveUrl(mediaRef, repBase) : repBase,
+          duration: dur,
+          range: typeof su === 'object' ? su?.['@_mediaRange'] : undefined,
+        };
+      });
     } else if (segmentUrls.length > 0) {
       const rawItems = segmentUrls.map((su) => ({
-        media: su['@_media'] as string,
-        range: su['@_mediaRange'] as string | undefined,
+        media: (typeof su === 'object' ? su?.['@_media'] : undefined) as string | undefined,
+        range: (typeof su === 'object' ? su?.['@_mediaRange'] : undefined) as string | undefined,
       }));
       lazySegmentExpanders.set(out, () =>
         rawItems.map((su) => ({
-          url: resolveUrl(su.media, repBase),
+          url: su.media ? resolveUrl(su.media, repBase) : repBase,
           duration: dur,
           range: su.range,
         })),

@@ -644,6 +644,90 @@ describe('DASH MPD parser (packages/shared/src/dash.ts)', () => {
     expect(baseRep!.initRange).toBe('100-500');
     expect(baseRep!.singleFile).toBe('https://example.com/dash/single-file.mp4');
   });
+
+  it('falls back omitted or empty SegmentList Initialization@sourceURL and SegmentURL@media to BaseURL', () => {
+    const mpdXml = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+  <Period id="1" duration="PT8S">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="byte-range-inherited" bandwidth="1500000">
+        <BaseURL>video.mp4</BaseURL>
+        <SegmentList timescale="1000" duration="4000">
+          <Initialization range="0-999" />
+          <SegmentURL mediaRange="1000-4999" />
+          <SegmentURL mediaRange="5000-8999" />
+        </SegmentList>
+      </Representation>
+      <Representation id="empty-attrs-inherited" bandwidth="1200000">
+        <BaseURL>empty-attrs.mp4</BaseURL>
+        <SegmentList timescale="1000" duration="4000">
+          <Initialization sourceURL="" range="0-511" />
+          <SegmentURL media="" mediaRange="512-2047" />
+        </SegmentList>
+      </Representation>
+      <Representation id="no-init-element" bandwidth="1000000">
+        <BaseURL>no-init.mp4</BaseURL>
+        <SegmentList timescale="1000" duration="4000">
+          <SegmentURL mediaRange="0-3999" />
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+    const parsed = parseMpd(mpdXml, 'https://cdn.example.com/media/manifest.mpd');
+    const reps = parsed.periods[0]!.adaptations[0]!.representations;
+
+    const inherited = reps.find((r) => r.id === 'byte-range-inherited');
+    expect(inherited).toBeDefined();
+    expect(inherited!.init).toBe('https://cdn.example.com/media/video.mp4');
+    expect(inherited!.initRange).toBe('0-999');
+    expect(inherited!.segments).toEqual([
+      { url: 'https://cdn.example.com/media/video.mp4', duration: 4, range: '1000-4999' },
+      { url: 'https://cdn.example.com/media/video.mp4', duration: 4, range: '5000-8999' },
+    ]);
+
+    const emptyAttrs = reps.find((r) => r.id === 'empty-attrs-inherited');
+    expect(emptyAttrs).toBeDefined();
+    expect(emptyAttrs!.init).toBe('https://cdn.example.com/media/empty-attrs.mp4');
+    expect(emptyAttrs!.initRange).toBe('0-511');
+    expect(emptyAttrs!.segments).toEqual([
+      { url: 'https://cdn.example.com/media/empty-attrs.mp4', duration: 4, range: '512-2047' },
+    ]);
+
+    const noInit = reps.find((r) => r.id === 'no-init-element');
+    expect(noInit).toBeDefined();
+    expect(noInit!.init).toBeUndefined();
+    expect(noInit!.initRange).toBeUndefined();
+    expect(noInit!.segments).toEqual([
+      { url: 'https://cdn.example.com/media/no-init.mp4', duration: 4, range: '0-3999' },
+    ]);
+  });
+
+  it('resolves explicit SegmentList Initialization@sourceURL and SegmentURL@media relative to BaseURL', () => {
+    const mpdXml = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period id="1" duration="PT4S">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="explicit-urls" bandwidth="1500000">
+        <BaseURL>streams/</BaseURL>
+        <SegmentList timescale="1000" duration="4000">
+          <Initialization sourceURL="init.mp4" range="0-799" />
+          <SegmentURL media="seg1.m4s" />
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+    const parsed = parseMpd(mpdXml, 'https://cdn.example.com/media/manifest.mpd');
+    const rep = parsed.periods[0]!.adaptations[0]!.representations[0]!;
+    expect(rep.init).toBe('https://cdn.example.com/media/streams/init.mp4');
+    expect(rep.initRange).toBe('0-799');
+    expect(rep.segments).toEqual([
+      { url: 'https://cdn.example.com/media/streams/seg1.m4s', duration: 4, range: undefined },
+    ]);
+  });
 });
 
 describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () => {
