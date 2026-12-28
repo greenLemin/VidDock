@@ -868,8 +868,8 @@ describe('dual-stream live remuxing integration', () => {
       layout: 'side-by-side',
     });
     const sbsFilter = sbsArgs[sbsArgs.indexOf('-filter_complex') + 1]!;
-    expect(sbsFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
-    expect(sbsFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30');
+    expect(sbsFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,');
+    expect(sbsFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30:start_time=0,');
 
     const pipArgs = buildMuxArgs({
       inputs,
@@ -880,8 +880,8 @@ describe('dual-stream live remuxing integration', () => {
       layout: 'pip',
     });
     const pipFilter = pipArgs[pipArgs.indexOf('-filter_complex') + 1]!;
-    expect(pipFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
-    expect(pipFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30');
+    expect(pipFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,');
+    expect(pipFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30:start_time=0,');
   });
 
   it('MS-12: normalizes mixed 5 fps and 30 fps inputs with matching fps= filters and explicit EOF options', () => {
@@ -1171,6 +1171,7 @@ describe('dual-stream live remuxing integration', () => {
         );
         const videoStream = verified.probe.streams.find((s) => s.codec_type === 'video');
         expect(videoStream?.avg_frame_rate).toBe('30/1');
+        expect(Math.abs(parseFloat(videoStream?.start_time ?? '0'))).toBeLessThan(0.1);
         expect(Number(verified.probe.format.duration)).toBeGreaterThanOrEqual(8.5);
       }
     } finally {

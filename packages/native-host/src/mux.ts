@@ -274,19 +274,23 @@ export function buildMuxArgs(opts: {
     const v0Setpts = v0Delta > 0 ? `setpts=PTS-STARTPTS+${v0Delta}/TB` : 'setpts=PTS-STARTPTS';
     const v1Setpts = v1Delta > 0 ? `setpts=PTS-STARTPTS+${v1Delta}/TB` : 'setpts=PTS-STARTPTS';
     const targetFps = resolveTargetFps([v0, v1]);
+    // Pad leading [0, delta) frames on delayed inputs so hstack/overlay framesync
+    // emits from t=0 instead of holding/dropping the earlier stream until t=delta.
+    const v0Fps = v0Delta > 0 ? `fps=${targetFps}:start_time=0` : `fps=${targetFps}`;
+    const v1Fps = v1Delta > 0 ? `fps=${targetFps}:start_time=0` : `fps=${targetFps}`;
 
     const v0Ref = `${v0.inputIndex}:v:${v0.videoIndex}`;
     const v1Ref = `${v1.inputIndex}:v:${v1.videoIndex}`;
     if (layout === 'side-by-side') {
       const filter =
-        `[${v0Ref}]${v0Setpts},fps=${targetFps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left];` +
-        `[${v1Ref}]${v1Setpts},fps=${targetFps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right];` +
+        `[${v0Ref}]${v0Setpts},${v0Fps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left];` +
+        `[${v1Ref}]${v1Setpts},${v1Fps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right];` +
         `[left][right]hstack=inputs=2:shortest=0[v]`;
       args.push('-filter_complex', filter);
     } else {
       const filter =
-        `[${v1Ref}]${v1Setpts},fps=${targetFps},scale=iw/3.5:-2,setsar=1[pip];` +
-        `[${v0Ref}]${v0Setpts},fps=${targetFps},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main];` +
+        `[${v1Ref}]${v1Setpts},${v1Fps},scale=iw/3.5:-2,setsar=1[pip];` +
+        `[${v0Ref}]${v0Setpts},${v0Fps},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main];` +
         `[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]`;
       args.push('-filter_complex', filter);
     }
