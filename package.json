@@ -52,8 +52,9 @@
     "vitest": "^3.2.7"
   },
   "overrides": {
-    "tinypool": "^1.1.1",
-    "vite": "^6.4.5",
-    "esbuild": "^0.25.0"
+    "tinypool": "^2.1.2",
+    "vite": "^6.4.6",
+    "esbuild": "^0.25.0",
+    "cross-spawn": "^7.1.2"
   }
 }
