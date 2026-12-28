@@ -8,6 +8,7 @@ import {
   getCandidateDirs,
   isExecutableFile,
   isWindowsBatchBinary,
+  parseFfmpegProgressLine,
   probe,
   readHostConfig,
   runFfmpeg,
@@ -223,5 +224,29 @@ describe('Native Host FFmpeg & Binary Discovery Tests', () => {
     await expect(runFfmpeg(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], controller.signal)).rejects.toThrow(
       'aborted',
     );
+  });
+
+  it('parses out_time_us and out_time_ms progress lines and ignores invalid entries', () => {
+    expect(parseFfmpegProgressLine('out_time_us=2500000')).toBe(2.5);
+    expect(parseFfmpegProgressLine('out_time_ms=5000000\r')).toBe(5);
+    expect(parseFfmpegProgressLine('out_time_us=0')).toBe(0);
+    expect(parseFfmpegProgressLine('out_time_us=N/A')).toBeUndefined();
+    expect(parseFfmpegProgressLine('out_time_us=-100')).toBeUndefined();
+    expect(parseFfmpegProgressLine('frame=42')).toBeUndefined();
+    expect(parseFfmpegProgressLine('')).toBeUndefined();
+  });
+
+  it('streams parsed progress timestamps from stdout in runFfmpeg', async () => {
+    const times: number[] = [];
+    const script = [
+      'process.stdout.write("frame=1\\nout_time_us=1500000\\n");',
+      'process.stdout.write("out_time_us=N/A\\nout_time_");',
+      'process.stdout.write("ms=3000000\\nprogress=end\\n");',
+    ].join('');
+    const result = await runFfmpeg(process.execPath, ['-e', script], new AbortController().signal, (sec) => {
+      times.push(sec);
+    });
+    expect(result.code).toBe(0);
+    expect(times).toEqual([1.5, 3]);
   });
 });
