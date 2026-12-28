@@ -100,7 +100,7 @@ if [[ -f "$MANIFEST_PATH" ]]; then
             if (buf.length >= 4) {
               const resLen = buf.readUInt32LE(0);
               if (buf.length >= 4 + resLen) {
-                const resJson = JSON.parse(buf.slice(4, 4 + resLen).toString("utf8"));
+                const resJson = JSON.parse(buf.subarray(4, 4 + resLen).toString("utf8"));
                 console.log(JSON.stringify(resJson));
                 p.kill();
               }

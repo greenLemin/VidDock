@@ -275,7 +275,7 @@ const handshakeResult = await new Promise((resolveResult) => {
       if (stdoutBuf.length >= 4) {
         const len = stdoutBuf.readUInt32LE(0);
         if (stdoutBuf.length >= 4 + len) {
-          const resp = JSON.parse(stdoutBuf.slice(4, 4 + len).toString('utf8'));
+          const resp = JSON.parse(stdoutBuf.subarray(4, 4 + len).toString('utf8'));
           proc.kill();
           resolveResult(resp);
         }
