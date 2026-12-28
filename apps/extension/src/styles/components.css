@@ -236,6 +236,7 @@
 
 /* Segmented Control */
 .segmented-control {
+  box-sizing: border-box;
   display: flex;
   background: var(--bg-surface-secondary);
   padding: 2px;

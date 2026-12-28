@@ -239,7 +239,7 @@ input:checked + .slider:before {
   flex-direction: column;
   gap: 4px;
   align-items: flex-end;
-  width: 200px;
+  width: 240px;
   flex-shrink: 0;
 }
 
@@ -280,14 +280,21 @@ input:checked + .slider:before {
   box-sizing: border-box;
 }
 
-.setting-select {
+.setting-select,
+.theme-segmented {
   width: 240px;
   flex-shrink: 0;
 }
 
+.template-input {
+  width: 100%;
+  padding: 8px 12px;
+  font-size: var(--text-sm);
+}
+
 .field-error {
   margin: 0;
-  max-width: 220px;
+  max-width: 100%;
   font-size: var(--text-2xs);
   line-height: 1.35;
   color: var(--status-red);
@@ -525,8 +532,12 @@ input:checked + .slider:before {
   }
 
   .setting-control,
-  .setting-select {
+  .setting-select,
+  .theme-segmented {
     width: 100%;
+  }
+
+  .setting-control {
     align-items: flex-start;
   }
 
