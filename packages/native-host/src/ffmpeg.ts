@@ -178,8 +178,27 @@ export interface FfmpegResult {
   stderr: string;
 }
 
+const MAX_PROGRESS_LINE_BYTES = 16_384;
+
+/** Parse an FFmpeg `-progress pipe:1` line into output time in seconds, or undefined if not a time line. */
+export function parseFfmpegProgressLine(line: string): number | undefined {
+  const trimmed = line.trim();
+  if (!trimmed) return undefined;
+  // FFmpeg emits both `out_time_us` and `out_time_ms` in microseconds.
+  const match = /^(?:out_time_us|out_time_ms)=(-?\d+)$/.exec(trimmed);
+  if (!match) return undefined;
+  const us = Number(match[1]);
+  if (!Number.isFinite(us) || us < 0) return undefined;
+  return us / 1_000_000;
+}
+
 /** Run ffmpeg with an argv array (never through a shell). */
-export function runFfmpeg(bin: string, args: string[], signal: AbortSignal): Promise<FfmpegResult> {
+export function runFfmpeg(
+  bin: string,
+  args: string[],
+  signal: AbortSignal,
+  onProgress?: (outTimeSec: number) => void,
+): Promise<FfmpegResult> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new Error('aborted'));
@@ -191,11 +210,35 @@ export function runFfmpeg(bin: string, args: string[], signal: AbortSignal): Pro
       );
       return;
     }
-    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    const child = spawn(bin, args, {
+      stdio: ['ignore', onProgress ? 'pipe' : 'ignore', 'pipe'],
+      windowsHide: true,
+    });
     let stderr = '';
-    child.stderr.on('data', (d: Buffer) => {
+    child.stderr?.on('data', (d: Buffer) => {
       stderr = (stderr + d.toString()).slice(-8000);
     });
+    let stdoutBuf = '';
+    const processLine = (line: string) => {
+      if (!onProgress) return;
+      const outTimeSec = parseFfmpegProgressLine(line);
+      if (outTimeSec !== undefined) onProgress(outTimeSec);
+    };
+    if (onProgress && child.stdout) {
+      child.stdout.on('data', (d: Buffer) => {
+        stdoutBuf += d.toString('utf8');
+        let nl = stdoutBuf.indexOf('\n');
+        while (nl !== -1) {
+          const line = stdoutBuf.slice(0, nl);
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          processLine(line);
+          nl = stdoutBuf.indexOf('\n');
+        }
+        if (stdoutBuf.length > MAX_PROGRESS_LINE_BYTES) {
+          stdoutBuf = stdoutBuf.slice(-MAX_PROGRESS_LINE_BYTES);
+        }
+      });
+    }
     const onAbort = () => {
       if (process.platform === 'win32' && child.pid) {
         try {
@@ -211,6 +254,10 @@ export function runFfmpeg(bin: string, args: string[], signal: AbortSignal): Pro
     });
     child.on('close', (code) => {
       signal.removeEventListener('abort', onAbort);
+      if (stdoutBuf) {
+        processLine(stdoutBuf);
+        stdoutBuf = '';
+      }
       if (signal.aborted) reject(new Error('aborted'));
       else resolve({ code, stderr });
     });
