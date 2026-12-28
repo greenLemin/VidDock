@@ -8,6 +8,7 @@ import {
   formatEta,
   formatSpeed,
 } from '../ui/formatters.ts';
+import { removeIconSvg, videoFallbackIconSvg } from '../ui/icons.ts';
 
 function describeUiError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -988,7 +989,7 @@ export class DashboardController {
     const fallback = document.createElement('div');
     fallback.className = 'task-thumbnail-fallback';
     fallback.setAttribute('aria-hidden', 'true');
-    fallback.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="4"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" fill-opacity="0.3"/></svg>`;
+    fallback.innerHTML = videoFallbackIconSvg();
     return fallback;
   }
 
@@ -998,7 +999,7 @@ export class DashboardController {
     button.title = 'Remove download';
     button.setAttribute('data-action', 'remove');
     button.setAttribute('aria-label', `Remove download: ${task.title}`);
-    button.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
+    button.innerHTML = removeIconSvg();
     button.addEventListener('click', () => this.executeAction(task.id, 'remove'));
     actions.appendChild(button);
   }

@@ -91,6 +91,13 @@ body {
   gap: 10px;
 }
 
+/* Main */
+.dashboard-main {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
 /* Toolbar */
 .dashboard-toolbar {
   display: flex;
