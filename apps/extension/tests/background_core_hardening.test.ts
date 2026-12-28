@@ -142,21 +142,20 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
 
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'cookie_hls',
-          kind: 'hls',
-          url: 'https://media.example.com/master.m3u8',
-          qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn2.example.com/1080.m3u8' }],
-          audioTracks: [{ id: 'audio_en', label: 'English', ref: 'https://cdn3.example.com/audio.m3u8' }],
-          subtitles: [
-            { id: 'sub_en', label: 'English', language: 'en', url: 'https://subs.example.com/en.vtt', format: 'vtt' },
-          ],
-        }),
-      );
+      const item_cookie_hls = makeMediaItem({
+        id: 'cookie_hls',
+        kind: 'hls',
+        url: 'https://media.example.com/master.m3u8',
+        qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn2.example.com/1080.m3u8' }],
+        audioTracks: [{ id: 'audio_en', label: 'English', ref: 'https://cdn3.example.com/audio.m3u8' }],
+        subtitles: [
+          { id: 'sub_en', label: 'English', language: 'en', url: 'https://subs.example.com/en.vtt', format: 'vtt' },
+        ],
+      });
+      await mediaStore.addMediaItem(item_cookie_hls);
 
       await coordinator.startDownload({
-        itemId: 'cookie_hls',
+        itemId: item_cookie_hls.id,
         qualityId: 'q1080',
         audioId: 'audio_en',
         subtitleIds: ['sub_en'],
@@ -438,14 +437,13 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'warning_task_item',
-          kind: 'hls',
-          url: 'https://media.example.com/warn.m3u8',
-        }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'warning_task_item' });
+      const item_warning_task_item = makeMediaItem({
+        id: 'warning_task_item',
+        kind: 'hls',
+        url: 'https://media.example.com/warn.m3u8',
+      });
+      await mediaStore.addMediaItem(item_warning_task_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_warning_task_item.id });
 
       client.simulateTaskUpdate({
         id: taskId,
@@ -479,15 +477,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'progress_item',
-          kind: 'direct',
-          url: 'https://media.example.com/video.mp4',
-        }),
-      );
+      const item_progress_item = makeMediaItem({
+        id: 'progress_item',
+        kind: 'direct',
+        url: 'https://media.example.com/video.mp4',
+      });
+      await mediaStore.addMediaItem(item_progress_item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'progress_item' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_progress_item.id });
       expect(coordinator.getTask(taskId)?.engine).toBe('chrome');
 
       await coordinator.refreshChromeProgress();
@@ -549,15 +546,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'chrome_late_metadata',
-          kind: 'direct',
-          url: 'https://media.example.com/late.mp4',
-        }),
-      );
+      const item_chrome_late_metadata = makeMediaItem({
+        id: 'chrome_late_metadata',
+        kind: 'direct',
+        url: 'https://media.example.com/late.mp4',
+      });
+      await mediaStore.addMediaItem(item_chrome_late_metadata);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'chrome_late_metadata' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_chrome_late_metadata.id });
       coordinator.handleChromeDownloadDelta({
         id: 101,
         state: { current: 'complete', previous: 'in_progress' },
@@ -596,15 +592,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'cancel_item',
-          kind: 'direct',
-          url: 'https://media.example.com/cancel.mp4',
-        }),
-      );
+      const item_cancel_item = makeMediaItem({
+        id: 'cancel_item',
+        kind: 'direct',
+        url: 'https://media.example.com/cancel.mp4',
+      });
+      await mediaStore.addMediaItem(item_cancel_item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'cancel_item' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_cancel_item.id });
       await coordinator.handleTaskAction(taskId, 'cancel');
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
 
@@ -680,15 +675,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'download_reject_item',
-          kind: 'direct',
-          url: 'https://media.example.com/reject.mp4',
-        }),
-      );
+      const item_download_reject_item = makeMediaItem({
+        id: 'download_reject_item',
+        kind: 'direct',
+        url: 'https://media.example.com/reject.mp4',
+      });
+      await mediaStore.addMediaItem(item_download_reject_item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'download_reject_item' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_download_reject_item.id });
       const task = coordinator.getTask(taskId)!;
       expect(task.state).toBe('failed');
       expect(task.error).toBe('Download blocked by browser');
@@ -705,15 +699,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'buffer_item',
-          kind: 'direct',
-          url: 'https://media.example.com/buffer.mp4',
-        }),
-      );
+      const item_buffer_item = makeMediaItem({
+        id: 'buffer_item',
+        kind: 'direct',
+        url: 'https://media.example.com/buffer.mp4',
+      });
+      await mediaStore.addMediaItem(item_buffer_item);
 
-      const startPromise = coordinator.startDownload({ itemId: 'buffer_item' });
+      const startPromise = coordinator.startDownload({ itemId: item_buffer_item.id });
       await vi.waitFor(() => {
         expect((mockEnv.mockChrome.downloads.download as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
       });
@@ -742,27 +735,25 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
 
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dom_hls_ref',
-          kind: 'hls',
-          url: 'https://media.example.com/master.m3u8',
-          source: 'dom',
-          qualities: [{ id: 'q', label: '1080p', ref: 'https://media.example.com/master.m3u8' }],
-        }),
-      );
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dash_url_ref',
-          kind: 'dash',
-          url: 'https://media.example.com/manifest.mpd',
-          source: 'dom',
-          qualities: [{ id: 'q', label: '1080p', ref: 'https://media.example.com/1080.m3u8' }],
-        }),
-      );
+      const item_dom_hls_ref = makeMediaItem({
+        id: 'dom_hls_ref',
+        kind: 'hls',
+        url: 'https://media.example.com/master.m3u8',
+        source: 'dom',
+        qualities: [{ id: 'q', label: '1080p', ref: 'https://media.example.com/master.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item_dom_hls_ref);
+      const item_dash_url_ref = makeMediaItem({
+        id: 'dash_url_ref',
+        kind: 'dash',
+        url: 'https://media.example.com/manifest.mpd',
+        source: 'dom',
+        qualities: [{ id: 'q', label: '1080p', ref: 'https://media.example.com/1080.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item_dash_url_ref);
 
-      await coordinator.startDownload({ itemId: 'dom_hls_ref', qualityId: 'q' });
-      await coordinator.startDownload({ itemId: 'dash_url_ref', qualityId: 'q' });
+      await coordinator.startDownload({ itemId: item_dom_hls_ref.id, qualityId: 'q' });
+      await coordinator.startDownload({ itemId: item_dash_url_ref.id, qualityId: 'q' });
 
       const [hlsRequest, dashRequest] = client.startRequests();
       const hlsTrack = hlsRequest?.tracks[0];
@@ -778,25 +769,23 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
 
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'hls_variant_ref',
-          kind: 'hls',
-          url: 'https://media.example.com/master.m3u8',
-          qualities: [{ id: 'q', label: '1080p', ref: 'https://cdn.example.com/1080.m3u8' }],
-        }),
-      );
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dash_rep_ref',
-          kind: 'dash',
-          url: 'https://media.example.com/manifest.mpd',
-          qualities: [{ id: 'q', label: '1080p', ref: 'video_1080' }],
-        }),
-      );
+      const item_hls_variant_ref = makeMediaItem({
+        id: 'hls_variant_ref',
+        kind: 'hls',
+        url: 'https://media.example.com/master.m3u8',
+        qualities: [{ id: 'q', label: '1080p', ref: 'https://cdn.example.com/1080.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item_hls_variant_ref);
+      const item_dash_rep_ref = makeMediaItem({
+        id: 'dash_rep_ref',
+        kind: 'dash',
+        url: 'https://media.example.com/manifest.mpd',
+        qualities: [{ id: 'q', label: '1080p', ref: 'video_1080' }],
+      });
+      await mediaStore.addMediaItem(item_dash_rep_ref);
 
-      await coordinator.startDownload({ itemId: 'hls_variant_ref', qualityId: 'q' });
-      await coordinator.startDownload({ itemId: 'dash_rep_ref', qualityId: 'q' });
+      await coordinator.startDownload({ itemId: item_hls_variant_ref.id, qualityId: 'q' });
+      await coordinator.startDownload({ itemId: item_dash_rep_ref.id, qualityId: 'q' });
 
       const [hlsRequest, dashRequest] = client.startRequests();
       const hlsTrack = hlsRequest?.tracks[0];
@@ -814,18 +803,17 @@ describe('Background core hardening', () => {
         { id: 's1', label: 'English', language: 'en', url: 'https://subs.example.com/en.vtt', format: 'vtt' },
         { id: 's2', label: 'French', language: 'fr', url: 'https://subs.example.com/fr.vtt', format: 'vtt' },
       ];
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'subs_single',
-          kind: 'hls',
-          url: 'https://media.example.com/subs.m3u8',
-          subtitles,
-        }),
-      );
+      const item_subs_single = makeMediaItem({
+        id: 'subs_single',
+        kind: 'hls',
+        url: 'https://media.example.com/subs.m3u8',
+        subtitles,
+      });
+      await mediaStore.addMediaItem(item_subs_single);
 
-      await coordinator.startDownload({ itemId: 'subs_single', subtitleIds: [] });
-      await coordinator.startDownload({ itemId: 'subs_single', subtitleIds: ['s2'] });
-      await coordinator.startDownload({ itemId: 'subs_single' });
+      await coordinator.startDownload({ itemId: item_subs_single.id, subtitleIds: [] });
+      await coordinator.startDownload({ itemId: item_subs_single.id, subtitleIds: ['s2'] });
+      await coordinator.startDownload({ itemId: item_subs_single.id });
 
       const requests = client.startRequests();
       expect(requests[0]?.subtitles).toEqual([]);
@@ -833,28 +821,26 @@ describe('Background core hardening', () => {
       expect(requests[2]?.subtitles).toHaveLength(2);
 
       const groupId = 'group_subs';
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'group_primary',
-          kind: 'hls',
-          url: 'https://media.example.com/group-primary.m3u8',
-          groupId,
-          hasAudio: false,
-          subtitles,
-        }),
-      );
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'group_secondary',
-          kind: 'hls',
-          url: 'https://media.example.com/group-secondary.m3u8',
-          groupId,
-          hasAudio: false,
-          subtitles,
-        }),
-      );
+      const item_group_primary = makeMediaItem({
+        id: 'group_primary',
+        kind: 'hls',
+        url: 'https://media.example.com/group-primary.m3u8',
+        groupId,
+        hasAudio: false,
+        subtitles,
+      });
+      await mediaStore.addMediaItem(item_group_primary);
+      const item_group_secondary = makeMediaItem({
+        id: 'group_secondary',
+        kind: 'hls',
+        url: 'https://media.example.com/group-secondary.m3u8',
+        groupId,
+        hasAudio: false,
+        subtitles,
+      });
+      await mediaStore.addMediaItem(item_group_secondary);
 
-      await coordinator.startDownload({ itemId: 'group_primary', subtitleIds: ['s1'] });
+      await coordinator.startDownload({ itemId: item_group_primary.id, subtitleIds: ['s1'] });
       const bundledRequest = client.startRequests().at(-1)!;
       expect(bundledRequest.subtitles).toHaveLength(1);
       expect(bundledRequest.subtitles[0]?.language).toBe('en');
@@ -865,16 +851,15 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
 
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'bad_page_url',
-          kind: 'hls',
-          url: 'https://media.example.com/master.m3u8',
-          pageUrl: 'not a valid url',
-        }),
-      );
+      const item_bad_page_url = makeMediaItem({
+        id: 'bad_page_url',
+        kind: 'hls',
+        url: 'https://media.example.com/master.m3u8',
+        pageUrl: 'not a valid url',
+      });
+      await mediaStore.addMediaItem(item_bad_page_url);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'bad_page_url' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_bad_page_url.id });
       const task = coordinator.getTask(taskId)!;
       expect(task.pageUrl).toBe('not a valid url');
       expect(client.startRequests()[0]?.headers.referer).toBe('not a valid url');
@@ -885,35 +870,36 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
 
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'hls_audio_only',
-          kind: 'hls',
-          url: 'https://media.example.com/master.m3u8',
-          audioTracks: [{ id: 'audio_en', label: 'English', ref: 'https://media.example.com/audio_en.m3u8' }],
-        }),
-      );
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dash_audio_only',
-          kind: 'dash',
-          url: 'https://media.example.com/manifest.mpd',
-          audioTracks: [{ id: 'audio_en', label: 'English', ref: 'audio_rep_en' }],
-        }),
-      );
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'direct_video_no_audio',
-          kind: 'direct',
-          url: 'https://media.example.com/video.mp4',
-          audioTracks: [],
-          hasVideo: true,
-          hasAudio: true,
-        }),
-      );
+      const item_hls_audio_only = makeMediaItem({
+        id: 'hls_audio_only',
+        kind: 'hls',
+        url: 'https://media.example.com/master.m3u8',
+        audioTracks: [{ id: 'audio_en', label: 'English', ref: 'https://media.example.com/audio_en.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item_hls_audio_only);
+      const item_dash_audio_only = makeMediaItem({
+        id: 'dash_audio_only',
+        kind: 'dash',
+        url: 'https://media.example.com/manifest.mpd',
+        audioTracks: [{ id: 'audio_en', label: 'English', ref: 'audio_rep_en' }],
+      });
+      await mediaStore.addMediaItem(item_dash_audio_only);
+      const item_direct_video_no_audio = makeMediaItem({
+        id: 'direct_video_no_audio',
+        kind: 'direct',
+        url: 'https://media.example.com/video.mp4',
+        audioTracks: [],
+        hasVideo: true,
+        hasAudio: true,
+      });
+      await mediaStore.addMediaItem(item_direct_video_no_audio);
 
-      await coordinator.startDownload({ itemId: 'hls_audio_only', qualityId: 'audio-only', audioId: 'audio_en' });
-      await coordinator.startDownload({ itemId: 'dash_audio_only', qualityId: 'audio-only', audioId: 'audio_en' });
+      await coordinator.startDownload({ itemId: item_hls_audio_only.id, qualityId: 'audio-only', audioId: 'audio_en' });
+      await coordinator.startDownload({
+        itemId: item_dash_audio_only.id,
+        qualityId: 'audio-only',
+        audioId: 'audio_en',
+      });
 
       const [hlsRequest, dashRequest] = client.startRequests();
       const hlsTrack = hlsRequest?.tracks[0];
@@ -937,7 +923,7 @@ describe('Background core hardening', () => {
       expect(dashTrack && 'kind' in dashTrack).toBe(false);
 
       await expect(
-        coordinator.startDownload({ itemId: 'direct_video_no_audio', qualityId: 'audio-only' }),
+        coordinator.startDownload({ itemId: item_direct_video_no_audio.id, qualityId: 'audio-only' }),
       ).rejects.toThrow('This stream has no separate audio track');
     });
   });
@@ -976,15 +962,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'cancel_cookie_race',
-          kind: 'direct',
-          url: 'https://media.example.com/race.mp4',
-        }),
-      );
+      const item_cancel_cookie_race = makeMediaItem({
+        id: 'cancel_cookie_race',
+        kind: 'direct',
+        url: 'https://media.example.com/race.mp4',
+      });
+      await mediaStore.addMediaItem(item_cancel_cookie_race);
 
-      const startPromise = coordinator.startDownload({ itemId: 'cancel_cookie_race' });
+      const startPromise = coordinator.startDownload({ itemId: item_cancel_cookie_race.id });
       await vi.waitFor(() => expect(getAll).toHaveBeenCalled());
       const taskId = coordinator.getTasks()[0]!.id;
       await coordinator.handleTaskAction(taskId, 'cancel');
@@ -1002,15 +987,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'retry_cancel_race',
-          kind: 'direct',
-          url: 'https://media.example.com/retry.mp4',
-        }),
-      );
+      const item_retry_cancel_race = makeMediaItem({
+        id: 'retry_cancel_race',
+        kind: 'direct',
+        url: 'https://media.example.com/retry.mp4',
+      });
+      await mediaStore.addMediaItem(item_retry_cancel_race);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'retry_cancel_race' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_retry_cancel_race.id });
       expect(client.startRequests()).toHaveLength(1);
 
       const retry = coordinator.handleTaskAction(taskId, 'retry');
@@ -1026,15 +1010,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'run_id_retry',
-          kind: 'direct',
-          url: 'https://media.example.com/run.mp4',
-        }),
-      );
+      const item_run_id_retry = makeMediaItem({
+        id: 'run_id_retry',
+        kind: 'direct',
+        url: 'https://media.example.com/run.mp4',
+      });
+      await mediaStore.addMediaItem(item_run_id_retry);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'run_id_retry' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_run_id_retry.id });
       const oldRunId = client.startRequests()[0]!.runId;
       expect(oldRunId).toBeDefined();
 
@@ -1072,15 +1055,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'resume_known_task',
-          kind: 'direct',
-          url: 'https://media.example.com/resume-known.mp4',
-        }),
-      );
+      const item_resume_known_task = makeMediaItem({
+        id: 'resume_known_task',
+        kind: 'direct',
+        url: 'https://media.example.com/resume-known.mp4',
+      });
+      await mediaStore.addMediaItem(item_resume_known_task);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'resume_known_task' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_resume_known_task.id });
       const runId = client.startRequests()[0]!.runId;
       coordinator.getTask(taskId)!.state = 'paused';
 
@@ -1104,15 +1086,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'resume_after_host_restart',
-          kind: 'direct',
-          url: 'https://media.example.com/resume.mp4',
-        }),
-      );
+      const item_resume_after_host_restart = makeMediaItem({
+        id: 'resume_after_host_restart',
+        kind: 'direct',
+        url: 'https://media.example.com/resume.mp4',
+      });
+      await mediaStore.addMediaItem(item_resume_after_host_restart);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'resume_after_host_restart' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_resume_after_host_restart.id });
       const oldRunId = client.startRequests()[0]!.runId;
       expect(oldRunId).toBeDefined();
 
@@ -1143,15 +1124,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'completed_cancel_guard',
-          kind: 'direct',
-          url: 'https://media.example.com/completed-cancel.mp4',
-        }),
-      );
+      const item_completed_cancel_guard = makeMediaItem({
+        id: 'completed_cancel_guard',
+        kind: 'direct',
+        url: 'https://media.example.com/completed-cancel.mp4',
+      });
+      await mediaStore.addMediaItem(item_completed_cancel_guard);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'completed_cancel_guard' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_completed_cancel_guard.id });
       const runId = client.startRequests()[0]!.runId;
       client.simulateTaskUpdate({
         id: taskId,
@@ -1188,15 +1168,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'cancelled_terminal_guard',
-          kind: 'direct',
-          url: 'https://media.example.com/cancel-terminal.mp4',
-        }),
-      );
+      const item_cancelled_terminal_guard = makeMediaItem({
+        id: 'cancelled_terminal_guard',
+        kind: 'direct',
+        url: 'https://media.example.com/cancel-terminal.mp4',
+      });
+      await mediaStore.addMediaItem(item_cancelled_terminal_guard);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'cancelled_terminal_guard' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_cancelled_terminal_guard.id });
       const runId = client.startRequests()[0]!.runId;
       await coordinator.handleTaskAction(taskId, 'cancel');
 
@@ -1223,15 +1202,14 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false, segmentToleranceRate: 0.075 });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'tolerance_item',
-          kind: 'direct',
-          url: 'https://media.example.com/tolerance.mp4',
-        }),
-      );
+      const item_tolerance_item = makeMediaItem({
+        id: 'tolerance_item',
+        kind: 'direct',
+        url: 'https://media.example.com/tolerance.mp4',
+      });
+      await mediaStore.addMediaItem(item_tolerance_item);
 
-      await coordinator.startDownload({ itemId: 'tolerance_item' });
+      await coordinator.startDownload({ itemId: item_tolerance_item.id });
       expect(client.startRequests()[0]?.options.segmentToleranceRate).toBe(0.075);
     });
 
@@ -1240,16 +1218,15 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'chrome_retry_extension',
-          kind: 'direct',
-          url: 'https://media.example.com/lecture.webm',
-          mimeType: 'video/webm',
-        }),
-      );
+      const item_chrome_retry_extension = makeMediaItem({
+        id: 'chrome_retry_extension',
+        kind: 'direct',
+        url: 'https://media.example.com/lecture.webm',
+        mimeType: 'video/webm',
+      });
+      await mediaStore.addMediaItem(item_chrome_retry_extension);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'chrome_retry_extension' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_chrome_retry_extension.id });
       expect(downloadSpy.mock.calls[0]?.[0]?.filename).toMatch(/\.webm$/);
 
       await coordinator.handleTaskAction(taskId, 'cancel');
@@ -1269,15 +1246,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'chrome_item_complete',
-          kind: 'direct',
-          url: 'https://media.example.com/complete.mp4',
-        }),
-      );
+      const item_chrome_item_complete = makeMediaItem({
+        id: 'chrome_item_complete',
+        kind: 'direct',
+        url: 'https://media.example.com/complete.mp4',
+      });
+      await mediaStore.addMediaItem(item_chrome_item_complete);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'chrome_item_complete' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_chrome_item_complete.id });
       await coordinator.refreshChromeProgress();
 
       const completed = coordinator.getTask(taskId)!;
@@ -1297,15 +1273,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'notification_rejection',
-          kind: 'direct',
-          url: 'https://media.example.com/notification.mp4',
-        }),
-      );
+      const item_notification_rejection = makeMediaItem({
+        id: 'notification_rejection',
+        kind: 'direct',
+        url: 'https://media.example.com/notification.mp4',
+      });
+      await mediaStore.addMediaItem(item_notification_rejection);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'notification_rejection' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_notification_rejection.id });
       coordinator.handleChromeDownloadDelta({
         id: 101,
         totalBytes: { current: 1000, previous: 0 },
@@ -1325,16 +1300,15 @@ describe('Background core hardening', () => {
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'referer_token',
-          kind: 'direct',
-          url: 'https://media.example.com/media.mp4',
-          pageUrl: 'https://portal.example.com/watch?token=super-secret#section',
-        }),
-      );
+      const item_referer_token = makeMediaItem({
+        id: 'referer_token',
+        kind: 'direct',
+        url: 'https://media.example.com/media.mp4',
+        pageUrl: 'https://portal.example.com/watch?token=super-secret#section',
+      });
+      await mediaStore.addMediaItem(item_referer_token);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'referer_token' });
+      const { taskId } = await coordinator.startDownload({ itemId: item_referer_token.id });
       expect(client.startRequests()[0]?.headers.referer).toBe('https://portal.example.com/watch');
 
       const raw = await chrome.storage.local.get('tasks');
@@ -1382,16 +1356,15 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'hls_resource_cookies',
-          kind: 'hls',
-          url: master,
-          qualities: [{ id: 'q1080', label: '1080p', ref: variant }],
-        }),
-      );
+      const item_hls_resource_cookies = makeMediaItem({
+        id: 'hls_resource_cookies',
+        kind: 'hls',
+        url: master,
+        qualities: [{ id: 'q1080', label: '1080p', ref: variant }],
+      });
+      await mediaStore.addMediaItem(item_hls_resource_cookies);
 
-      await coordinator.startDownload({ itemId: 'hls_resource_cookies', qualityId: 'q1080' });
+      await coordinator.startDownload({ itemId: item_hls_resource_cookies.id, qualityId: 'q1080' });
 
       const request = client.startRequests()[0]!;
       expect(request.headers.cookies).toEqual({
@@ -1412,15 +1385,14 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dash_no_manifest_fetch',
-          kind: 'dash',
-          url: 'https://media.example.com/manifest.mpd',
-        }),
-      );
+      const item_dash_no_manifest_fetch = makeMediaItem({
+        id: 'dash_no_manifest_fetch',
+        kind: 'dash',
+        url: 'https://media.example.com/manifest.mpd',
+      });
+      await mediaStore.addMediaItem(item_dash_no_manifest_fetch);
 
-      await coordinator.startDownload({ itemId: 'dash_no_manifest_fetch' });
+      await coordinator.startDownload({ itemId: item_dash_no_manifest_fetch.id });
 
       expect(client.startRequests()[0]?.tracks[0]?.type).toBe('dash');
       expect(fetchMock).not.toHaveBeenCalled();
@@ -1430,18 +1402,20 @@ describe('Background core hardening', () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'dash_audio_manifest',
-          kind: 'dash',
-          url: 'https://media.example.com/audio-only.mpd',
-          hasVideo: false,
-          hasAudio: true,
-          qualities: [{ id: 'q_audio', label: 'Audio', ref: 'audio_rep_en' }],
-        }),
-      );
+      const item_dash_audio_manifest = makeMediaItem({
+        id: 'dash_audio_manifest',
+        kind: 'dash',
+        url: 'https://media.example.com/audio-only.mpd',
+        hasVideo: false,
+        hasAudio: true,
+        qualities: [{ id: 'q_audio', label: 'Audio', ref: 'audio_rep_en' }],
+      });
+      await mediaStore.addMediaItem(item_dash_audio_manifest);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'dash_audio_manifest', qualityId: 'audio-only' });
+      const { taskId } = await coordinator.startDownload({
+        itemId: item_dash_audio_manifest.id,
+        qualityId: 'audio-only',
+      });
       expect(coordinator.getTask(taskId)?.state).toBe('queued');
       expect(client.startRequests()[0]?.tracks[0]).toEqual({
         type: 'dash',
@@ -1456,16 +1430,15 @@ describe('Background core hardening', () => {
   describe('live task action safety', () => {
     async function seedLiveNativeTask(coordinator: TaskCoordinator, client: MockNativeClient) {
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'live_item',
-          kind: 'hls',
-          url: 'https://media.example.com/live/master.m3u8',
-          isLive: true,
-          qualities: [{ id: 'q1', label: 'Auto', ref: 'https://media.example.com/live/master.m3u8' }],
-        }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'live_item' });
+      const item_live_item = makeMediaItem({
+        id: 'live_item',
+        kind: 'hls',
+        url: 'https://media.example.com/live/master.m3u8',
+        isLive: true,
+        qualities: [{ id: 'q1', label: 'Auto', ref: 'https://media.example.com/live/master.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item_live_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_live_item.id });
       client.requests.length = 0;
       return taskId;
     }

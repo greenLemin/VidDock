@@ -239,10 +239,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'coalesce_item', kind: 'direct', url: 'https://media.example.com/coalesce.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'coalesce_item' });
+      const item_coalesce_item = makeMediaItem({
+        id: 'coalesce_item',
+        kind: 'direct',
+        url: 'https://media.example.com/coalesce.mp4',
+      });
+      await mediaStore.addMediaItem(item_coalesce_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_coalesce_item.id });
       coordinator.handleNativeTaskUpdate({
         id: taskId,
         title: 'Coalesce',
@@ -346,11 +349,14 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const unsubscribe = coordinator.onWorkStateChange(() => {
         void lifecycle.updateWatchdogAlarm();
       });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'watchdog_item', kind: 'direct', url: 'https://media.example.com/watchdog.mp4' }),
-      );
+      const item_watchdog_item = makeMediaItem({
+        id: 'watchdog_item',
+        kind: 'direct',
+        url: 'https://media.example.com/watchdog.mp4',
+      });
+      await mediaStore.addMediaItem(item_watchdog_item);
 
-      await coordinator.startDownload({ itemId: 'watchdog_item' });
+      await coordinator.startDownload({ itemId: item_watchdog_item.id });
       // A freshly provisioned task is queued (not interrupted): recovery is not needed while the
       // current service worker owns the start.
       expect(createSpy).not.toHaveBeenCalledWith('viddock-watchdog', { periodInMinutes: 1 });
@@ -382,10 +388,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const unsubscribe = coordinator.onWorkStateChange(() => {
         void lifecycle.updateWatchdogAlarm();
       });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'watchdog_complete_item', kind: 'direct', url: 'https://media.example.com/wc.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'watchdog_complete_item' });
+      const item_watchdog_complete_item = makeMediaItem({
+        id: 'watchdog_complete_item',
+        kind: 'direct',
+        url: 'https://media.example.com/wc.mp4',
+      });
+      await mediaStore.addMediaItem(item_watchdog_complete_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_watchdog_complete_item.id });
       client.simulateTaskUpdate({
         id: taskId,
         title: 'Watchdog Complete',
@@ -450,9 +459,12 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'provision_item', kind: 'direct', url: 'https://media.example.com/provision.mp4' }),
-      );
+      const item_provision_item = makeMediaItem({
+        id: 'provision_item',
+        kind: 'direct',
+        url: 'https://media.example.com/provision.mp4',
+      });
+      await mediaStore.addMediaItem(item_provision_item);
 
       // Widen the provisioning window: cookie collection is the awaited step between persisting the
       // queued task and submitting download.start.
@@ -469,7 +481,7 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
         return originalAttach.call(coordinator, request);
       });
 
-      const startPromise = coordinator.startDownload({ itemId: 'provision_item' });
+      const startPromise = coordinator.startDownload({ itemId: item_provision_item.id });
       await vi.waitFor(() => {
         expect(coordinator.getTasks().some((task) => task.engine === 'native' && task.state === 'queued')).toBe(true);
       });
@@ -531,10 +543,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'keepalive_item', kind: 'direct', url: 'https://media.example.com/keepalive.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'keepalive_item' });
+      const item_keepalive_item = makeMediaItem({
+        id: 'keepalive_item',
+        kind: 'direct',
+        url: 'https://media.example.com/keepalive.mp4',
+      });
+      await mediaStore.addMediaItem(item_keepalive_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_keepalive_item.id });
       client.requests.length = 0;
 
       await vi.advanceTimersByTimeAsync(60_000);
@@ -572,14 +587,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'user_cancel_item',
-          kind: 'direct',
-          url: 'https://media.example.com/user-cancel.mp4',
-        }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'user_cancel_item' });
+      const item_user_cancel_item = makeMediaItem({
+        id: 'user_cancel_item',
+        kind: 'direct',
+        url: 'https://media.example.com/user-cancel.mp4',
+      });
+      await mediaStore.addMediaItem(item_user_cancel_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_user_cancel_item.id });
       expect(coordinator.getTask(taskId)?.engine).toBe('chrome');
 
       coordinator.handleChromeDownloadDelta({
@@ -614,10 +628,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'user_cancel_poll', kind: 'direct', url: 'https://media.example.com/poll.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'user_cancel_poll' });
+      const item_user_cancel_poll = makeMediaItem({
+        id: 'user_cancel_poll',
+        kind: 'direct',
+        url: 'https://media.example.com/poll.mp4',
+      });
+      await mediaStore.addMediaItem(item_user_cancel_poll);
+      const { taskId } = await coordinator.startDownload({ itemId: item_user_cancel_poll.id });
       await coordinator.refreshChromeProgress();
 
       const task = coordinator.getTask(taskId)!;
@@ -630,10 +647,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'genuine_fail', kind: 'direct', url: 'https://media.example.com/fail.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'genuine_fail' });
+      const item_genuine_fail = makeMediaItem({
+        id: 'genuine_fail',
+        kind: 'direct',
+        url: 'https://media.example.com/fail.mp4',
+      });
+      await mediaStore.addMediaItem(item_genuine_fail);
+      const { taskId } = await coordinator.startDownload({ itemId: item_genuine_fail.id });
 
       coordinator.handleChromeDownloadDelta({
         id: 101,
@@ -734,10 +754,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'notify_complete', kind: 'direct', url: 'https://media.example.com/notify.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'notify_complete' });
+      const item_notify_complete = makeMediaItem({
+        id: 'notify_complete',
+        kind: 'direct',
+        url: 'https://media.example.com/notify.mp4',
+      });
+      await mediaStore.addMediaItem(item_notify_complete);
+      const { taskId } = await coordinator.startDownload({ itemId: item_notify_complete.id });
 
       coordinator.handleChromeDownloadDelta({
         id: 101,
@@ -760,10 +783,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'notify_failed', kind: 'direct', url: 'https://media.example.com/notify-fail.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'notify_failed' });
+      const item_notify_failed = makeMediaItem({
+        id: 'notify_failed',
+        kind: 'direct',
+        url: 'https://media.example.com/notify-fail.mp4',
+      });
+      await mediaStore.addMediaItem(item_notify_failed);
+      const { taskId } = await coordinator.startDownload({ itemId: item_notify_failed.id });
       client.simulateTaskUpdate({
         id: taskId,
         title: 'Notify Failed',
@@ -787,10 +813,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'notify_nobuttons', kind: 'direct', url: 'https://media.example.com/plain.mp4' }),
-      );
-      await coordinator.startDownload({ itemId: 'notify_nobuttons' });
+      const item_notify_nobuttons = makeMediaItem({
+        id: 'notify_nobuttons',
+        kind: 'direct',
+        url: 'https://media.example.com/plain.mp4',
+      });
+      await mediaStore.addMediaItem(item_notify_nobuttons);
+      await coordinator.startDownload({ itemId: item_notify_nobuttons.id });
       coordinator.handleChromeDownloadDelta({
         id: 101,
         state: { current: 'complete', previous: 'in_progress' },
@@ -863,10 +892,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'redl_native_item', kind: 'direct', url: 'https://media.example.com/redl.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'redl_native_item' });
+      const item_redl_native_item = makeMediaItem({
+        id: 'redl_native_item',
+        kind: 'direct',
+        url: 'https://media.example.com/redl.mp4',
+      });
+      await mediaStore.addMediaItem(item_redl_native_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_redl_native_item.id });
       const originalStart = client.startRequests()[0]!;
       client.simulateTaskUpdate({
         id: taskId,
@@ -911,15 +943,14 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ directViaChrome: true, filenameTemplate: '{title}_{quality}' });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'redl_chrome_item',
-          kind: 'direct',
-          url: 'https://media.example.com/redl.webm',
-          mimeType: 'video/webm',
-        }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'redl_chrome_item' });
+      const item_redl_chrome_item = makeMediaItem({
+        id: 'redl_chrome_item',
+        kind: 'direct',
+        url: 'https://media.example.com/redl.webm',
+        mimeType: 'video/webm',
+      });
+      await mediaStore.addMediaItem(item_redl_chrome_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_redl_chrome_item.id });
       const initialFilename = (downloadSpy.mock.calls[0]?.[0] as chrome.downloads.DownloadOptions).filename;
       expect(initialFilename).toMatch(/Hardening Test Video_1080p\.webm$/);
       coordinator.handleChromeDownloadDelta({
@@ -950,10 +981,13 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       await expect(coordinator.redownload('missing_task')).rejects.toThrow('Task missing_task not found');
 
       await coordinator.setSettings({ directViaChrome: false });
-      await mediaStore.addMediaItem(
-        makeMediaItem({ id: 'redl_active', kind: 'direct', url: 'https://media.example.com/active.mp4' }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'redl_active' });
+      const item_redl_active = makeMediaItem({
+        id: 'redl_active',
+        kind: 'direct',
+        url: 'https://media.example.com/active.mp4',
+      });
+      await mediaStore.addMediaItem(item_redl_active);
+      const { taskId } = await coordinator.startDownload({ itemId: item_redl_active.id });
       await expect(coordinator.redownload(taskId)).rejects.toThrow(
         'Only completed, failed or cancelled tasks can be re-downloaded',
       );
@@ -976,15 +1010,14 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
       await coordinator.setSettings({ filenameTemplate: '{title}_{quality}' });
-      await mediaStore.addMediaItem(
-        makeMediaItem({
-          id: 'retry_filename_item',
-          kind: 'direct',
-          url: 'https://media.example.com/retry-name.webm',
-          mimeType: 'video/webm',
-        }),
-      );
-      const { taskId } = await coordinator.startDownload({ itemId: 'retry_filename_item' });
+      const item_retry_filename_item = makeMediaItem({
+        id: 'retry_filename_item',
+        kind: 'direct',
+        url: 'https://media.example.com/retry-name.webm',
+        mimeType: 'video/webm',
+      });
+      await mediaStore.addMediaItem(item_retry_filename_item);
+      const { taskId } = await coordinator.startDownload({ itemId: item_retry_filename_item.id });
       const initialFilename = (downloadSpy.mock.calls[0]?.[0] as chrome.downloads.DownloadOptions).filename;
 
       await coordinator.handleTaskAction(taskId, 'cancel');

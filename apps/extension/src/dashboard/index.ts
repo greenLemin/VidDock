@@ -1,5 +1,5 @@
 import type { BgResponse, DownloadTask, PopupState } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { isActive, isHttpUrl } from '@viddock/shared';
 import {
   computeReconnectDelay,
   formatBytes,
@@ -920,15 +920,18 @@ export class DashboardController {
         });
         errBanner.appendChild(btnFfmpeg);
       } else if (code === 'HTTP_401' || code === 'HTTP_403') {
-        const btnReopen = document.createElement('button');
-        btnReopen.className = 'btn-secondary btn-sm btn-error-action';
-        btnReopen.textContent = 'Reopen Page to Refresh Session';
-        btnReopen.addEventListener('click', () => {
-          if (task.pageUrl) {
-            chrome.tabs.create({ url: task.pageUrl });
-          }
-        });
-        errBanner.appendChild(btnReopen);
+        if (task.pageUrl && isHttpUrl(task.pageUrl)) {
+          const safePageUrl = task.pageUrl;
+          const btnReopen = document.createElement('button');
+          btnReopen.className = 'btn-secondary btn-sm btn-error-action';
+          btnReopen.textContent = 'Reopen Page to Refresh Session';
+          btnReopen.addEventListener('click', () => {
+            if (isHttpUrl(safePageUrl)) {
+              chrome.tabs.create({ url: safePageUrl });
+            }
+          });
+          errBanner.appendChild(btnReopen);
+        }
       } else if (code === 'SEGMENT_MISSING') {
         const btnRetry = document.createElement('button');
         btnRetry.className = 'btn-secondary btn-sm btn-error-action';

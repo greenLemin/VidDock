@@ -219,6 +219,34 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       tabsSpy.mockRestore();
     });
 
+    it('omits the Reopen Page button and never calls chrome.tabs.create for non-HTTP(S) pageUrl values', () => {
+      const dashboard = new DashboardController();
+      const tabsSpy = vi.spyOn(chrome.tabs, 'create');
+
+      const disallowedUrls = [
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+        'chrome://settings',
+        'chrome-extension://viddock-extension/settings/index.html',
+        '',
+      ];
+
+      for (const errorCode of ['HTTP_401', 'HTTP_403'] as const) {
+        for (const pageUrl of disallowedUrls) {
+          const card = (dashboard as unknown as { createTaskCard: (t: DownloadTask) => MockElement }).createTaskCard({
+            ...baseTask,
+            errorCode,
+            pageUrl,
+          });
+          const btn = card.querySelector('.btn-error-action');
+          expect(btn).toBeNull();
+        }
+      }
+
+      expect(tabsSpy).not.toHaveBeenCalled();
+      tabsSpy.mockRestore();
+    });
+
     it('renders Retry Download button for SEGMENT_MISSING and triggers retry action', () => {
       const dashboard = new DashboardController();
       const executeSpy = vi.spyOn(
