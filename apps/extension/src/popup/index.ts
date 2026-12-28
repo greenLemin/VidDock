@@ -11,6 +11,7 @@ import type {
   StartDownloadParams,
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
+import { setAccessibleButtonLabel } from '../ui/a11y.ts';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -864,6 +865,7 @@ export class PopupController {
         btnDownloadAll.disabled = false;
         btnDownloadAll.textContent = `Download Selected (${selectedCount})`;
       }
+      setAccessibleButtonLabel(btnDownloadAll, btnDownloadAll.textContent);
     }
   }
 
@@ -1449,12 +1451,13 @@ export class PopupController {
       btnStop.className = 'btn-primary btn-stop btn-stop-live';
       btnStop.style.width = '100%';
       btnStop.textContent = 'Stop & Save';
-      btnStop.setAttribute('aria-label', `Stop and save recording for ${item.title}`);
+      setAccessibleButtonLabel(btnStop, 'Stop & Save', item.title);
       btnStop.setAttribute(FOCUS_KEY_ATTR, 'stop-live');
       btnStop.setAttribute(FOCUS_ITEM_ATTR, item.id);
       btnStop.addEventListener('click', async () => {
         btnStop.disabled = true;
         btnStop.textContent = 'Stopping...';
+        setAccessibleButtonLabel(btnStop, 'Stopping...');
         await chrome.runtime.sendMessage({
           type: 'taskAction',
           taskId: activeLiveTask.id,
@@ -1484,7 +1487,7 @@ export class PopupController {
       btnDownload.textContent = item.unsupportedReason;
     } else if (needsCompanion) {
       btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
+      setAccessibleButtonLabel(btnDownload, 'Install companion to download', 'open VidDock settings');
       btnDownload.addEventListener('click', () => {
         if (typeof chrome.runtime.openOptionsPage === 'function') {
           void chrome.runtime.openOptionsPage();
@@ -1493,13 +1496,11 @@ export class PopupController {
         }
       });
     } else {
+      const downloadLabel = item.isLive ? 'Record Live Stream' : 'Download Video';
       btnDownload.innerHTML = item.isLive
-        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
-        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
-      btnDownload.setAttribute(
-        'aria-label',
-        item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
-      );
+        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> ${downloadLabel}`
+        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> ${downloadLabel}`;
+      setAccessibleButtonLabel(btnDownload, downloadLabel, item.title);
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
@@ -1783,7 +1784,7 @@ export class PopupController {
       btnDownload.textContent = unsupported;
     } else if (needsCompanion) {
       btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
+      setAccessibleButtonLabel(btnDownload, 'Install companion to download', 'open VidDock settings');
       btnDownload.addEventListener('click', () => {
         if (typeof chrome.runtime.openOptionsPage === 'function') {
           void chrome.runtime.openOptionsPage();
@@ -1793,7 +1794,7 @@ export class PopupController {
       });
     } else {
       btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
-      btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
+      setAccessibleButtonLabel(btnDownload, 'Download Presentation', titleText);
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
       btnDownload.addEventListener('click', async () => {
@@ -1872,10 +1873,11 @@ export class PopupController {
         dockStopBtn = document.createElement('button');
         dockStopBtn.className = 'btn-secondary btn-sm dock-stop-btn btn-stop-live';
         dockStopBtn.textContent = 'Stop & Save';
-        dockStopBtn.setAttribute('aria-label', `Stop and save live recording: ${activeLiveTask.title}`);
+        setAccessibleButtonLabel(dockStopBtn, 'Stop & Save', activeLiveTask.title);
         dockStopBtn.addEventListener('click', async () => {
           dockStopBtn!.disabled = true;
           dockStopBtn!.textContent = 'Stopping...';
+          setAccessibleButtonLabel(dockStopBtn!, 'Stopping...');
           await chrome.runtime.sendMessage({
             type: 'taskAction',
             taskId: activeLiveTask.id,
@@ -1892,8 +1894,8 @@ export class PopupController {
         } else {
           dock.appendChild(dockStopBtn);
         }
-      } else {
-        dockStopBtn.setAttribute('aria-label', `Stop and save live recording: ${activeLiveTask.title}`);
+      } else if (!dockStopBtn.disabled) {
+        setAccessibleButtonLabel(dockStopBtn, 'Stop & Save', activeLiveTask.title);
       }
     } else if (dockStopBtn) {
       if (this.isActiveElement(dockStopBtn)) {
@@ -1989,6 +1991,7 @@ export class PopupController {
     if (btnDownloadAll) {
       btnDownloadAll.disabled = true;
       btnDownloadAll.textContent = 'Downloading...';
+      setAccessibleButtonLabel(btnDownloadAll, 'Downloading...');
     }
 
     try {
@@ -2020,6 +2023,7 @@ export class PopupController {
 
       if (btnDownloadAll) {
         btnDownloadAll.textContent = 'All Queued';
+        setAccessibleButtonLabel(btnDownloadAll, 'All Queued');
         this.scheduleTimer(() => {
           this.isDownloadingAll = false;
           this.updateBatchSelectionUI();
@@ -2049,6 +2053,7 @@ export class PopupController {
     if (btnDownload) {
       btnDownload.disabled = true;
       btnDownload.textContent = item.isLive ? 'Starting stream capture...' : 'Starting...';
+      setAccessibleButtonLabel(btnDownload, btnDownload.textContent);
     }
 
     const qualities = item.qualities && item.qualities.length > 0 ? item.qualities : [{ id: 'q0', label: 'Default' }];
@@ -2105,6 +2110,7 @@ export class PopupController {
       if (res && res.ok) {
         if (btnDownload) {
           btnDownload.textContent = item.isLive ? 'Recording Live Stream...' : 'Queued in VidDock';
+          setAccessibleButtonLabel(btnDownload, btnDownload.textContent);
         }
         if (item.isLive && res.data?.taskId && targetCard) {
           const liveTaskId = res.data.taskId;
@@ -2115,12 +2121,13 @@ export class PopupController {
             btnStop.style.width = '100%';
             btnStop.style.marginTop = '6px';
             btnStop.textContent = 'Stop & Save';
-            btnStop.setAttribute('aria-label', `Stop and save recording for ${item.title}`);
+            setAccessibleButtonLabel(btnStop, 'Stop & Save', item.title);
             btnStop.setAttribute(FOCUS_KEY_ATTR, 'stop-live');
             btnStop.setAttribute(FOCUS_ITEM_ATTR, item.id);
             btnStop.addEventListener('click', async () => {
               btnStop.disabled = true;
               btnStop.textContent = 'Stopping...';
+              setAccessibleButtonLabel(btnStop, 'Stopping...');
               await chrome.runtime.sendMessage({
                 type: 'taskAction',
                 taskId: liveTaskId,
@@ -2137,12 +2144,14 @@ export class PopupController {
         const errorMessage = res?.error || 'Unable to start the download.';
         if (btnDownload) {
           btnDownload.textContent = errorMessage;
+          setAccessibleButtonLabel(btnDownload, errorMessage);
           btnDownload.disabled = false;
         }
       }
     } catch (err: unknown) {
       if (btnDownload) {
         btnDownload.textContent = err instanceof Error ? err.message : String(err);
+        setAccessibleButtonLabel(btnDownload, btnDownload.textContent);
         btnDownload.disabled = false;
       }
     }
@@ -2165,6 +2174,7 @@ export class PopupController {
     if (btnDownload) {
       btnDownload.disabled = true;
       btnDownload.textContent = 'Starting...';
+      setAccessibleButtonLabel(btnDownload, 'Starting...');
     }
 
     const qualities =
@@ -2214,16 +2224,21 @@ export class PopupController {
         params,
       });
       if (res && res.ok) {
-        if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
+        if (btnDownload) {
+          btnDownload.textContent = 'Queued in VidDock';
+          setAccessibleButtonLabel(btnDownload, 'Queued in VidDock');
+        }
       } else {
         if (btnDownload) {
           btnDownload.textContent = 'Error starting download';
+          setAccessibleButtonLabel(btnDownload, 'Error starting download');
           btnDownload.disabled = false;
         }
       }
     } catch {
       if (btnDownload) {
         btnDownload.textContent = 'Download Failed';
+        setAccessibleButtonLabel(btnDownload, 'Download Failed');
         btnDownload.disabled = false;
       }
     }
