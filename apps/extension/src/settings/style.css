@@ -436,6 +436,26 @@ input:checked + .slider:before {
   overflow-x: auto;
 }
 
+.companion-ffmpeg-setup {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.companion-ffmpeg-list {
+  margin: 6px 0 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.anchor-highlight {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: var(--radius-sm);
+}
+
 .diag-item-id,
 .diag-item-cache {
   grid-column: span 2;

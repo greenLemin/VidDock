@@ -188,6 +188,37 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(statesSeen).toContain('completed');
   });
 
+  it('finishes async workDir cleanup before emitting completed state', async () => {
+    const origRm = fs.promises.rm.bind(fs.promises);
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+      await new Promise((r) => setTimeout(r, 30));
+      return origRm(target, options);
+    });
+
+    let workDirExistedOnCompleted: boolean | undefined;
+    const manager = new TaskManager({
+      workRoot,
+      ffmpeg: '',
+      ffprobe: '',
+      onUpdate: (info) => {
+        if (info.id === 'slow_rm_1' && info.state === 'completed') {
+          workDirExistedOnCompleted = fs.existsSync(path.join(workRoot, 'slow_rm_1'));
+        }
+      },
+    });
+
+    manager.submit(makeRequest('slow_rm_1', '/direct-ok.mp4'));
+
+    const deadline = Date.now() + 4000;
+    while (manager.get('slow_rm_1')?.state !== 'completed' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(manager.get('slow_rm_1')?.state).toBe('completed');
+    expect(workDirExistedOnCompleted).toBe(false);
+    expect(fs.existsSync(path.join(workRoot, 'slow_rm_1'))).toBe(false);
+  });
+
   it('echoes the request runId on every task update', async () => {
     const updates: TaskInfo[] = [];
     const manager = new TaskManager({

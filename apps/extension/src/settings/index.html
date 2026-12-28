@@ -440,7 +440,7 @@
                 <span class="diag-label">ffprobe Status:</span>
                 <span id="diag-ffprobe" class="diag-val">--</span>
               </div>
-              <div class="diag-item diag-item-cache">
+              <div id="companion-cache" class="diag-item diag-item-cache">
                 <span class="diag-label">Temporary Cache:</span>
                 <div class="extension-id-row">
                   <span id="diag-cache-size" class="diag-val font-mono">--</span>
@@ -463,6 +463,18 @@
               <p class="companion-hint">
                 Pass your Extension ID (<span id="companion-help-ext-id">--</span>) when prompted.
               </p>
+              <div id="companion-ffmpeg-setup" class="companion-ffmpeg-setup">
+                <h4>FFmpeg &amp; ffprobe Setup</h4>
+                <p>
+                  HLS, DASH, and Mediasite downloads require both <code>ffmpeg</code> and <code>ffprobe</code> on your
+                  system PATH. Install FFmpeg manually, then click <strong>Test Connection</strong> above to verify:
+                </p>
+                <ul class="companion-ffmpeg-list">
+                  <li><strong>macOS:</strong> <code>brew install ffmpeg</code></li>
+                  <li><strong>Windows:</strong> <code>winget install Gyan.FFmpeg</code></li>
+                  <li><strong>Linux:</strong> <code>sudo apt install ffmpeg</code></li>
+                </ul>
+              </div>
             </div>
           </div>
         </section>

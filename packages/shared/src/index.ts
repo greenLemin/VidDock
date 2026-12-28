@@ -10,3 +10,4 @@ export * from './describe.ts';
 export * from './mediasite.ts';
 export * from './protocol.ts';
 export * from './messages.ts';
+export * from './errors.ts';

@@ -686,6 +686,34 @@ body {
   margin-left: 0;
 }
 
+.media-card-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--status-red-bg);
+  border: 1px solid rgba(255, 59, 48, 0.28);
+  color: var(--status-red);
+  font-size: var(--text-2xs);
+  line-height: 1.35;
+}
+
+.media-card-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.media-card-error-action {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 8px;
+  min-height: 24px;
+}
+
 .live-mode-group {
   display: flex;
   flex-direction: column;

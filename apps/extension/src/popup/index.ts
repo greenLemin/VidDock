@@ -10,7 +10,12 @@ import type {
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import {
+  SETTINGS_RECOVERY_ANCHORS,
+  getSettingsRecoveryPath,
+  isActive,
+  resolveErrorPresentation,
+} from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -380,7 +385,9 @@ export class PopupController {
 
     document.getElementById('link-setup-ffmpeg')?.addEventListener('click', (e) => {
       e.preventDefault();
-      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      chrome.tabs.create({
+        url: chrome.runtime.getURL(getSettingsRecoveryPath(SETTINGS_RECOVERY_ANCHORS.ffmpegSetup)),
+      });
     });
 
     document.getElementById('btn-refresh-media')?.addEventListener('click', () => {
@@ -396,7 +403,7 @@ export class PopupController {
     });
 
     document.getElementById('host-status-pill')?.addEventListener('click', () => {
-      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      chrome.tabs.create({ url: chrome.runtime.getURL(getSettingsRecoveryPath(SETTINGS_RECOVERY_ANCHORS.companion)) });
     });
 
     document.getElementById('btn-popup-retry')?.addEventListener('click', () => {
@@ -1510,11 +1517,9 @@ export class PopupController {
       btnDownload.textContent = 'Install companion to download';
       btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
       btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
+        void chrome.tabs.create({
+          url: chrome.runtime.getURL(getSettingsRecoveryPath(SETTINGS_RECOVERY_ANCHORS.companion)),
+        });
       });
     } else {
       btnDownload.innerHTML = item.isLive
@@ -1528,10 +1533,12 @@ export class PopupController {
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
       btnDownload.addEventListener('click', async () => {
-        await this.downloadMediaItem(item, card);
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
+        const result = await this.downloadMediaItem(item, card);
+        if (result.ok) {
+          this.scheduleTimer(() => {
+            void this.refreshState();
+          }, 500);
+        }
       });
     }
 
@@ -1810,11 +1817,9 @@ export class PopupController {
       btnDownload.textContent = 'Install companion to download';
       btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
       btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
+        void chrome.tabs.create({
+          url: chrome.runtime.getURL(getSettingsRecoveryPath(SETTINGS_RECOVERY_ANCHORS.companion)),
+        });
       });
     } else {
       btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
@@ -1822,10 +1827,12 @@ export class PopupController {
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
       btnDownload.addEventListener('click', async () => {
-        await this.downloadMediasiteGroup(groupId, items, card);
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
+        const result = await this.downloadMediasiteGroup(groupId, items, card);
+        if (result.ok) {
+          this.scheduleTimer(() => {
+            void this.refreshState();
+          }, 500);
+        }
       });
     }
 
@@ -2074,6 +2081,79 @@ export class PopupController {
     }
   }
 
+  private clearCardError(card: HTMLElement | null): void {
+    const existing = card?.querySelector?.('.media-card-error') as HTMLElement | null;
+    if (!existing) return;
+    if (typeof existing.remove === 'function') {
+      existing.remove();
+    } else {
+      existing.classList.add('hidden');
+    }
+  }
+
+  private renderCardError(
+    card: HTMLElement | null,
+    errorCode: string | undefined,
+    rawError: unknown,
+    onRetry: () => void,
+  ): void {
+    if (!card) return;
+    this.clearCardError(card);
+
+    const rawMessage = rawError instanceof Error ? rawError.message : typeof rawError === 'string' ? rawError : '';
+    const extractedCode =
+      errorCode ||
+      (rawError &&
+      typeof rawError === 'object' &&
+      'code' in rawError &&
+      typeof (rawError as { code?: unknown }).code === 'string'
+        ? (rawError as { code: string }).code
+        : undefined);
+    const presentation = resolveErrorPresentation(extractedCode, rawMessage);
+
+    const notice = document.createElement('div');
+    notice.className = 'media-card-error';
+    notice.setAttribute('role', 'alert');
+
+    const textEl = document.createElement('span');
+    textEl.className = 'media-card-error-text';
+    textEl.textContent = presentation.message;
+    notice.appendChild(textEl);
+
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'btn-secondary btn-sm media-card-error-action';
+    if (presentation.actionKind === 'open-settings' || presentation.actionKind === 'clean-cache') {
+      actionBtn.textContent = presentation.actionLabel;
+      actionBtn.addEventListener('click', () => {
+        void chrome.tabs.create({
+          url: chrome.runtime.getURL(getSettingsRecoveryPath(presentation.settingsAnchor)),
+        });
+      });
+    } else {
+      actionBtn.textContent = 'Retry';
+      actionBtn.addEventListener('click', () => {
+        onRetry();
+      });
+    }
+    notice.appendChild(actionBtn);
+    card.appendChild(notice);
+  }
+
+  private restoreDownloadButton(
+    btnDownload: HTMLButtonElement | null,
+    originalHtml: string,
+    originalText: string,
+  ): void {
+    if (!btnDownload) return;
+    if (originalHtml) {
+      btnDownload.innerHTML = originalHtml;
+    } else if (originalText) {
+      btnDownload.textContent = originalText;
+    }
+    btnDownload.disabled = false;
+  }
+
   private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<{ ok: boolean; error?: string }> {
     const targetCard =
       card ||
@@ -2083,6 +2163,10 @@ export class PopupController {
     const btnDownload = targetCard?.querySelector
       ? (targetCard.querySelector('button.btn-primary:not(.btn-stop)') as HTMLButtonElement | null)
       : null;
+
+    this.clearCardError(targetCard);
+    const originalHtml = btnDownload?.innerHTML || '';
+    const originalText = btnDownload?.textContent || (item.isLive ? 'Record Live Stream' : 'Download Video');
 
     if (btnDownload) {
       btnDownload.disabled = true;
@@ -2172,20 +2256,20 @@ export class PopupController {
           }
         }
         return { ok: true };
-      } else {
-        const errorMessage = res?.error || 'Unable to start the download.';
-        if (btnDownload) {
-          btnDownload.textContent = errorMessage;
-          btnDownload.disabled = false;
-        }
-        return { ok: false, error: errorMessage };
       }
+
+      const errorMessage = res?.error || 'Unable to start the download.';
+      this.restoreDownloadButton(btnDownload, originalHtml, originalText);
+      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, errorMessage, () => {
+        void this.downloadMediaItem(item, targetCard ?? undefined);
+      });
+      return { ok: false, error: errorMessage };
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      if (btnDownload) {
-        btnDownload.textContent = errorMessage;
-        btnDownload.disabled = false;
-      }
+      this.restoreDownloadButton(btnDownload, originalHtml, originalText);
+      this.renderCardError(targetCard, undefined, err, () => {
+        void this.downloadMediaItem(item, targetCard ?? undefined);
+      });
       return { ok: false, error: errorMessage };
     }
   }
@@ -2207,6 +2291,10 @@ export class PopupController {
     const btnDownload = targetCard?.querySelector
       ? (targetCard.querySelector('button.btn-primary') as HTMLButtonElement | null)
       : null;
+
+    this.clearCardError(targetCard);
+    const originalHtml = btnDownload?.innerHTML || '';
+    const originalText = btnDownload?.textContent || 'Download Presentation';
 
     if (btnDownload) {
       btnDownload.disabled = true;
@@ -2262,19 +2350,19 @@ export class PopupController {
       if (res && res.ok) {
         if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
         return { ok: true };
-      } else {
-        const errorMessage = res?.error || 'Error starting download';
-        if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
-          btnDownload.disabled = false;
-        }
-        return { ok: false, error: errorMessage };
       }
+
+      const errorMessage = res?.error || 'Error starting download';
+      this.restoreDownloadButton(btnDownload, originalHtml, originalText);
+      this.renderCardError(targetCard, res && !res.ok ? res.errorCode : undefined, errorMessage, () => {
+        void this.downloadMediasiteGroup(presentationId, items, targetCard ?? undefined);
+      });
+      return { ok: false, error: errorMessage };
     } catch (err: unknown) {
-      if (btnDownload) {
-        btnDownload.textContent = 'Download Failed';
-        btnDownload.disabled = false;
-      }
+      this.restoreDownloadButton(btnDownload, originalHtml, originalText);
+      this.renderCardError(targetCard, undefined, err, () => {
+        void this.downloadMediasiteGroup(presentationId, items, targetCard ?? undefined);
+      });
       return { ok: false, error: err instanceof Error ? err.message : 'Download Failed' };
     }
   }

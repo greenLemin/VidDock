@@ -108,6 +108,7 @@ export class SettingsController {
     await this.loadCacheInfo();
     this.setLoading(false);
     this.updateStatusPanels();
+    this.scrollToHashAnchor();
   }
 
   private bindEvents(): void {
@@ -348,6 +349,7 @@ export class SettingsController {
     });
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => this.flushTemplateSave(), { once: true });
+      window.addEventListener('hashchange', () => this.scrollToHashAnchor());
     }
 
     // Token Chips Click & Keyboard Activation
@@ -855,6 +857,38 @@ export class SettingsController {
     }
   }
 
+  private getRequestedAnchorId(): string {
+    if (typeof window === 'undefined' || !window.location?.hash) return '';
+    return window.location.hash.replace(/^#/, '').trim();
+  }
+
+  /** Scroll to and highlight the requested settings recovery anchor after async status rendering. */
+  scrollToHashAnchor(): void {
+    const anchorId = this.getRequestedAnchorId();
+    if (!anchorId) return;
+
+    if (anchorId === 'companion-ffmpeg-setup' || anchorId === 'companion-help-box') {
+      document.getElementById('companion-help-box')?.classList.remove('hidden');
+    }
+
+    const target =
+      document.getElementById(anchorId) ||
+      (anchorId.startsWith('companion') ? document.getElementById('companion') : null);
+    if (!target) return;
+
+    document.querySelectorAll('.anchor-highlight').forEach((el) => el.classList.remove('anchor-highlight'));
+    target.classList.add('anchor-highlight');
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'center' });
+    }
+  }
+
   renderNativeStatus(status?: NativeStatus): void {
     if (status) {
       this.nativeStatus = status;
@@ -870,18 +904,23 @@ export class SettingsController {
 
     if (!badge || !statusText) return;
 
+    const requestedAnchor = this.getRequestedAnchorId();
+    const forceShowHelpBox = requestedAnchor === 'companion-ffmpeg-setup' || requestedAnchor === 'companion-help-box';
+
     badge.className = 'status-pill';
     if (this.nativeStatus.connected) {
-      if (!this.nativeStatus.ffmpeg || !this.nativeStatus.ffprobe) {
+      const missingMediaTools = !this.nativeStatus.ffmpeg || !this.nativeStatus.ffprobe;
+      if (missingMediaTools) {
         badge.className = 'status-pill status-warning';
         statusText.textContent = 'FFmpeg Missing - Remuxing Disabled';
         if (ffmpegWarning) ffmpegWarning.classList.remove('hidden');
+        if (helpBox) helpBox.classList.remove('hidden');
       } else {
         badge.className = 'status-pill status-connected';
         statusText.textContent = 'Connected';
         if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
+        if (helpBox) helpBox.classList.toggle('hidden', !forceShowHelpBox);
       }
-      if (helpBox) helpBox.classList.add('hidden');
     } else if (this.nativeStatus.error) {
       badge.className = 'status-pill status-disconnected';
       statusText.textContent = 'Disconnected';
@@ -891,7 +930,7 @@ export class SettingsController {
       badge.className = 'status-pill status-connecting';
       statusText.textContent = 'Connecting...';
       if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
-      if (helpBox) helpBox.classList.add('hidden');
+      if (helpBox) helpBox.classList.toggle('hidden', !forceShowHelpBox);
     }
 
     const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';

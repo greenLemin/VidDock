@@ -387,7 +387,11 @@ export function handleRuntimeMessage(
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      sendResponse({ ok: false, error: message || 'Operation failed' });
+      const errorCode =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : undefined;
+      sendResponse({ ok: false, error: message || 'Operation failed', ...(errorCode ? { errorCode } : {}) });
     }
   })();
 
