@@ -3,6 +3,7 @@ import type {
   DownloadTask,
   DualStreamLayout,
   LiveMode,
+  ManualUrlResult,
   MediaItem,
   NativeStatus,
   PopupState,
@@ -10,7 +11,7 @@ import type {
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { isActive, parseManualUrls } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -190,10 +191,12 @@ initColorTheme();
 export class PopupController {
   private state: PopupState | null = null;
   private selectedQualities = new Map<string, string>();
+  private selectedAudios = new Map<string, string>();
   private selectedSubtitles = new Map<string, string>();
   private selectedLayouts = new Map<string, DualStreamLayout>();
   private selectedLiveModes = new Map<string, LiveMode>();
   private selectedLiveDurations = new Map<string, number>();
+  private manualUrlSubmitting = false;
   private selectedItemIds = new Set<string>();
   private unselectedItemIds = new Set<string>();
   private allDeselected = false;
@@ -422,6 +425,42 @@ export class PopupController {
         this.downloadAll();
       });
     }
+
+    const manualUrlForm = document.getElementById('manual-url-form');
+    const manualUrlInput = document.getElementById('manual-url-input') as HTMLTextAreaElement | null;
+    manualUrlForm?.addEventListener('submit', (e: Event) => {
+      e.preventDefault?.();
+      void this.submitManualUrls();
+    });
+    manualUrlInput?.addEventListener('keydown', (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter' && !ke.shiftKey) {
+        ke.preventDefault?.();
+        void this.submitManualUrls();
+      }
+    });
+
+    document.addEventListener('paste', (e: Event) => {
+      const modal = document.getElementById('onboarding-modal');
+      if (modal && !modal.classList.contains('hidden')) return;
+      const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      const targetEl = e.target as HTMLElement | null;
+      const isEditable = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        const tag = el.tagName?.toLowerCase();
+        return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+      };
+      if (isEditable(activeEl) || isEditable(targetEl)) return;
+
+      const ce = e as ClipboardEvent;
+      const pasted = ce.clipboardData?.getData?.('text/plain')?.trim() ?? '';
+      if (!pasted) return;
+      ce.preventDefault?.();
+      if (manualUrlInput) {
+        manualUrlInput.value = pasted;
+      }
+      void this.submitManualUrls(pasted);
+    });
 
     document.addEventListener('keydown', (e: KeyboardEvent) => {
       const modal = document.getElementById('onboarding-modal');
@@ -669,16 +708,148 @@ export class PopupController {
    * instead of showing a contradictory blank body.
    */
   private setFatalErrorSurface(fatal: boolean): void {
+    const manualForm = document.getElementById('manual-url-form');
     const section = document.getElementById('media-section-header');
     const list = document.getElementById('media-list');
     const empty = document.getElementById('empty-state');
     if (fatal) {
+      manualForm?.classList.add('hidden');
       section?.classList.add('hidden');
       list?.classList.add('hidden');
       empty?.classList.add('hidden');
     } else {
+      manualForm?.classList.remove('hidden');
       section?.classList.remove('hidden');
       list?.classList.remove('hidden');
+    }
+  }
+
+  private setManualUrlFeedback(message: string | null, tone: 'success' | 'error' = 'success'): void {
+    const feedback = document.getElementById('manual-url-feedback');
+    if (!feedback) return;
+    if (!message) {
+      feedback.textContent = '';
+      feedback.className = 'url-paste-feedback hidden';
+      feedback.setAttribute('role', 'status');
+      return;
+    }
+    feedback.textContent = message;
+    feedback.className = `url-paste-feedback ${tone === 'error' ? 'url-paste-feedback-error' : 'url-paste-feedback-success'}`;
+    feedback.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  }
+
+  private setManualUrlBusy(busy: boolean): void {
+    this.manualUrlSubmitting = busy;
+    const submitBtn = document.getElementById('btn-manual-url-submit') as HTMLButtonElement | null;
+    const input = document.getElementById('manual-url-input') as HTMLTextAreaElement | null;
+    if (submitBtn) {
+      submitBtn.disabled = busy;
+      submitBtn.textContent = busy ? 'Checking…' : 'Add';
+      submitBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
+    if (input) {
+      input.disabled = busy;
+    }
+  }
+
+  async submitManualUrls(rawOverride?: string): Promise<void> {
+    if (this.manualUrlSubmitting) return;
+    const input = document.getElementById('manual-url-input') as HTMLTextAreaElement | null;
+    const raw = (rawOverride ?? input?.value ?? '').trim();
+
+    if (!raw) {
+      this.setManualUrlFeedback('Paste an http:// or https:// stream URL to add.', 'error');
+      return;
+    }
+
+    const parsed = parseManualUrls(raw);
+    const totalLines = parsed.validUrls.length + parsed.invalidEntries.length;
+
+    if (parsed.validUrls.length === 0) {
+      const firstErr = parsed.invalidEntries[0]?.error || 'Enter a valid http:// or https:// URL.';
+      this.setManualUrlFeedback(firstErr, 'error');
+      return;
+    }
+
+    this.setManualUrlBusy(true);
+    this.setManualUrlFeedback(null);
+
+    try {
+      // Single valid URL -> resolve into selectable card in the popup list.
+      if (parsed.validUrls.length === 1 && parsed.invalidEntries.length === 0) {
+        const url = parsed.validUrls[0]!;
+        const res = await chrome.runtime.sendMessage<unknown, BgResponse<MediaItem>>({
+          type: 'resolveManualUrl',
+          url,
+          tabId: this.state?.tabId,
+        });
+
+        if (res && res.ok && res.data) {
+          if (this.state) {
+            const idx = this.state.items.findIndex((i) => i.id === res.data.id);
+            if (idx >= 0) {
+              this.state.items[idx] = res.data;
+            } else {
+              this.state.items.unshift(res.data);
+            }
+            this.renderMediaList(true);
+          }
+          if (input) input.value = '';
+          this.setManualUrlFeedback(`Added ${res.data.kind.toUpperCase()} stream: ${res.data.title}`, 'success');
+        } else {
+          const msg = res && !res.ok ? res.error : 'Could not resolve stream URL.';
+          this.setManualUrlFeedback(msg, 'error');
+        }
+        return;
+      }
+
+      // Multi-line paste -> queue valid URLs directly and report any invalid/failed lines.
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ results: ManualUrlResult[] }>>({
+        type: 'queueManualUrls',
+        urls: parsed.validUrls,
+        tabId: this.state?.tabId,
+      });
+
+      if (!res || !res.ok) {
+        this.setManualUrlFeedback(res && !res.ok ? res.error : 'Could not queue pasted URLs.', 'error');
+        return;
+      }
+
+      const results = res.data?.results ?? [];
+      const queuedCount = results.filter((r) => r.ok).length;
+      const failedResults = results.filter((r) => !r.ok);
+      const allErrors = [
+        ...parsed.invalidEntries.map((entry) => entry.error),
+        ...failedResults.map((entry) => entry.error || `Failed to queue ${entry.url}`),
+      ];
+
+      if (queuedCount > 0) {
+        this.scheduleTimer(() => {
+          void this.refreshState();
+        }, 200);
+      }
+
+      if (allErrors.length === 0) {
+        if (input) input.value = '';
+        this.setManualUrlFeedback(
+          `Queued ${queuedCount} download${queuedCount === 1 ? '' : 's'} of ${totalLines}.`,
+          'success',
+        );
+      } else if (queuedCount > 0) {
+        if (input) {
+          input.value = [...parsed.invalidEntries.map((e) => e.raw), ...failedResults.map((r) => r.url)].join('\n');
+        }
+        this.setManualUrlFeedback(
+          `Queued ${queuedCount} download${queuedCount === 1 ? '' : 's'}. ${allErrors.length} failed: ${allErrors[0]}`,
+          'error',
+        );
+      } else {
+        this.setManualUrlFeedback(allErrors[0] || 'Could not queue pasted URLs.', 'error');
+      }
+    } catch (err: unknown) {
+      this.setManualUrlFeedback(errorMessage(err), 'error');
+    } finally {
+      this.setManualUrlBusy(false);
     }
   }
 
@@ -1124,6 +1295,13 @@ export class PopupController {
     badge.textContent = item.source === 'mediasite' ? 'Mediasite' : item.kind.toUpperCase();
     topLeft.appendChild(badge);
 
+    if (item.source === 'manual') {
+      const manualBadge = document.createElement('span');
+      manualBadge.className = 'badge-source-manual';
+      manualBadge.textContent = 'Manual';
+      topLeft.appendChild(manualBadge);
+    }
+
     if (item.isLive) {
       const liveBadge = document.createElement('span');
       liveBadge.className = 'badge-live';
@@ -1236,6 +1414,44 @@ export class PopupController {
     }
     controlsRow.appendChild(selectWrapper);
 
+    let audioControlAdded = false;
+
+    // Audio Track Selection (shown when multiple audio tracks are available)
+    if (item.audioTracks && item.audioTracks.length > 1) {
+      audioControlAdded = true;
+      const audioWrapper = document.createElement('div');
+      audioWrapper.className = 'select-wrapper audio-wrapper';
+
+      const audioSelect = document.createElement('select');
+      audioSelect.className = 'select-apple audio-select';
+      audioSelect.setAttribute('aria-label', `Audio track for ${item.title}`);
+
+      const defaultAudio = item.audioTracks.find((a) => a.isDefault) ?? item.audioTracks[0];
+      const currentAudio = this.selectedAudios.get(item.id) || defaultAudio?.id || '';
+
+      for (const track of item.audioTracks) {
+        const optAudio = document.createElement('option');
+        optAudio.value = track.id;
+        optAudio.textContent = track.label || track.language || track.id;
+        if (track.id === currentAudio) optAudio.selected = true;
+        audioSelect.appendChild(optAudio);
+      }
+
+      audioSelect.addEventListener('change', () => {
+        this.selectedAudios.set(item.id, audioSelect.value);
+      });
+      audioSelect.setAttribute(FOCUS_KEY_ATTR, 'audio');
+      audioSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
+
+      const audioChevron = document.createElement('span');
+      audioChevron.className = 'select-chevron';
+      audioChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+      audioWrapper.appendChild(audioSelect);
+      audioWrapper.appendChild(audioChevron);
+      controlsRow.appendChild(audioWrapper);
+    }
+
     let subtitleControlAdded = false;
 
     // Subtitle Track Selection
@@ -1287,7 +1503,7 @@ export class PopupController {
       controlsRow.appendChild(subWrapper);
     }
 
-    if (!subtitleControlAdded && selectWrapper.classList.contains('hidden')) {
+    if (!subtitleControlAdded && !audioControlAdded && selectWrapper.classList.contains('hidden')) {
       controlsRow.classList.add('hidden');
     }
     card.appendChild(controlsRow);
@@ -2077,6 +2293,12 @@ export class PopupController {
       item.layout ||
       'side-by-side';
 
+    const selectedAudioId =
+      this.selectedAudios.get(item.id) ||
+      (item.audioTracks && item.audioTracks.length > 1
+        ? (item.audioTracks.find((a) => a.isDefault) ?? item.audioTracks[0])?.id
+        : undefined);
+
     const params: StartDownloadParams & {
       selectedQuality?: string;
       selectedSubtitles?: string;
@@ -2084,6 +2306,7 @@ export class PopupController {
     } = {
       itemId: item.id,
       qualityId: chosenQuality,
+      ...(selectedAudioId ? { audioId: selectedAudioId } : {}),
       selectedQuality: chosenQuality,
       audioOnly: chosenQuality === 'audio-only',
       layout: chosenLayout,

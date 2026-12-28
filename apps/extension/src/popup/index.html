@@ -96,6 +96,31 @@
           </div>
         </div>
 
+        <!-- Inline URL Paste Bar -->
+        <form id="manual-url-form" class="url-paste-bar" novalidate>
+          <div class="url-paste-row">
+            <textarea
+              id="manual-url-input"
+              class="glass-input url-paste-input"
+              rows="1"
+              placeholder="Paste stream URL (.m3u8, .mpd, .mp4)…"
+              aria-label="Paste one or more stream URLs"
+              aria-describedby="manual-url-feedback"
+              spellcheck="false"
+              autocomplete="off"
+            ></textarea>
+            <button
+              id="btn-manual-url-submit"
+              type="submit"
+              class="btn-primary btn-sm url-paste-btn"
+              aria-label="Add or queue stream URL"
+            >
+              Add
+            </button>
+          </div>
+          <div id="manual-url-feedback" class="url-paste-feedback hidden" role="status" aria-live="polite"></div>
+        </form>
+
         <div id="media-section-header" class="section-header">
           <h2 class="section-title">
             Detected on this page <span id="media-count" class="badge-count" aria-live="polite" role="status">0</span>

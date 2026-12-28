@@ -1,5 +1,7 @@
-import type { BgRequest, BgResponse, ContentReport, PopupState } from '@viddock/shared';
+import type { BgRequest, BgResponse, ContentReport, ManualUrlResult, MediaItem, PopupState } from '@viddock/shared';
+import { dedupeKey, parseManualUrls } from '@viddock/shared';
 import { lifecycle } from './lifecycle.ts';
+import { resolveManualMediaUrl } from './manual_url.ts';
 import { mediaStore } from './media_store.ts';
 import { nativeClient } from './native_client.ts';
 import { sniffer } from './sniffer.ts';
@@ -22,6 +24,8 @@ const PRIVILEGED_REQUEST_TYPES: ReadonlySet<BgRequest['type']> = new Set<BgReque
   'getState',
   'refresh',
   'startDownload',
+  'resolveManualUrl',
+  'queueManualUrls',
   'taskAction',
   'redownload',
   'clearCompleted',
@@ -317,6 +321,66 @@ export function handleRuntimeMessage(
         case 'startDownload': {
           const result = await taskCoordinator.startDownload(req.params);
           sendResponse({ ok: true, data: result });
+          break;
+        }
+
+        case 'resolveManualUrl': {
+          let tabId = req.tabId;
+          if (tabId === undefined || tabId <= 0) {
+            try {
+              if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
+                const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+                if (activeTab?.id && activeTab.id > 0) tabId = activeTab.id;
+              }
+            } catch {}
+          }
+          const effectiveTabId = tabId && tabId > 0 ? tabId : -1;
+          const resolved = await resolveManualMediaUrl(req.url, effectiveTabId);
+          let storedItem: MediaItem = resolved;
+          if (effectiveTabId > 0) {
+            await mediaStore.addMediaItem(resolved);
+            const tabItems = await mediaStore.getTabMedia(effectiveTabId);
+            const targetKey = dedupeKey(resolved.url);
+            const match = tabItems.find((item) => item.id === resolved.id || dedupeKey(item.url) === targetKey);
+            if (match) storedItem = match;
+          }
+          sendResponse({ ok: true, data: storedItem });
+          break;
+        }
+
+        case 'queueManualUrls': {
+          const rawUrls = Array.isArray(req.urls) ? req.urls : [];
+          const results: ManualUrlResult[] = [];
+          const tabId = req.tabId && req.tabId > 0 ? req.tabId : -1;
+
+          for (const rawUrl of rawUrls) {
+            const parsed = parseManualUrls(String(rawUrl ?? ''));
+            if (parsed.invalidEntries.length > 0) {
+              results.push({
+                url: String(rawUrl ?? ''),
+                ok: false,
+                error: parsed.invalidEntries[0]!.error,
+              });
+              continue;
+            }
+            if (parsed.validUrls.length === 0) continue;
+
+            for (const url of parsed.validUrls) {
+              try {
+                const item = await resolveManualMediaUrl(url, tabId);
+                const { taskId } = await taskCoordinator.startManualDownload(item);
+                results.push({ url, ok: true, item, taskId });
+              } catch (err: unknown) {
+                results.push({
+                  url,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+
+          sendResponse({ ok: true, data: { results } });
           break;
         }
 

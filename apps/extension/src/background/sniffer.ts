@@ -137,7 +137,7 @@ export function isInitOrSegmentUrl(url: string, options: SegmentFilterOptions = 
   );
 }
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
   timeoutMs = MANIFEST_FETCH_TIMEOUT_MS,

@@ -89,7 +89,7 @@ export interface MediasitePresentation {
   layout?: DualStreamLayout;
 }
 
-export type MediaSource = 'network' | 'dom' | 'mediasite';
+export type MediaSource = 'network' | 'dom' | 'mediasite' | 'manual';
 
 export interface MediaItem {
   id: string;

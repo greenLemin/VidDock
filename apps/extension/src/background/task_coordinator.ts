@@ -20,6 +20,7 @@ import {
   isActive,
   isHttpUrl,
   isTerminal,
+  pickQuality,
   sanitizeFilename,
 } from '@viddock/shared';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
@@ -544,6 +545,34 @@ export class TaskCoordinator {
     }
 
     return this.startSingleStreamDownload(item, params, layout);
+  }
+
+  /**
+   * Queue a resolved manual `MediaItem` directly using the user's saved default settings,
+   * reusing the exact same Chrome download and native companion pipelines as sniffed items.
+   */
+  async startManualDownload(item: MediaItem): Promise<{ taskId: string }> {
+    await this.init();
+    if (item.unsupportedReason) {
+      throw new Error(item.unsupportedReason);
+    }
+
+    const canUseChrome = item.kind === 'direct' && this.settings.directViaChrome && !item.isLive;
+    const nativeStatus = this.client.getStatus?.();
+    if (!canUseChrome && !this.nativeConnected && nativeStatus?.error) {
+      throw new HostNotInstalledError();
+    }
+
+    const chosenQuality = pickQuality(item.qualities, this.settings.preferredQuality) ?? item.qualities[0];
+    const params: StartDownloadParams = {
+      itemId: item.id,
+      qualityId: chosenQuality?.id,
+      subtitleIds: this.settings.subtitleMode === 'none' ? [] : undefined,
+      container: this.settings.container,
+      liveMode: item.isLive ? 'dvr' : undefined,
+    };
+
+    return this.startSingleStreamDownload(item, params);
   }
 
   private async startBundledMediasiteDownload(
