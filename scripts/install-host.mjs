@@ -102,7 +102,11 @@ if (customLauncher) {
   if (!launcherPath && fs.existsSync(path.join(REPO_ROOT, 'scripts', 'build-host.mjs'))) {
     console.log('Host launcher not found. Building host via npm run build:host...');
     try {
-      execFileSync('npm', ['run', 'build:host'], { cwd: REPO_ROOT, stdio: 'inherit' });
+      execFileSync(isWin ? 'npm.cmd' : 'npm', ['run', 'build:host'], {
+        cwd: REPO_ROOT,
+        stdio: 'inherit',
+        shell: isWin,
+      });
       const built = path.join(REPO_ROOT, 'dist', 'host', launcherFileName);
       if (fs.existsSync(built)) launcherPath = built;
     } catch {
@@ -350,10 +354,6 @@ if (isWin) {
   if (dryRun) {
     console.log(`      [DRY-RUN] Would write manifest: ${manifestFilePath}`);
   } else {
-    if (fs.existsSync(manifestFilePath) && !_force) {
-      console.error(`Error: Manifest already exists at ${manifestFilePath}; use --force to overwrite.`);
-      process.exit(1);
-    }
     fs.writeFileSync(manifestFilePath, manifestJson, 'utf8');
     console.log(`      [✓] Manifest written: ${manifestFilePath}`);
   }
