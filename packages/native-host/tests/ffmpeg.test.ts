@@ -6,11 +6,13 @@ import {
   binaryVersion,
   findBinary,
   getCandidateDirs,
+  isExecutableFile,
   isWindowsBatchBinary,
   probe,
   readHostConfig,
   runFfmpeg,
 } from '../src/ffmpeg.ts';
+import { appHome } from '../src/framing.ts';
 
 describe('Native Host FFmpeg & Binary Discovery Tests', () => {
   const origEnv = { ...process.env };
@@ -72,31 +74,74 @@ describe('Native Host FFmpeg & Binary Discovery Tests', () => {
     expect(stderr.join('')).toContain('.cmd/.bat launchers');
   });
 
-  it('includes ~/Library/Application Support/VidDock/bin and Homebrew in candidate directories', () => {
+  it('includes path.join(appHome(), "bin") and omits macOS Application Support path on Linux', () => {
     const candidateDirs = getCandidateDirs();
-    const appSupportBin = path.join(os.homedir(), 'Library', 'Application Support', 'VidDock', 'bin');
+    const expectedAppBin = path.join(appHome(), 'bin');
 
-    expect(candidateDirs).toContain(appSupportBin);
+    expect(candidateDirs).toContain(expectedAppBin);
     expect(candidateDirs).toContain('/opt/homebrew/bin');
     expect(candidateDirs).toContain('/usr/local/bin');
+
+    if (process.platform === 'linux') {
+      const macAppSupportBin = path.join(os.homedir(), 'Library', 'Application Support', 'VidDock', 'bin');
+      expect(candidateDirs).not.toContain(macAppSupportBin);
+    }
   });
 
-  it('discovers executable binary placed in Application Support directory when PATH is empty', () => {
+  it('discovers executable binary placed in appHome()/bin directory when PATH is empty', () => {
     delete process.env.VIDDOCK_FFMPEG;
     process.env.PATH = '';
 
     const fakeHome = path.join(tempDir, 'fakehome');
-    const fakeAppSupportBin = path.join(fakeHome, 'Library', 'Application Support', 'VidDock', 'bin');
-    fs.mkdirSync(fakeAppSupportBin, { recursive: true });
-    const fakeFfmpeg = path.join(fakeAppSupportBin, isWin ? 'ffmpeg.exe' : 'ffmpeg');
+    process.env.VIDDOCK_HOME = fakeHome;
+    const fakeAppBin = path.join(fakeHome, 'bin');
+    fs.mkdirSync(fakeAppBin, { recursive: true });
+    const fakeFfmpeg = path.join(fakeAppBin, isWin ? 'ffmpeg.exe' : 'ffmpeg');
     fs.writeFileSync(fakeFfmpeg, 'mock', { mode: 0o755 });
 
-    const origHomedir = os.homedir;
+    expect(findBinary('ffmpeg')).toBe(fakeFfmpeg);
+  });
+
+  it('warns and falls back to candidate directories when VIDDOCK_FFMPEG or host.json override is not executable on Unix', () => {
+    if (isWin) return;
+    const nonExec = path.join(tempDir, 'non-exec-ffmpeg');
+    fs.writeFileSync(nonExec, '#!/bin/sh\n', { mode: 0o644 });
+    expect(isExecutableFile(nonExec)).toBe(false);
+
+    const fallbackHome = path.join(tempDir, 'viddock-home');
+    const fallbackBinDir = path.join(fallbackHome, 'bin');
+    fs.mkdirSync(fallbackBinDir, { recursive: true });
+    const fallbackFfmpeg = path.join(fallbackBinDir, 'ffmpeg');
+    fs.writeFileSync(fallbackFfmpeg, '#!/bin/sh\n', { mode: 0o755 });
+
+    process.env.VIDDOCK_HOME = fallbackHome;
+    process.env.VIDDOCK_FFMPEG = nonExec;
+    process.env.PATH = '';
+
+    const stderr: string[] = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
     try {
-      os.homedir = () => fakeHome;
-      expect(findBinary('ffmpeg')).toBe(fakeFfmpeg);
+      expect(findBinary('ffmpeg')).toBe(fallbackFfmpeg);
+      expect(stderr.join('')).toContain('VIDDOCK_FFMPEG');
+      expect(stderr.join('')).toContain('not executable');
+
+      // Also verify host.json override with non-executable file warns and falls back
+      stderr.length = 0;
+      delete process.env.VIDDOCK_FFMPEG;
+      const configPath = path.join(tempDir, 'host.json');
+      fs.writeFileSync(configPath, JSON.stringify({ ffmpeg: nonExec }));
+      process.env.VIDDOCK_HOST_CONFIG = configPath;
+
+      expect(findBinary('ffmpeg')).toBe(fallbackFfmpeg);
+      expect(stderr.join('')).toContain('host.json:ffmpeg');
+      expect(stderr.join('')).toContain('not executable');
     } finally {
-      os.homedir = origHomedir;
+      process.stderr.write = originalWrite;
     }
   });
 

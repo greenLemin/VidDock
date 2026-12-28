@@ -380,7 +380,7 @@ export class PopupController {
 
     document.getElementById('link-setup-ffmpeg')?.addEventListener('click', (e) => {
       e.preventDefault();
-      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion') });
     });
 
     document.getElementById('btn-refresh-media')?.addEventListener('click', () => {
@@ -396,7 +396,7 @@ export class PopupController {
     });
 
     document.getElementById('host-status-pill')?.addEventListener('click', () => {
-      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion') });
     });
 
     document.getElementById('btn-popup-retry')?.addEventListener('click', () => {
