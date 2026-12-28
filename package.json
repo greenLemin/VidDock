@@ -36,7 +36,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "package": "node scripts/package-release.mjs",
     "verify:version": "node scripts/verify_release_version.mjs",
-    "verify": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build && npm run test:e2e && npm run test:extension && npm run test:ui && npm run test:empirical && npm run verify:version"
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run test:coverage && npm run build && npm run test:e2e && npm run test:extension && npm run test:ui && npm run test:empirical && npm run verify:version"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

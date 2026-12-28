@@ -55,6 +55,9 @@ jobs:
       - name: Unit & Integration tests
         run: npm test
 
+      - name: Unit test coverage
+        run: npm run test:coverage
+
       - name: E2E test suite
         run: npm run test:e2e
 
@@ -90,6 +93,9 @@ jobs:
           fi
           test -f "apps/extension/dist/background.js"
           node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('apps/extension/dist/manifest.json'));const p=require('./package.json');if(m.version!==p.version){throw new Error('manifest version mismatch')}console.log('store build version:',m.version)"
+
+      - name: Verify release version consistency
+        run: npm run verify:version
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
