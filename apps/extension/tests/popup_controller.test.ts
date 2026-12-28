@@ -1247,8 +1247,8 @@ describe('Popup Controller & Host Warning Tests', () => {
     });
 
     await controllerPartial.downloadAll();
-    expect(btnDownloadAll.textContent).toBe('Queued 1 of 2 (1 failed)');
-    expect(batchStatus.textContent).toBe('Queued 1 of 2 (1 failed)');
+    expect(btnDownloadAll.textContent).toBe('Queued 1, 1 Failed');
+    expect(batchStatus.textContent).toBe('Queued 1, 1 Failed');
     controllerPartial.dispose();
 
     // 3. Total failure (all failed -> error label + retry re-enabled)
@@ -1258,8 +1258,8 @@ describe('Popup Controller & Host Warning Tests', () => {
     vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: false, error: 'Companion offline' } as never);
 
     await controllerFailure.downloadAll();
-    expect(btnDownloadAll.textContent).toBe('All Downloads Failed');
-    expect(batchStatus.textContent).toBe('All Downloads Failed');
+    expect(btnDownloadAll.textContent).toBe('Failed to Queue');
+    expect(batchStatus.textContent).toBe('Failed to Queue');
     expect(btnDownloadAll.disabled).toBe(false);
     controllerFailure.dispose();
   });
