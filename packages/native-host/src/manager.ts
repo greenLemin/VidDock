@@ -53,7 +53,12 @@ export class TaskManager {
       .catch(() => {})
       .then(async () => {
         try {
-          await fs.promises.rm(path.join(this.ctx.workRoot, taskId), { recursive: true, force: true });
+          await fs.promises.rm(path.join(this.ctx.workRoot, taskId), {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+            retryDelay: 50,
+          });
         } catch {
           /* best-effort cleanup */
         }

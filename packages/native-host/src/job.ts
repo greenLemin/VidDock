@@ -288,7 +288,7 @@ export class DownloadJob {
       return;
     }
     try {
-      await fs.promises.rm(this.workDir, { recursive: true, force: true });
+      await fs.promises.rm(this.workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
       /* best-effort cleanup */
     }
@@ -329,8 +329,8 @@ export class DownloadJob {
       const size = (await fs.promises.stat(outputPath)).size;
       this.tracker.stage = 'Done';
       this.downloadDone = true;
-      this.setState('completed', { outputPath, outputBytes: size });
       await this.cleanup();
+      this.setState('completed', { outputPath, outputBytes: size });
     } catch (e) {
       // A stop that produced a preserved capture no longer taints later post-processing failures:
       // the download signal stays aborted with reason "stop", but genuine FFmpeg/probe errors must be
