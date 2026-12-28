@@ -115,8 +115,9 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     expect(defaultOutputDir()).toBe('/custom/viddock/output');
     delete process.env.VIDDOCK_OUTPUT_DIR;
 
+    const outsideDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
     expect(isInside(path.join(os.homedir(), 'Downloads'), os.homedir())).toBe(true);
-    expect(isInside('C:\\Windows\\System32', os.homedir())).toBe(false);
+    expect(isInside(outsideDir, os.homedir())).toBe(false);
 
     // Relative path check
     expect(() => resolveOutputDir('relative/path')).toThrow('Output directory must be an absolute path');
@@ -337,6 +338,7 @@ describe('packages/native-host: server.ts & framing.ts', () => {
   it('allows Windows reveal when Explorer reports its normal non-zero select status', async () => {
     if (process.platform !== 'win32') return;
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-reveal-'));
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
     const input = new PassThrough();
     const output = new PassThrough();
     const server = new HostServer(input, output, {
