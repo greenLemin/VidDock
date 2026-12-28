@@ -120,39 +120,229 @@ export class PathError extends Error {
   readonly code = 'PATH_ERROR';
 }
 
-/** Resolve and create the output dir; reject anything outside the allowed roots (incl. via symlinks). */
+/**
+ * Top-level entries inside `os.homedir()` that contain credentials, startup items, or application
+ * state across macOS, Windows, and Linux. Dot-prefixed entries (`.ssh`, `.gnupg`, `.aws`,
+ * `.config`, `.local`, `.kube`, `.docker`, ...) are also blocked separately below.
+ */
+const BLOCKED_HOME_TOP_LEVEL = new Set(['library', 'appdata', 'start menu']);
+
+function isInsideExplicitOverride(real: string, homeReal: string): boolean {
+  const override = process.env.VIDDOCK_ALLOWED_ROOT;
+  if (!override) return false;
+  const overrideReal = safeRealpath(override);
+  // Setting VIDDOCK_ALLOWED_ROOT to os.homedir() itself must never bypass the home deny-list.
+  if (overrideReal === homeReal) return false;
+  return isInside(real, overrideReal);
+}
+
+/**
+ * Returns true if `real` targets `appHome()` or a sensitive subdirectory of `os.homedir()`
+ * (dot-prefixed entries, macOS `Library`, Windows `AppData`/`Start Menu`, or sensitive XDG/AppData
+ * env roots). Explicit non-home `VIDDOCK_ALLOWED_ROOT` test directories (such as Windows
+ * `os.tmpdir()` under `AppData\Local\Temp`) remain usable for automated tests.
+ */
+function isBlockedSensitivePath(real: string): boolean {
+  const appHomeReal = safeRealpath(appHome());
+  if (isInside(real, appHomeReal)) return true;
+
+  const homeReal = safeRealpath(os.homedir());
+  if (isInsideExplicitOverride(real, homeReal)) return false;
+
+  if (isInside(real, homeReal)) {
+    const rel = path.relative(homeReal, real);
+    if (rel !== '') {
+      const firstSegment = rel.split(path.sep).find((seg) => seg.length > 0);
+      if (firstSegment) {
+        if (firstSegment.startsWith('.')) return true;
+        if (BLOCKED_HOME_TOP_LEVEL.has(firstSegment.toLowerCase())) return true;
+      }
+    }
+  }
+
+  // Platform-specific redirected app/config/data roots (e.g. custom APPDATA / XDG_*).
+  const envRoots = [
+    process.env.APPDATA,
+    process.env.LOCALAPPDATA,
+    process.env.XDG_CONFIG_HOME,
+    process.env.XDG_DATA_HOME,
+  ];
+  for (const envRoot of envRoots) {
+    if (!envRoot) continue;
+    const envReal = safeRealpath(envRoot);
+    if (isInside(real, envReal)) return true;
+  }
+
+  return false;
+}
+
+function assertPathAllowed(real: string, kind: 'output' | 'file'): void {
+  if (!allowedRoots().some((r) => isInside(real, r))) {
+    throw new PathError(
+      kind === 'output' ? 'Output directory must be inside your home folder' : 'Path outside allowed folders',
+    );
+  }
+  if (isBlockedSensitivePath(real)) {
+    throw new PathError(
+      kind === 'output'
+        ? 'Output directory cannot be inside a hidden or protected system folder'
+        : 'Path cannot be inside a hidden or protected system folder',
+    );
+  }
+}
+
+function describeFsPathError(e: unknown, fallback: string): string {
+  const code = (e as { code?: string }).code;
+  if (code === 'EACCES' || code === 'EPERM') return 'Permission denied accessing the output directory';
+  if (code === 'EROFS') return 'Output directory is on a read-only filesystem';
+  if (code === 'ENOSPC') return 'Not enough disk space in the output directory';
+  if (code === 'ENOTDIR' || code === 'EEXIST') return 'Output directory path is not a directory';
+  if (code === 'ELOOP') return 'Output directory contains a symbolic link loop';
+  return fallback;
+}
+
+/**
+ * Walk up from `dir` using `lstatSync` (which does not follow the final symlink) to find the
+ * deepest existing path component, rejecting dangling symlinks, symlink loops, and non-directories.
+ */
+function resolveAncestorCanonical(dir: string): string {
+  let existing = dir;
+  let existingStat: fs.Stats | undefined;
+
+  for (;;) {
+    try {
+      existingStat = fs.lstatSync(existing);
+      break;
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const parent = path.dirname(existing);
+        if (parent === existing) break;
+        existing = parent;
+        continue;
+      }
+      if (code === 'ELOOP') throw new PathError('Output directory contains a symbolic link loop');
+      throw new PathError(describeFsPathError(e, 'Cannot access output directory'));
+    }
+  }
+
+  if (!existingStat) {
+    throw new PathError('Output directory could not be resolved');
+  }
+
+  let realExisting: string;
+  try {
+    realExisting = fs.realpathSync(existing);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new PathError('Output directory contains a broken symbolic link');
+    }
+    if (code === 'ELOOP') {
+      throw new PathError('Output directory contains a symbolic link loop');
+    }
+    throw new PathError(describeFsPathError(e, 'Cannot resolve output directory'));
+  }
+
+  try {
+    if (!fs.statSync(realExisting).isDirectory()) {
+      throw new PathError('Output directory path is not a directory');
+    }
+  } catch (e) {
+    if (e instanceof PathError) throw e;
+    throw new PathError(describeFsPathError(e, 'Cannot inspect output directory'));
+  }
+
+  return path.join(realExisting, path.relative(existing, dir));
+}
+
+/** Resolve and create the output dir; reject anything outside allowed roots or in sensitive paths. */
 export function resolveOutputDir(requested: string | undefined): string {
   let dir = requested && requested.trim() ? requested.trim() : defaultOutputDir();
   if (dir.startsWith('~')) dir = path.join(os.homedir(), dir.slice(1));
   if (!path.isAbsolute(dir)) throw new PathError('Output directory must be an absolute path');
   if (dir.includes('\0')) throw new PathError('Output directory contains a NUL byte');
   dir = path.resolve(dir);
-  // Walk up to the deepest existing ancestor and resolve symlinks there.
-  let existing = dir;
-  while (!fs.existsSync(existing)) {
-    const parent = path.dirname(existing);
-    if (parent === existing) break;
-    existing = parent;
-  }
-  const realExisting = safeRealpath(existing);
-  const real = path.join(realExisting, path.relative(existing, dir));
-  if (!allowedRoots().some((r) => isInside(real, r))) {
-    throw new PathError('Output directory must be inside your home folder');
-  }
+
+  const real = resolveAncestorCanonical(dir);
+  assertPathAllowed(real, 'output');
+
+  let finalReal: string;
   try {
     fs.mkdirSync(real, { recursive: true });
-    fs.accessSync(real, fs.constants.W_OK);
+    finalReal = fs.realpathSync(real);
   } catch (e) {
-    throw new PathError(`Cannot write to output directory: ${(e as Error).message}`);
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT') throw new PathError('Output directory contains a broken symbolic link');
+    throw new PathError(describeFsPathError(e, 'Cannot create output directory'));
+  }
+
+  assertPathAllowed(finalReal, 'output');
+
+  try {
+    fs.accessSync(finalReal, fs.constants.W_OK);
+  } catch (e) {
+    throw new PathError(describeFsPathError(e, 'Cannot write to output directory'));
+  }
+  return finalReal;
+}
+
+/** Re-validate an existing output directory immediately before publishing files into it. */
+export function validateOutputDirForPublish(dir: string): string {
+  if (typeof dir !== 'string' || dir.includes('\0') || !path.isAbsolute(dir)) {
+    throw new PathError('Invalid output directory');
+  }
+  try {
+    fs.lstatSync(dir);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new PathError('Output directory no longer exists');
+    if (code === 'ELOOP') throw new PathError('Output directory contains a symbolic link loop');
+    throw new PathError(describeFsPathError(e, 'Cannot access output directory'));
+  }
+  let real: string;
+  try {
+    real = fs.realpathSync(dir);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new PathError('Output directory contains a broken symbolic link');
+    }
+    if (code === 'ELOOP') throw new PathError('Output directory contains a symbolic link loop');
+    throw new PathError(describeFsPathError(e, 'Cannot resolve output directory'));
+  }
+  assertPathAllowed(real, 'output');
+  try {
+    if (!fs.statSync(real).isDirectory()) {
+      throw new PathError('Output directory path is not a directory');
+    }
+  } catch (e) {
+    if (e instanceof PathError) throw e;
+    throw new PathError(describeFsPathError(e, 'Cannot inspect output directory'));
   }
   return real;
 }
 
-/** Only files inside allowed roots may be opened/revealed. */
+/** Only files inside allowed roots (and outside blocked sensitive paths) may be opened/revealed. */
 export function validateExistingFile(p: string): string {
   if (typeof p !== 'string' || p.includes('\0') || !path.isAbsolute(p)) throw new PathError('Invalid path');
-  const real = safeRealpath(p);
-  if (!fs.existsSync(real)) throw new PathError('File no longer exists');
-  if (!allowedRoots().some((r) => isInside(real, r))) throw new PathError('Path outside allowed folders');
+  try {
+    fs.lstatSync(p);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new PathError('File no longer exists');
+    if (code === 'ELOOP') throw new PathError('Path contains a symbolic link loop');
+    throw new PathError('Cannot access file');
+  }
+  let real: string;
+  try {
+    real = fs.realpathSync(p);
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new PathError('Path contains a broken symbolic link');
+    if (code === 'ELOOP') throw new PathError('Path contains a symbolic link loop');
+    throw new PathError('Cannot access file');
+  }
+  assertPathAllowed(real, 'file');
   return real;
 }

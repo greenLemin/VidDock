@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
@@ -19,7 +20,7 @@ import {
   UserFacingError,
 } from './plans.ts';
 import type { AssembleResult, Part, StreamPlan, TrackPlan } from './plans.ts';
-import { PathError, resolveOutputDir } from './framing.ts';
+import { PathError, resolveOutputDir, validateOutputDirForPublish } from './framing.ts';
 import { verifyOutput } from './verify.ts';
 
 export interface JobContext {
@@ -97,13 +98,24 @@ export class ProgressTracker {
   }
 }
 
-function reserveFile(dir: string, base: string, ext: string): string {
+interface ReservedFile {
+  path: string;
+  dev: number;
+  ino: number;
+}
+
+function reserveFile(dir: string, base: string, ext: string): ReservedFile {
   for (let i = 1; i < 10_000; i++) {
     const name = i === 1 ? `${base}.${ext}` : `${base} (${i}).${ext}`;
     const full = path.join(dir, name);
     try {
-      fs.closeSync(fs.openSync(full, 'wx'));
-      return full;
+      const fd = fs.openSync(full, 'wx');
+      try {
+        const st = fs.fstatSync(fd);
+        return { path: full, dev: st.dev, ino: st.ino };
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch (e) {
       if ((e as { code?: string }).code === 'EEXIST') continue;
       throw e;
@@ -112,12 +124,57 @@ function reserveFile(dir: string, base: string, ext: string): string {
   throw new UserFacingError('Could not find a free file name', 'PATH_ERROR');
 }
 
-function moveFile(src: string, dest: string): void {
+function removeRegularFile(target: string): void {
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      fs.unlinkSync(target);
+    }
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+function removeReservedFile(reserved: ReservedFile): void {
+  try {
+    const st = fs.lstatSync(reserved.path);
+    if (st.isFile() && !st.isSymbolicLink() && st.size === 0 && st.dev === reserved.dev && st.ino === reserved.ino) {
+      fs.unlinkSync(reserved.path);
+    }
+  } catch {
+    /* best-effort cleanup of the reservation */
+  }
+}
+
+export function moveFile(src: string, dest: string): void {
   try {
     fs.renameSync(src, dest);
   } catch (e) {
     if ((e as { code?: string }).code === 'EXDEV') {
-      fs.copyFileSync(src, dest);
+      const dir = path.dirname(dest);
+      const base = path.basename(dest);
+      let tmp: string | undefined;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const candidate = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+        try {
+          fs.copyFileSync(src, candidate, fs.constants.COPYFILE_EXCL);
+          tmp = candidate;
+          break;
+        } catch (copyErr) {
+          if ((copyErr as { code?: string }).code === 'EEXIST') continue;
+          removeRegularFile(candidate);
+          throw copyErr;
+        }
+      }
+      if (!tmp) {
+        throw new UserFacingError('Could not create temporary file for publish', 'PATH_ERROR');
+      }
+      try {
+        fs.renameSync(tmp, dest);
+      } catch (renameErr) {
+        removeRegularFile(tmp);
+        throw renameErr;
+      }
       fs.rmSync(src, { force: true });
     } else throw e;
   }
@@ -131,19 +188,15 @@ function moveFile(src: string, dest: string): void {
  * an empty file into the user's folder. A file that was successfully published is never removed.
  */
 export function publishReservedOutput(finalTmp: string, outDir: string, base: string, ext: string): string {
-  const finalPath = reserveFile(outDir, base, ext);
+  const reserved = reserveFile(outDir, base, ext);
   let published = false;
   try {
-    moveFile(finalTmp, finalPath);
+    moveFile(finalTmp, reserved.path);
     published = true;
-    return finalPath;
+    return reserved.path;
   } finally {
     if (!published) {
-      try {
-        fs.rmSync(finalPath, { force: true });
-      } catch {
-        /* best-effort cleanup of the reservation */
-      }
+      removeReservedFile(reserved);
     }
   }
 }
@@ -502,19 +555,17 @@ export class DownloadJob {
     // ---- Publish ----
     // Processing/verification can finish just before a cancel/pause lands; never publish in that case.
     this.assertNotAborted();
-    const finalPath = publishReservedOutput(finalTmp, outDir, finalBase, ext);
+    const publishDir = validateOutputDirForPublish(outDir);
+    const finalPath = publishReservedOutput(finalTmp, publishDir, finalBase, ext);
     if (req.subtitleMode === 'separate') {
       for (const s of subs) {
+        const subtitleDir = validateOutputDirForPublish(outDir);
         const lang = sanitizeFilename(s.language || s.label || 'sub', 20);
-        const target = reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
+        const reservedSub = reserveFile(subtitleDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
         try {
-          moveFile(s.file, target);
+          moveFile(s.file, reservedSub.path);
         } catch (e) {
-          try {
-            fs.rmSync(target, { force: true });
-          } catch {
-            /* best-effort cleanup of the reservation */
-          }
+          removeReservedFile(reservedSub);
           throw e;
         }
       }

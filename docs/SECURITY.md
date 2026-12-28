@@ -74,18 +74,17 @@ VidDock implements a multi-layer defense in `filename.ts` and `framing.ts`:
    - Character Stripping: Strips directory separators (`/`, `\`), null bytes (`\0`), control characters (`\u0000-\u001f\u007f-\u009f`), bidirectional override characters (`\u202a-\u202e`), and reserved symbols (`:*?"<>|`).
    - Reserved Filenames: Blocks DOS/Windows reserved devices (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
    - Length Clamping: Truncates filenames to a safe maximum of 180 bytes.
-2. **Filesystem Canonicalization (`resolveOutputDir` & `safeRealpath`):**
-   - Resolves all symbolic links using Node.js `fs.realpathSync`.
-   - Compares the resolved canonical path against `allowedRoots()` (the user's home directory `os.homedir()`).
-   - If the canonical path points outside `~` (e.g. `/etc`, `/System`, `/var`), the operation fails immediately with `PathError`:
-     ```typescript
-     if (!allowedRoots().some((r) => isInside(real, r))) {
-       throw new PathError('Output directory must be inside your home folder');
-     }
-     ```
-3. **Atomic File Creation:**
+2. **Filesystem Canonicalization & Sensitive-Path Deny-List (`resolveOutputDir`, `validateOutputDirForPublish`, & `validateExistingFile`):**
+   - Walks existing ancestor components with `fs.lstatSync` and resolves symbolic links with `fs.realpathSync`, rejecting dangling symlinks, symlink loops, and non-directory ancestors before creating any folders.
+   - Enforces a single containment policy across directory creation (`resolveOutputDir`), publish-time checks (`validateOutputDirForPublish`), and `file.open`/`file.reveal` (`validateExistingFile`):
+     - The canonical path must remain inside `allowedRoots()` (`os.homedir()`, plus explicit `VIDDOCK_ALLOWED_ROOT` in automated tests).
+     - Sensitive home directories are explicitly blocked with `PathError`: dot-prefixed entries under `~` (such as `.ssh`, `.gnupg`, `.aws`, `.config`, `.local`, `.kube`, `.docker`), macOS `~/Library` (including `Library/LaunchAgents` and `Library/Application Support`), Windows `~/AppData` and `~/Start Menu`, platform config/data env roots (`APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`), and `appHome()`.
+     - Custom non-hidden folders inside `~` (such as `~/Lectures` or `~/Downloads/VidDock`) continue to work normally.
+3. **Publish-Time Re-Validation & Atomic File Creation:**
    - Active downloads write to an isolated temporary scratch folder: `appHome()/work-v2/<task-id>/` (per-platform app data directory; see `framing.ts:appHome`).
-   - Only upon successful verification is the finished media file atomically moved into the target folder.
+   - Immediately before publishing the verified media file and before each separate subtitle file, `DownloadJob` re-validates `outDir` with `fs.realpathSync` against `allowedRoots()` and the sensitive-path deny-list so mid-download symlink swaps fail with `PathError`.
+   - Target filenames are reserved with exclusive creation (`wx`), and finished files are moved atomically with `fs.renameSync`. On cross-device (`EXDEV`) moves, the file is copied into a newly created sibling temporary file in the destination directory with `COPYFILE_EXCL` and then atomically renamed onto the reserved path with same-filesystem `fs.renameSync` (never following a symlink at the destination), with temp-file cleanup on error.
+   - Failed-publish cleanup inspects the target with `fs.lstatSync` and only unlinks regular 0-byte reservation files matching the job's reservation metadata.
 
 ---
 
