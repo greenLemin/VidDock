@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Transform } from 'node:stream';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
 import type { NativeDownloadRequest, TaskInfo, TaskProgress, TaskState } from '@viddock/shared';
 import { findBinary, probe, runFfmpeg } from './ffmpeg.ts';
@@ -9,7 +10,7 @@ import { buildMuxArgs, chooseContainer } from './mux.ts';
 import type { MuxInput, MuxSubtitle } from './mux.ts';
 import {
   assembleStream,
-  decryptSegment,
+  createDecryptStream,
   defaultIv,
   hexIv,
   initPartKey,
@@ -885,15 +886,15 @@ export class DownloadJob {
               this.tracker.addBytes(cached);
             } else {
               if (fs.existsSync(p.dest)) fs.rmSync(p.dest, { force: true });
-              let transform: ((b: Buffer) => Buffer) | undefined;
+              let createTransform: (() => Transform) | undefined;
               if (p.key) {
                 const key = await this.getKey(p.key.url, client, signal);
                 const iv = p.key.iv ?? defaultIv(p.key.seq);
-                transform = (b) => decryptSegment(b, key, iv);
+                createTransform = () => createDecryptStream(key, iv);
               }
               await client.downloadToFile({ url: p.url, range: p.range }, p.dest, signal, {
                 resume: p.resume,
-                transform,
+                createTransform,
                 onBytes: (n) => this.tracker.addBytes(n),
               });
             }
@@ -1020,15 +1021,15 @@ export class DownloadJob {
             this.tracker.addBytes(cached);
           } else {
             if (fs.existsSync(p.dest)) fs.rmSync(p.dest, { force: true });
-            let transform: ((b: Buffer) => Buffer) | undefined;
+            let createTransform: (() => Transform) | undefined;
             if (p.key) {
               const key = await this.getKey(p.key.url, client, inner.signal);
               const iv = p.key.iv ?? defaultIv(p.key.seq);
-              transform = (b) => decryptSegment(b, key, iv);
+              createTransform = () => createDecryptStream(key, iv);
             }
             await client.downloadToFile({ url: p.url, range: p.range }, p.dest, inner.signal, {
               resume: p.resume,
-              transform,
+              createTransform,
               onBytes: (n) => this.tracker.addBytes(n),
               onTotal: total === 1 ? (t) => (this.tracker.totalBytes = t) : undefined,
             });

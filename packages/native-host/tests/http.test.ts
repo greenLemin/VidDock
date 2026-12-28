@@ -1,10 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AbortedError, HttpClient, HttpError, parseContentRange, sleep } from '../src/http.ts';
+import { createDecryptStream, decryptSegment, defaultIv, hexIv } from '../src/plans.ts';
 import type { DownloadOptions } from '@viddock/shared';
 
 const DOWNLOAD_DATA = Buffer.from('DOWNLOADABLE_MEDIA_DATA_CHUNK');
@@ -559,5 +561,259 @@ describe('packages/native-host: http.ts', () => {
     expect(parseContentRange('bytes 0-9/*')).toEqual({ start: 0, end: 9, total: undefined });
     expect(parseContentRange(null)).toBeUndefined();
     expect(parseContentRange('items 0-9/10')).toBeUndefined();
+  });
+
+  describe('inline streaming AES-128 decryption (createTransform)', () => {
+    function encryptAes128(plaintext: Buffer, key: Buffer, iv: Buffer): Buffer {
+      const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+      return Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    }
+
+    it('matches decryptSegment bit-for-bit across explicit hex IVs, defaultIv(seq), and PKCS#7 padding lengths 1..16', async () => {
+      const key = crypto.randomBytes(16);
+      const cases: { name: string; iv: Buffer; plaintext: Buffer }[] = [];
+
+      // Explicit hex IV + every PKCS#7 padding length from 1 to 16 bytes
+      const explicitIv = hexIv('0x0123456789abcdef0123456789abcdef')!;
+      for (let padLen = 1; padLen <= 16; padLen++) {
+        // Plaintext length = 64 + (16 - padLen) produces PKCS#7 padding of exactly padLen bytes
+        const plaintext = crypto.randomBytes(64 + (16 - padLen));
+        cases.push({ name: `hex-pad-${padLen}`, iv: explicitIv, plaintext });
+      }
+
+      // Sequence-based defaultIv(seq) values (including > 2^32)
+      for (const seq of [0, 1, 42, 2 ** 32 + 7]) {
+        cases.push({
+          name: `seq-${seq}`,
+          iv: defaultIv(seq),
+          plaintext: crypto.randomBytes(1024 + (seq % 17)),
+        });
+      }
+
+      const payloads = new Map<string, Buffer>();
+      for (const c of cases) {
+        payloads.set(`/${c.name}`, encryptAes128(c.plaintext, key, c.iv));
+      }
+
+      const encServer = http.createServer((req, res) => {
+        const body = payloads.get(req.url ?? '');
+        if (!body) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, { 'content-length': String(body.length) });
+        // Stream in small chunks to exercise multi-chunk decipher state
+        const chunkSize = 23;
+        for (let off = 0; off < body.length; off += chunkSize) {
+          res.write(body.subarray(off, off + chunkSize));
+        }
+        res.end();
+      });
+      await new Promise<void>((r) => encServer.listen(0, '127.0.0.1', r));
+      const encUrl = `http://127.0.0.1:${(encServer.address() as AddressInfo).port}`;
+
+      try {
+        const client = new HttpClient({}, { ...defaultOptions });
+        const signal = new AbortController().signal;
+
+        for (const c of cases) {
+          const ciphertext = payloads.get(`/${c.name}`)!;
+          const expectedPlain = decryptSegment(ciphertext, key, c.iv);
+          expect(expectedPlain.equals(c.plaintext)).toBe(true);
+
+          const dest = path.join(tmpDir, `inline-${c.name}.seg`);
+          const size = await client.downloadToFile({ url: `${encUrl}/${c.name}` }, dest, signal, {
+            createTransform: () => createDecryptStream(key, c.iv),
+          });
+
+          expect(size).toBe(c.plaintext.length);
+          expect(fs.statSync(dest).size).toBe(c.plaintext.length);
+          expect(fs.readFileSync(dest).equals(expectedPlain)).toBe(true);
+          expect(fs.existsSync(`${dest}.part`)).toBe(false);
+          expect(fs.existsSync(`${dest}.part.meta`)).toBe(false);
+        }
+      } finally {
+        encServer.closeAllConnections();
+        await new Promise<void>((r) => encServer.close(() => r()));
+      }
+    });
+
+    it('retries with a fresh decipher on mid-stream truncation and succeeds on the next attempt', async () => {
+      const key = crypto.randomBytes(16);
+      const iv = defaultIv(9);
+      const plaintext = crypto.randomBytes(4096 + 7);
+      const ciphertext = encryptAes128(plaintext, key, iv);
+
+      let requests = 0;
+      const truncServer = http.createServer((_req, res) => {
+        requests++;
+        res.writeHead(200, { 'content-length': String(ciphertext.length) });
+        if (requests === 1) {
+          // Flush headers and send a partial non-block-aligned prefix before abruptly terminating mid-stream
+          res.flushHeaders();
+          res.write(ciphertext.subarray(0, 505), () => setTimeout(() => res.destroy(), 10));
+          return;
+        }
+        if (requests === 2) {
+          // Flush headers and send a partial block-aligned prefix before abruptly terminating mid-stream
+          res.flushHeaders();
+          res.write(ciphertext.subarray(0, 512), () => setTimeout(() => res.destroy(), 10));
+          return;
+        }
+        res.end(ciphertext);
+      });
+      await new Promise<void>((r) => truncServer.listen(0, '127.0.0.1', r));
+      const truncUrl = `http://127.0.0.1:${(truncServer.address() as AddressInfo).port}`;
+
+      try {
+        const client = new HttpClient({}, { maxRetries: 3, retryBaseMs: 5, segmentConcurrency: 1 });
+        const signal = new AbortController().signal;
+        const dest = path.join(tmpDir, 'inline-retry-truncated.seg');
+
+        let transformCreations = 0;
+        const size = await client.downloadToFile({ url: `${truncUrl}/seg.ts` }, dest, signal, {
+          createTransform: () => {
+            transformCreations++;
+            return createDecryptStream(key, iv);
+          },
+        });
+
+        expect(requests).toBe(3);
+        expect(transformCreations).toBe(3);
+        expect(size).toBe(plaintext.length);
+        expect(fs.readFileSync(dest).equals(plaintext)).toBe(true);
+      } finally {
+        truncServer.closeAllConnections();
+        await new Promise<void>((r) => truncServer.close(() => r()));
+      }
+    });
+
+    it('fails immediately without retrying on a wrong key for a complete response and cleans up .part', async () => {
+      const key = crypto.randomBytes(16);
+      const wrongKey = crypto.randomBytes(16);
+      const iv = defaultIv(3);
+      const plaintext = crypto.randomBytes(2048);
+      const ciphertext = encryptAes128(plaintext, key, iv);
+
+      let requests = 0;
+      const badKeyServer = http.createServer((_req, res) => {
+        requests++;
+        res.writeHead(200, { 'content-length': String(ciphertext.length) });
+        res.end(ciphertext);
+      });
+      await new Promise<void>((r) => badKeyServer.listen(0, '127.0.0.1', r));
+      const badKeyUrl = `http://127.0.0.1:${(badKeyServer.address() as AddressInfo).port}`;
+
+      try {
+        const client = new HttpClient({}, { maxRetries: 3, retryBaseMs: 5, segmentConcurrency: 1 });
+        const signal = new AbortController().signal;
+        const dest = path.join(tmpDir, 'inline-wrong-key.seg');
+
+        let transformCreations = 0;
+        await expect(
+          client.downloadToFile({ url: `${badKeyUrl}/seg.ts` }, dest, signal, {
+            createTransform: () => {
+              transformCreations++;
+              return createDecryptStream(wrongKey, iv);
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'DECRYPT',
+          retryable: false,
+        });
+
+        expect(requests).toBe(1);
+        expect(transformCreations).toBe(1);
+        expect(fs.existsSync(dest)).toBe(false);
+        expect(fs.existsSync(`${dest}.part`)).toBe(false);
+        expect(fs.existsSync(`${dest}.part.meta`)).toBe(false);
+      } finally {
+        badKeyServer.closeAllConnections();
+        await new Promise<void>((r) => badKeyServer.close(() => r()));
+      }
+    });
+
+    it('skips already-downloaded encrypted dest without HTTP requests and disables Range resume on .part', async () => {
+      const key = crypto.randomBytes(16);
+      const iv = defaultIv(11);
+      const plaintext = crypto.randomBytes(1024);
+      const ciphertext = encryptAes128(plaintext, key, iv);
+
+      const seenRanges: (string | undefined)[] = [];
+      const encServer = http.createServer((req, res) => {
+        seenRanges.push(req.headers.range);
+        res.writeHead(200, { 'content-length': String(ciphertext.length) });
+        res.end(ciphertext);
+      });
+      await new Promise<void>((r) => encServer.listen(0, '127.0.0.1', r));
+      const encUrl = `http://127.0.0.1:${(encServer.address() as AddressInfo).port}`;
+
+      try {
+        const client = new HttpClient({}, { ...defaultOptions });
+        const signal = new AbortController().signal;
+        const dest = path.join(tmpDir, 'inline-resume.seg');
+
+        // Seed a .part + .part.meta that would normally trigger Range resume for unencrypted files
+        fs.writeFileSync(`${dest}.part`, plaintext.subarray(0, 128));
+        fs.writeFileSync(
+          `${dest}.part.meta`,
+          JSON.stringify({ url: `${encUrl}/seg.ts`, totalBytes: ciphertext.length, sizeAtStart: 128 }),
+        );
+
+        const size = await client.downloadToFile({ url: `${encUrl}/seg.ts` }, dest, signal, {
+          resume: true,
+          createTransform: () => createDecryptStream(key, iv),
+        });
+        expect(size).toBe(plaintext.length);
+        expect(fs.readFileSync(dest).equals(plaintext)).toBe(true);
+        // Must NOT have sent a Range header when createTransform is set
+        expect(seenRanges).toEqual([undefined]);
+
+        // Second call hits segment-level cache on dest with zero HTTP requests
+        const cachedSize = await client.downloadToFile({ url: `${encUrl}/seg.ts` }, dest, signal, {
+          createTransform: () => createDecryptStream(key, iv),
+        });
+        expect(cachedSize).toBe(plaintext.length);
+        expect(seenRanges).toHaveLength(1);
+      } finally {
+        encServer.closeAllConnections();
+        await new Promise<void>((r) => encServer.close(() => r()));
+      }
+    });
+
+    it('regression: performs zero fs.promises.readFile and fs.promises.writeFile calls for inline encrypted downloads', async () => {
+      const key = crypto.randomBytes(16);
+      const iv = defaultIv(1);
+      const plaintext = crypto.randomBytes(64 * 1024);
+      const ciphertext = encryptAes128(plaintext, key, iv);
+
+      const encServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'content-length': String(ciphertext.length) });
+        res.end(ciphertext);
+      });
+      await new Promise<void>((r) => encServer.listen(0, '127.0.0.1', r));
+      const encUrl = `http://127.0.0.1:${(encServer.address() as AddressInfo).port}`;
+
+      const readFileSpy = vi.spyOn(fs.promises, 'readFile');
+      const writeFileSpy = vi.spyOn(fs.promises, 'writeFile');
+      try {
+        const client = new HttpClient({}, { ...defaultOptions });
+        const dest = path.join(tmpDir, 'inline-zero-repass.seg');
+
+        const size = await client.downloadToFile({ url: `${encUrl}/seg.ts` }, dest, new AbortController().signal, {
+          createTransform: () => createDecryptStream(key, iv),
+        });
+
+        expect(size).toBe(plaintext.length);
+        expect(fs.readFileSync(dest).equals(plaintext)).toBe(true);
+        expect(readFileSpy).not.toHaveBeenCalled();
+        expect(writeFileSpy).not.toHaveBeenCalled();
+      } finally {
+        readFileSpy.mockRestore();
+        writeFileSpy.mockRestore();
+        encServer.closeAllConnections();
+        await new Promise<void>((r) => encServer.close(() => r()));
+      }
+    });
   });
 });
