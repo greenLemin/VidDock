@@ -419,16 +419,19 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
       );
     }
     for (const set of adaptationNodes) {
-      // Any ContentProtection element means the media is encrypted (CENC/DRM): unsupported.
-      if (arr(set.ContentProtection).length > 0 || arr(arr(set.Representation)[0]?.ContentProtection).length > 0) {
-        drm = 'Manifest declares ContentProtection (encrypted/DRM media)';
-      }
       const representationNodes = arr(set.Representation);
       if (representationNodes.length > DASH_LIMITS.maxRepresentationsPerAdaptation) {
         rejectManifest(
           `period ${i + 1} adaptation ${adaptations.length} has too many representations ` +
             `(${representationNodes.length} > ${DASH_LIMITS.maxRepresentationsPerAdaptation})`,
         );
+      }
+      // Any ContentProtection element means the media is encrypted (CENC/DRM): unsupported.
+      if (
+        arr(set.ContentProtection).length > 0 ||
+        representationNodes.some((rep: Node) => arr(rep?.ContentProtection).length > 0)
+      ) {
+        drm = 'Manifest declares ContentProtection (encrypted/DRM media)';
       }
       const mimeType = set['@_mimeType'] ?? representationNodes[0]?.['@_mimeType'];
       const rawType: string = set['@_contentType'] ?? String(mimeType ?? '').split('/')[0] ?? '';
