@@ -8,6 +8,7 @@ import {
   formatEta,
   formatSpeed,
 } from '../ui/formatters.ts';
+import { initColorTheme } from '../ui/theme.ts';
 
 function describeUiError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -15,15 +16,6 @@ function describeUiError(error: unknown): string {
   return 'The background service did not respond.';
 }
 
-function initColorTheme(): void {
-  try {
-    const saved = localStorage.getItem('viddock_theme');
-    const meta = document.querySelector('meta[name="color-scheme"]') as HTMLMetaElement | null;
-    if (meta && (saved === 'light' || saved === 'dark')) {
-      meta.content = saved;
-    }
-  } catch {}
-}
 initColorTheme();
 
 export function getHumanReadableErrorMessage(errorCode?: string, fallbackError?: string): string {
