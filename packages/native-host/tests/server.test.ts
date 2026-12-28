@@ -14,7 +14,7 @@ import {
   resolveOutputDir,
   validateExistingFile,
 } from '../src/framing.ts';
-import { HostServer, buildOpenCommand } from '../src/server.ts';
+import { DiagnosticLogBuffer, HostServer, buildOpenCommand } from '../src/server.ts';
 import * as nativeHostIndex from '../src/index.ts';
 
 describe('packages/native-host: server.ts & framing.ts', () => {
@@ -411,6 +411,123 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       ]);
       expect(Date.now() - began).toBeLessThan(1500);
     } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('DiagnosticLogBuffer bounds entry count and byte size while stripping sensitive values', () => {
+    const buffer = new DiagnosticLogBuffer({
+      maxEntries: 5,
+      maxBytes: 1024,
+      homeDir: '/Users/alice',
+    });
+
+    for (let i = 0; i < 12; i++) {
+      buffer.push(
+        'error',
+        `event ${i} https://secret.edu/video.m3u8?token=SECRET_TOK_${i} Authorization: Bearer JWT_${i} Cookie: sid=COOK_${i} /Users/alice/Downloads/Private_${i}.mp4`,
+        { code: 'HTTP_403' },
+      );
+    }
+
+    const { logs, stats } = buffer.snapshot();
+    expect(logs.length).toBeLessThanOrEqual(5);
+    expect(stats.maxEntries).toBe(5);
+    expect(stats.maxBytes).toBe(1024);
+    expect(stats.dropped).toBeGreaterThanOrEqual(7);
+    expect(Buffer.byteLength(JSON.stringify(logs), 'utf8')).toBeLessThanOrEqual(1024);
+
+    const serialized = JSON.stringify(logs);
+    expect(serialized).not.toContain('secret.edu');
+    expect(serialized).not.toContain('SECRET_TOK_');
+    expect(serialized).not.toContain('JWT_');
+    expect(serialized).not.toContain('COOK_');
+    expect(serialized).not.toContain('/Users/alice');
+    expect(serialized).toContain('[redacted-url]');
+  });
+
+  it('HostServer diagnostics returns versions, taskCounts, cache, sanitized logs, and stays well below 1 MiB', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-diag-'));
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const rawFrames: Buffer[] = [];
+    const replies: Array<{ type: string; id?: string; ok?: boolean; data?: Record<string, unknown> }> = [];
+    const decoder = new MessageDecoder(
+      (msg) => replies.push(msg as { type: string; id?: string; ok?: boolean; data?: Record<string, unknown> }),
+      () => {},
+    );
+    output.on('data', (chunk: Buffer) => {
+      rawFrames.push(chunk);
+      decoder.push(chunk);
+    });
+
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    const server = new HostServer(input, output, {
+      home: tmpHome,
+      logBufferMaxEntries: 40,
+      logBufferMaxBytes: 8 * 1024,
+    });
+
+    try {
+      // Trigger both malformed messages (stderr + ring buffer) and handler failures
+      for (let i = 0; i < 60; i++) {
+        await server.handle({
+          id: `bad_${i}`,
+          type: `unknown_https://secret.edu/p?token=TOK_${i}_/Users/bob/file`,
+        });
+      }
+      await server.handle({ bad: true });
+
+      rawFrames.length = 0;
+      await server.handle({ id: 'diag_1', type: 'diagnostics' });
+
+      const diagReply = replies.find((r) => r.id === 'diag_1');
+      expect(diagReply?.ok).toBe(true);
+      const data = diagReply?.data as {
+        version: string;
+        node: string;
+        defaultOutputDir: string;
+        tasks: number;
+        taskCounts: { total: number; active: number; failed: number };
+        cache: { bytes: number; dirCount: number };
+        logs: Array<{ timestamp: string; level: string; message: string }>;
+        logBuffer: { maxEntries: number; maxBytes: number; dropped: number };
+      };
+
+      expect(data.version).toBeDefined();
+      expect(data.node).toBe(process.version);
+      expect(data.tasks).toBe(0);
+      expect(data.taskCounts.total).toBe(0);
+      expect(data.taskCounts.active).toBe(0);
+      expect(data.taskCounts.failed).toBe(0);
+      expect(typeof data.cache.bytes).toBe('number');
+      expect(typeof data.cache.dirCount).toBe('number');
+      expect(data.logs.length).toBeLessThanOrEqual(40);
+      expect(data.logs.length).toBeGreaterThan(0);
+      expect(data.logBuffer.dropped).toBeGreaterThan(0);
+      expect(data.defaultOutputDir).not.toContain(os.homedir());
+
+      const serialized = JSON.stringify(data);
+      expect(serialized).not.toContain('secret.edu');
+      expect(serialized).not.toContain('TOK_');
+      expect(serialized).not.toContain('/Users/bob');
+
+      // Ensure framed diagnostics reply stays far under the 1 MiB native messaging limit
+      const replyBytes = Buffer.concat(rawFrames).length;
+      expect(replyBytes).toBeLessThan(MAX_OUTGOING);
+      expect(replyBytes).toBeLessThan(32 * 1024);
+
+      // stderr still receives host logs while stdout remains strictly protocol-framed
+      expect(stderrChunks.some((line) => line.includes('[viddock-host]'))).toBe(true);
+    } finally {
+      stderrSpy.mockRestore();
+      await server.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });

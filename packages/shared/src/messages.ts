@@ -48,6 +48,7 @@ export type BgRequest =
   | { type: 'setSettings'; settings: Partial<Settings> }
   | { type: 'nativeStatus' }
   | { type: 'diagnostics' }
+  | { type: 'getDiagnosticReport'; taskId?: string }
   | { type: 'cacheInfo' }
   | { type: 'cacheClear' };
 

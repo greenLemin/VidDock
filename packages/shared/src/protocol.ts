@@ -59,6 +59,14 @@ export interface HelloData {
   defaultOutputDir: string;
 }
 
+export type {
+  HostDiagnosticLogEntry,
+  HostDiagnosticLogLevel,
+  HostDiagnosticsData,
+  HostLogBufferStats,
+  HostTaskCounts,
+} from './diagnostics.ts';
+
 const TASK_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_URL = 8192;
 

@@ -1,8 +1,25 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { PROTOCOL_VERSION, validateDownloadRequest } from '@viddock/shared';
-import type { HelloData, HostMessage, HostRequest } from '@viddock/shared';
+import {
+  isActive,
+  PROTOCOL_VERSION,
+  redactHomePaths,
+  sanitizeDiagnosticText,
+  validateDownloadRequest,
+} from '@viddock/shared';
+import type {
+  HelloData,
+  HostDiagnosticLogEntry,
+  HostDiagnosticLogLevel,
+  HostDiagnosticsData,
+  HostLogBufferStats,
+  HostMessage,
+  HostRequest,
+  HostTaskCounts,
+  TaskInfo,
+} from '@viddock/shared';
 import { binaryVersion, findBinary } from './ffmpeg.ts';
 import {
   appHome,
@@ -34,6 +51,96 @@ const MEDIA_EXTENSIONS = new Set([
 
 export type ExecFileRunner = (file: string, args: readonly string[], callback: (error: Error | null) => void) => void;
 
+export const DEFAULT_LOG_BUFFER_MAX_ENTRIES = 100;
+export const DEFAULT_LOG_BUFFER_MAX_BYTES = 32 * 1024;
+const DEFAULT_LOG_MESSAGE_MAX_CHARS = 512;
+
+export interface DiagnosticLogBufferOptions {
+  maxEntries?: number;
+  maxBytes?: number;
+  maxMessageChars?: number;
+  homeDir?: string;
+}
+
+/**
+ * Bounded in-memory ring buffer of sanitized native-host diagnostic events.
+ * Caps both entry count and UTF-8 byte budget so `diagnostics` replies always
+ * remain well below Chrome's 1 MiB native-messaging limit.
+ */
+export class DiagnosticLogBuffer {
+  private readonly maxEntries: number;
+  private readonly maxBytes: number;
+  private readonly maxMessageChars: number;
+  private readonly homeDir?: string;
+  private entries: Array<{ entry: HostDiagnosticLogEntry; bytes: number }> = [];
+  private totalBytes = 0;
+  private dropped = 0;
+
+  constructor(opts: DiagnosticLogBufferOptions = {}) {
+    this.maxEntries = Math.max(1, opts.maxEntries ?? DEFAULT_LOG_BUFFER_MAX_ENTRIES);
+    this.maxBytes = Math.max(256, opts.maxBytes ?? DEFAULT_LOG_BUFFER_MAX_BYTES);
+    this.maxMessageChars = Math.max(32, opts.maxMessageChars ?? DEFAULT_LOG_MESSAGE_MAX_CHARS);
+    this.homeDir = opts.homeDir;
+  }
+
+  push(
+    level: HostDiagnosticLogLevel,
+    message: string,
+    opts: { code?: string; redactStrings?: readonly string[] } = {},
+  ): HostDiagnosticLogEntry {
+    const timestamp = new Date().toISOString();
+    let sanitized =
+      sanitizeDiagnosticText(message, {
+        homeDir: this.homeDir,
+        maxLength: this.maxMessageChars,
+        redactStrings: opts.redactStrings,
+      }) ?? '';
+
+    const buildEntry = (msg: string): HostDiagnosticLogEntry => ({
+      timestamp,
+      level,
+      message: msg,
+      ...(opts.code ? { code: opts.code } : {}),
+    });
+
+    let entry = buildEntry(sanitized);
+    let bytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
+
+    // Ensure even a single entry cannot exceed the configured byte budget.
+    if (bytes > this.maxBytes) {
+      const overhead = bytes - Buffer.byteLength(sanitized, 'utf8');
+      const allowedMsgBytes = Math.max(16, this.maxBytes - overhead - 4);
+      sanitized = `${sanitized.slice(0, allowedMsgBytes)}...`;
+      entry = buildEntry(sanitized);
+      bytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
+    }
+
+    this.entries.push({ entry, bytes });
+    this.totalBytes += bytes;
+
+    while (this.entries.length > this.maxEntries || (this.totalBytes > this.maxBytes && this.entries.length > 1)) {
+      const removed = this.entries.shift();
+      if (removed) {
+        this.totalBytes -= removed.bytes;
+        this.dropped += 1;
+      }
+    }
+
+    return entry;
+  }
+
+  snapshot(): { logs: HostDiagnosticLogEntry[]; stats: HostLogBufferStats } {
+    return {
+      logs: this.entries.map((item) => ({ ...item.entry })),
+      stats: {
+        maxEntries: this.maxEntries,
+        maxBytes: this.maxBytes,
+        dropped: this.dropped,
+      },
+    };
+  }
+}
+
 export interface HostServerOptions {
   home?: string;
   /** Injectable process launcher (unit-testable; never uses a shell). */
@@ -44,6 +151,10 @@ export interface HostServerOptions {
   shutdownFallbackMs?: number;
   /** Upper bound for flushing stdout before resolving/exiting. */
   flushTimeoutMs?: number;
+  /** Maximum number of sanitized diagnostic log entries kept in memory. */
+  logBufferMaxEntries?: number;
+  /** Maximum UTF-8 byte budget for the in-memory diagnostic log buffer. */
+  logBufferMaxBytes?: number;
 }
 
 /** Platform-specific, shell-free open/reveal command. */
@@ -81,6 +192,9 @@ export class HostServer {
   private readonly exec: ExecFileRunner;
   private readonly shutdownFallbackMs: number;
   private readonly flushTimeoutMs: number;
+  private readonly logBuffer: DiagnosticLogBuffer;
+  private readonly homeDir: string;
+  private readonly loggedTaskFailures = new Set<string>();
 
   constructor(
     private readonly input: NodeJS.ReadableStream,
@@ -88,6 +202,12 @@ export class HostServer {
     opts: HostServerOptions = {},
   ) {
     const home = opts.home ?? appHome();
+    this.homeDir = os.homedir();
+    this.logBuffer = new DiagnosticLogBuffer({
+      homeDir: this.homeDir,
+      maxEntries: opts.logBufferMaxEntries,
+      maxBytes: opts.logBufferMaxBytes,
+    });
     // Versioned scratch root: caches written by older host builds may contain un-decrypted
     // EXT-X-MAP init parts (pre-1.1.0 bug). A new root guarantees a resume never reuses corrupt
     // segments; the old `work` directory is left for the user/cache tooling, never silently mixed.
@@ -98,7 +218,10 @@ export class HostServer {
     this.flushTimeoutMs = Math.max(1, opts.flushTimeoutMs ?? 2000);
     this.manager = new TaskManager({
       workRoot: this.workRoot,
-      onUpdate: (task) => this.send({ type: 'task.update', task }),
+      onUpdate: (task) => {
+        this.recordTaskDiagnostic(task);
+        this.send({ type: 'task.update', task });
+      },
       shutdownGraceMs: opts.shutdownGraceMs,
       shutdownAbortWaitMs: opts.shutdownAbortWaitMs,
     });
@@ -220,9 +343,23 @@ export class HostServer {
     });
   }
 
-  private log(msg: string): void {
-    // stdout is the protocol channel; logs go to stderr and never include URLs or headers.
-    process.stderr.write(`[viddock-host] ${msg}\n`);
+  private recordTaskDiagnostic(task: TaskInfo): void {
+    if (task.state !== 'failed') return;
+    const dedupeKey = `${task.id}:${task.runId ?? ''}:${task.errorCode ?? ''}:${task.updatedAt}`;
+    if (this.loggedTaskFailures.has(dedupeKey)) return;
+    if (this.loggedTaskFailures.size > 200) this.loggedTaskFailures.clear();
+    this.loggedTaskFailures.add(dedupeKey);
+    const reason = task.error || 'Download task failed';
+    this.logBuffer.push('error', `task failed: ${reason}`, {
+      code: task.errorCode,
+      redactStrings: task.title ? [task.title] : undefined,
+    });
+  }
+
+  private log(msg: string, level: HostDiagnosticLogLevel = 'error', code?: string): void {
+    // stdout is the protocol channel; logs go to stderr and are also captured in the sanitized ring buffer.
+    const entry = this.logBuffer.push(level, msg, { code });
+    process.stderr.write(`[viddock-host] ${entry.message}\n`);
   }
 
   /** Write one framed message. Returns false when it could not be encoded/written. */
@@ -253,7 +390,9 @@ export class HostServer {
 
   private fail(id: string, err: unknown): void {
     const e = err as Error & { code?: string };
-    this.send({ type: 'reply', id, ok: false, error: e.message ?? String(err), code: e.code });
+    const message = e.message ?? String(err);
+    this.logBuffer.push('warn', `request error: ${message}`, { code: e.code });
+    this.send({ type: 'reply', id, ok: false, error: message, code: e.code });
   }
 
   async handle(raw: unknown): Promise<void> {
@@ -321,7 +460,7 @@ export class HostServer {
           break;
         }
         case 'diagnostics':
-          this.reply(id, { ...(await this.hello()), tasks: this.manager.list().length, node: process.version });
+          this.reply(id, await this.buildDiagnostics());
           break;
         case 'cache.info':
           this.reply(id, this.manager.getCacheInfo());
@@ -372,6 +511,42 @@ export class HostServer {
       ffmpeg: await binaryVersion(ffmpeg),
       ffprobe: await binaryVersion(ffprobe),
       defaultOutputDir: defaultOutputDir(),
+    };
+  }
+
+  private async buildDiagnostics(): Promise<HostDiagnosticsData> {
+    const hello = await this.hello();
+    const tasks = this.manager.list();
+    const taskCounts: HostTaskCounts = {
+      total: tasks.length,
+      active: 0,
+      queued: 0,
+      paused: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    for (const task of tasks) {
+      if (isActive(task.state)) taskCounts.active += 1;
+      else if (task.state === 'queued') taskCounts.queued += 1;
+      else if (task.state === 'paused') taskCounts.paused += 1;
+      else if (task.state === 'completed') taskCounts.completed += 1;
+      else if (task.state === 'failed') taskCounts.failed += 1;
+      else if (task.state === 'cancelled') taskCounts.cancelled += 1;
+    }
+
+    const { logs, stats } = this.logBuffer.snapshot();
+    return {
+      ...hello,
+      node: process.version,
+      defaultOutputDir: redactHomePaths(hello.defaultOutputDir, this.homeDir),
+      ...(hello.ffmpeg ? { ffmpeg: redactHomePaths(hello.ffmpeg, this.homeDir) } : {}),
+      ...(hello.ffprobe ? { ffprobe: redactHomePaths(hello.ffprobe, this.homeDir) } : {}),
+      tasks: tasks.length,
+      taskCounts,
+      cache: this.manager.getCacheInfo(),
+      logs,
+      logBuffer: stats,
     };
   }
 

@@ -1,9 +1,26 @@
-import type { BgRequest, BgResponse, ContentReport, PopupState } from '@viddock/shared';
+import type {
+  BgRequest,
+  BgResponse,
+  CompanionDiagnosticSnapshot,
+  ContentReport,
+  DiagnosticReport,
+  ExtensionTaskSummaryCounts,
+  HostDiagnosticsData,
+  PopupState,
+} from '@viddock/shared';
+import {
+  DIAGNOSTIC_PRIVACY_NOTICE,
+  isActive,
+  redactHomePaths,
+  sanitizeDiagnosticText,
+  sanitizeHostDiagnostics,
+  sanitizeTaskForDiagnostics,
+} from '@viddock/shared';
 import { lifecycle } from './lifecycle.ts';
 import { mediaStore } from './media_store.ts';
 import { nativeClient } from './native_client.ts';
 import { sniffer } from './sniffer.ts';
-import { taskCoordinator } from './task_coordinator.ts';
+import { sanitizeTerminalTaskForStorage, taskCoordinator } from './task_coordinator.ts';
 
 // 0. Resource gating: re-evaluate the watchdog alarm whenever persisted native work changes.
 // (The host port state is intentionally not a gate: NativeClient connects on every SW wake.)
@@ -30,6 +47,7 @@ const PRIVILEGED_REQUEST_TYPES: ReadonlySet<BgRequest['type']> = new Set<BgReque
   'setSettings',
   'nativeStatus',
   'diagnostics',
+  'getDiagnosticReport',
   'cacheInfo',
   'cacheClear',
 ]);
@@ -368,6 +386,12 @@ export function handleRuntimeMessage(
           break;
         }
 
+        case 'getDiagnosticReport': {
+          const report = await buildDiagnosticReport(req.taskId);
+          sendResponse({ ok: true, data: report });
+          break;
+        }
+
         case 'cacheInfo': {
           const info = await nativeClient.sendRequest({ type: 'cache.info' });
           sendResponse({ ok: true, data: info });
@@ -392,4 +416,130 @@ export function handleRuntimeMessage(
   })();
 
   return true; // Keeps async response channel open
+}
+
+const MAX_RECENT_FAILURE_DIAGNOSTICS = 20;
+const DIAGNOSTICS_HOST_TIMEOUT_MS = 5000;
+
+async function detectBrowserPlatform(): Promise<string> {
+  try {
+    if (typeof chrome !== 'undefined' && typeof chrome.runtime?.getPlatformInfo === 'function') {
+      const info = await chrome.runtime.getPlatformInfo();
+      if (info?.os) {
+        return info.arch ? `${info.os}/${info.arch}` : info.os;
+      }
+    }
+  } catch {}
+  if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string' && navigator.platform) {
+    return navigator.platform;
+  }
+  return 'unknown';
+}
+
+/**
+ * Assemble a sanitized, local-only diagnostic bundle merging extension metadata, storage health,
+ * up to 20 recent failed/interrupted task summaries, and native companion diagnostics.
+ * Degrades gracefully when the native companion is offline.
+ */
+export async function buildDiagnosticReport(taskId?: string): Promise<DiagnosticReport> {
+  await taskCoordinator.init();
+
+  const manifest =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+      ? chrome.runtime.getManifest()
+      : undefined;
+  const extensionVersion = manifest?.version ?? 'unknown';
+  const manifestVersion = manifest?.manifest_version ?? 3;
+  const browserPlatform = await detectBrowserPlatform();
+
+  const rawStorage = taskCoordinator.getStorageStatus();
+  const storageWarning = rawStorage.warning ? sanitizeDiagnosticText(rawStorage.warning) : undefined;
+
+  const allTasks = taskCoordinator.getTasks();
+  const counts: ExtensionTaskSummaryCounts = {
+    total: allTasks.length,
+    active: 0,
+    queued: 0,
+    paused: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    interrupted: 0,
+  };
+  for (const task of allTasks) {
+    if (isActive(task.state)) counts.active += 1;
+    else if (task.state === 'queued') counts.queued += 1;
+    else if (task.state === 'paused') counts.paused += 1;
+    else if (task.state === 'completed') counts.completed += 1;
+    else if (task.state === 'failed') counts.failed += 1;
+    else if (task.state === 'cancelled') counts.cancelled += 1;
+    if (task.interrupted) counts.interrupted += 1;
+  }
+
+  const recentFailures = allTasks
+    .filter((task) => task.state === 'failed' || task.interrupted === true)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, MAX_RECENT_FAILURE_DIAGNOSTICS)
+    .map((task) => sanitizeTaskForDiagnostics(sanitizeTerminalTaskForStorage(task)));
+
+  const focusedRaw = taskId ? allTasks.find((task) => task.id === taskId) : undefined;
+  const focusedTask = focusedRaw ? sanitizeTaskForDiagnostics(sanitizeTerminalTaskForStorage(focusedRaw)) : undefined;
+
+  const nativeStatus = nativeClient.getStatus();
+  let companion: CompanionDiagnosticSnapshot;
+  if (!nativeStatus.connected) {
+    companion = {
+      connected: false,
+      error: sanitizeDiagnosticText(nativeStatus.error || 'Native companion is disconnected'),
+      ...(typeof nativeStatus.protocol === 'number' ? { protocol: nativeStatus.protocol } : {}),
+      ...(nativeStatus.version ? { version: nativeStatus.version } : {}),
+      ...(nativeStatus.platform ? { platform: nativeStatus.platform } : {}),
+      ...(nativeStatus.ffmpeg ? { ffmpeg: redactHomePaths(nativeStatus.ffmpeg) } : {}),
+      ...(nativeStatus.ffprobe ? { ffprobe: redactHomePaths(nativeStatus.ffprobe) } : {}),
+      ...(nativeStatus.defaultOutputDir ? { defaultOutputDir: redactHomePaths(nativeStatus.defaultOutputDir) } : {}),
+      logs: [],
+    };
+  } else {
+    try {
+      const hostDiag = await nativeClient.sendRequest<HostDiagnosticsData>(
+        { type: 'diagnostics' },
+        DIAGNOSTICS_HOST_TIMEOUT_MS,
+      );
+      companion = sanitizeHostDiagnostics(hostDiag ?? {});
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      companion = {
+        connected: false,
+        error: sanitizeDiagnosticText(errMsg || nativeStatus.error || 'Failed to query native companion diagnostics'),
+        ...(typeof nativeStatus.protocol === 'number' ? { protocol: nativeStatus.protocol } : {}),
+        ...(nativeStatus.version ? { version: nativeStatus.version } : {}),
+        ...(nativeStatus.platform ? { platform: nativeStatus.platform } : {}),
+        ...(nativeStatus.ffmpeg ? { ffmpeg: redactHomePaths(nativeStatus.ffmpeg) } : {}),
+        ...(nativeStatus.ffprobe ? { ffprobe: redactHomePaths(nativeStatus.ffprobe) } : {}),
+        ...(nativeStatus.defaultOutputDir ? { defaultOutputDir: redactHomePaths(nativeStatus.defaultOutputDir) } : {}),
+        logs: [],
+      };
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    privacyNotice: DIAGNOSTIC_PRIVACY_NOTICE,
+    extension: {
+      version: extensionVersion,
+      manifestVersion,
+      platform: browserPlatform,
+    },
+    storage: {
+      healthy: rawStorage.healthy,
+      ...(storageWarning ? { warning: storageWarning } : {}),
+    },
+    companion,
+    tasks: {
+      counts,
+      ...(focusedTask ? { focusedTask } : {}),
+      recentFailures,
+    },
+  };
 }
