@@ -354,4 +354,31 @@ describe('TASK-P1-05: WCAG 2.1 AA Contrast Ratios & Focus Rings', () => {
     expect(popupCss).toMatch(/#btn-download-all\s*\{[^}]*white-space:\s*nowrap;/);
     expect(popupCss).toMatch(/\.btn-text-action\s*\{[^}]*white-space:\s*nowrap;/);
   });
+
+  it('verifies 320px reflow layout rules for diagnostics and companion setup in settings/style.css', () => {
+    const settingsCssPath = path.resolve(__dirname, '../src/settings/style.css');
+    const settingsCss = fs.readFileSync(settingsCssPath, 'utf8');
+
+    expect(settingsCss).toMatch(
+      /\.diagnostic-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/,
+    );
+    expect(settingsCss).toMatch(/\.diag-item\s*\{[^}]*min-width:\s*0;/);
+    expect(settingsCss).toMatch(
+      /\.diag-val,\s*#diag-extension-id\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;/,
+    );
+    expect(settingsCss).toMatch(/\.extension-id-row\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/);
+    expect(settingsCss).toMatch(
+      /\.companion-help-box pre\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.companion-help-box \.extension-id-row\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.companion-help-box \.extension-id-row pre\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/,
+    );
+    expect(settingsCss).toMatch(/\.companion-hint\s*\{[^}]*overflow-wrap:\s*anywhere;/);
+    expect(settingsCss).toMatch(
+      /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.diagnostic-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+    );
+  });
 });
