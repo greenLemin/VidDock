@@ -764,7 +764,7 @@ describe('Tier 1: Feature Coverage (Core Video Detection & Download)', () => {
 
       job.abort('cancel');
       await job.run();
-      job.cleanup();
+      await job.cleanup();
 
       expect(fs.existsSync(job.workDir)).toBe(false);
     });
