@@ -412,7 +412,11 @@ export class MediaSniffer {
                 const targetKey = dedupeKey(targetUrl);
                 const existing = await mediaStore.getTabMedia(tabId);
                 const master = existing.find(
-                  (item) => item.kind === 'hls' && dedupeKey(item.url) !== targetKey && this.isMasterHlsItem(item),
+                  (item) =>
+                    item.kind === 'hls' &&
+                    dedupeKey(item.url) !== targetKey &&
+                    this.isMasterHlsItem(item) &&
+                    this.getMasterHlsChildKeys(item).has(targetKey),
                 );
                 if (master) return;
               }
@@ -465,9 +469,12 @@ export class MediaSniffer {
       await mediaStore.addMediaItem(mediaItem);
 
       if (kind === 'hls' && isHlsMaster) {
-        const childUrls = [...described.qualities.map((q) => q.ref), ...described.audioTracks.map((a) => a.ref)].filter(
-          (ref): ref is string => Boolean(ref) && ref !== targetUrl && ref !== rawUrl,
-        );
+        const masterKeys = new Set([dedupeKey(targetUrl), dedupeKey(rawUrl)]);
+        const childUrls = [
+          ...described.qualities.map((q) => q.ref),
+          ...described.audioTracks.map((a) => a.ref),
+          ...described.subtitles.map((s) => s.url),
+        ].filter((ref): ref is string => Boolean(ref) && !masterKeys.has(dedupeKey(ref)));
         if (childUrls.length > 0) {
           await mediaStore.removeMediaByUrls(tabId, childUrls);
         }
@@ -483,8 +490,23 @@ export class MediaSniffer {
     if (/master(?:[._-][^/]*)?\.m3u8(\?|#|$)/i.test(item.url)) return true;
     return (
       item.qualities.some((q) => Boolean(q.ref) && q.ref !== item.url) ||
-      item.audioTracks.some((a) => Boolean(a.ref) && a.ref !== item.url)
+      item.audioTracks.some((a) => Boolean(a.ref) && a.ref !== item.url) ||
+      item.subtitles.some((s) => Boolean(s.url) && s.url !== item.url)
     );
+  }
+
+  private getMasterHlsChildKeys(item: MediaItem): Set<string> {
+    const masterKey = dedupeKey(item.url);
+    const childKeys = new Set<string>();
+    const addChildUrl = (url: string | undefined): void => {
+      if (!url) return;
+      const key = dedupeKey(url);
+      if (key && key !== masterKey) childKeys.add(key);
+    };
+    for (const quality of item.qualities ?? []) addChildUrl(quality.ref);
+    for (const audio of item.audioTracks ?? []) addChildUrl(audio.ref);
+    for (const subtitle of item.subtitles ?? []) addChildUrl(subtitle.url);
+    return childKeys;
   }
 
   private async fetchAndProcessMediasite(
