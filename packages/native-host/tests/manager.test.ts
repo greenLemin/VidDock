@@ -547,4 +547,61 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(abortSpy).toHaveBeenCalledWith('shutdown');
     expect(() => manager.submit(makeRequest('too_late'))).toThrow('shutting down');
   });
+
+  it('forceStart launches a queued job immediately even at maxSimultaneous and rejects during shutdown', async () => {
+    const resolvers = new Map<string, () => void>();
+    const startedOrder: string[] = [];
+
+    vi.spyOn(DownloadJob.prototype, 'run').mockImplementation(async function (this: DownloadJob) {
+      const id = this.req.taskId;
+      startedOrder.push(id);
+      this.info = { ...this.info, state: 'downloading', updatedAt: Date.now() };
+      await new Promise<void>((resolve) => {
+        resolvers.set(id, resolve);
+      });
+      this.info = { ...this.info, state: 'completed', updatedAt: Date.now() };
+    });
+
+    const manager = new TaskManager({
+      workRoot,
+      onUpdate: () => {},
+      shutdownGraceMs: 10,
+      shutdownAbortWaitMs: 10,
+    });
+    manager.setMaxSimultaneous(1);
+
+    manager.submit(makeRequest('job_active'));
+    manager.submit(makeRequest('job_queued_1'));
+    manager.submit(makeRequest('job_queued_2'));
+
+    expect(startedOrder).toEqual(['job_active']);
+    expect(manager.get('job_queued_1')?.state).toBe('queued');
+    expect(manager.get('job_queued_2')?.state).toBe('queued');
+
+    // Explicit forceStart bypasses maxSimultaneous for job_queued_1 only
+    const startedInfo = manager.forceStart('job_queued_1');
+    expect(startedInfo.state).toBe('downloading');
+    expect(startedOrder).toEqual(['job_active', 'job_queued_1']);
+    expect(manager.get('job_queued_2')?.state).toBe('queued');
+
+    // Calling forceStart on an already active job is idempotent
+    expect(manager.forceStart('job_queued_1').state).toBe('downloading');
+    expect(startedOrder).toEqual(['job_active', 'job_queued_1']);
+
+    // Unknown task throws
+    expect(() => manager.forceStart('does_not_exist')).toThrow('Unknown task');
+
+    // Completing job_active still keeps running.size === maxSimultaneous (1), so job_queued_2 waits
+    resolvers.get('job_active')?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(manager.get('job_active')?.state).toBe('completed');
+    expect(manager.get('job_queued_2')?.state).toBe('queued');
+
+    // Terminal job cannot be force-started
+    expect(() => manager.forceStart('job_active')).toThrow('cannot be force-started');
+
+    // Shutdown rejects forceStart
+    await manager.shutdown();
+    expect(() => manager.forceStart('job_queued_2')).toThrow('shutting down');
+  });
 });

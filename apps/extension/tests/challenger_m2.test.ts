@@ -557,6 +557,49 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       expect(coordinator.getTask('legacy-task-1')?.state).toBe('queued');
       expect(coordinator.getTask('legacy-task-1')?.request).toBeDefined();
       expect(mockClient.sentRequests.some((r) => r.type === 'download.start')).toBe(true);
+      expect(mockClient.sentRequests.some((r) => r.type === 'download.forceStart')).toBe(true);
+    });
+
+    it('sends download.forceStart for already queued native tasks and falls back on unknown task', async () => {
+      const mockClient = new MockNativeClient();
+      const coordinator = new TaskCoordinator(
+        mockClient as unknown as import('../src/background/native_client.ts').NativeClient,
+      );
+      await coordinator.init();
+
+      const item = createTestMediaItem({
+        id: 'item-force-start-queued',
+        tabId: 1,
+        url: 'https://example.com/queued.m3u8',
+        pageUrl: 'https://example.com/watch',
+        kind: 'hls',
+        title: 'Queued Native Video',
+        qualities: [{ id: 'q', label: '1080p', ref: 'https://example.com/queued.m3u8' }],
+      });
+      await mediaStore.addMediaItem(item);
+
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
+      mockClient.sentRequests = [];
+
+      // Already queued on host: sends download.forceStart directly without re-submitting download.start
+      await coordinator.handleTaskAction(taskId, 'force-start');
+      expect(mockClient.sentRequests.map((r) => r.type)).toEqual(['download.forceStart']);
+
+      // If host forgot the task (Unknown task), falls back to download.start + download.forceStart
+      mockClient.sentRequests = [];
+      let firstForceStart = true;
+      const origSend = mockClient.sendRequest.bind(mockClient);
+      vi.spyOn(mockClient, 'sendRequest').mockImplementation(async (req) => {
+        if (req.type === 'download.forceStart' && firstForceStart) {
+          firstForceStart = false;
+          throw new Error(`Unknown task ${taskId}`);
+        }
+        return origSend(req);
+      });
+
+      await coordinator.handleTaskAction(taskId, 'force-start');
+      expect(mockClient.sentRequests.some((r) => r.type === 'download.start')).toBe(true);
+      expect(mockClient.sentRequests.some((r) => r.type === 'download.forceStart')).toBe(true);
     });
 
     it('reconstructs request and retries legacy failed task on retry action', async () => {
