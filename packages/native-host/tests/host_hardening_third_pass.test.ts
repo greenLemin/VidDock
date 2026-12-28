@@ -6,7 +6,7 @@
  *
  * Run: npx vitest run packages/native-host/tests/host_hardening_third_pass.test.ts
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -168,7 +168,11 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+const HAS_FFMPEG =
+  spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0 &&
+  spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!HAS_FFMPEG)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
   let fixture: EncryptedHlsFixture;
   beforeAll(() => {
     fixture = createEncryptedFmp4Fixture();
