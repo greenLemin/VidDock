@@ -219,7 +219,45 @@ body {
 .media-top-left {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.badge-download-status {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.badge-downloaded {
+  color: var(--status-green);
+  background: var(--status-green-bg);
+  border-color: rgba(22, 101, 52, 0.25);
+}
+
+.badge-in-progress {
+  color: var(--text-accent);
+  background: var(--accent-subtle);
+  border-color: rgba(0, 113, 227, 0.25);
+}
+
+.media-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.media-card-actions > button {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .media-select-checkbox {

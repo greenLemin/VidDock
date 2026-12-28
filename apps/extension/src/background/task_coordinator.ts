@@ -17,6 +17,7 @@ import {
   applyFilenameTemplate,
   canTransition,
   emptyProgress,
+  findMatchingDownloadTask,
   isActive,
   isHttpUrl,
   isTerminal,
@@ -500,11 +501,28 @@ export class TaskCoordinator {
     return { ...this.settings };
   }
 
-  async startDownload(params: StartDownloadParams): Promise<{ taskId: string }> {
+  async startDownload(params: StartDownloadParams): Promise<{ taskId: string; duplicate?: boolean }> {
     await this.init();
     const item = await mediaStore.getItemById(params.itemId);
     if (!item) {
       throw new Error(`Media item ${params.itemId} not found`);
+    }
+
+    let groupItems: MediaItem[] = [];
+    if (item.groupId) {
+      const tabMedia = await mediaStore.getTabMedia(item.tabId);
+      groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
+    }
+
+    if (!params.allowDuplicate) {
+      const candidateUrls = groupItems.length > 1 ? groupItems.map((m) => m.url) : [item.url];
+      const isLive = Boolean(item.isLive || groupItems.some((m) => m.isLive));
+      const existingTask = findMatchingDownloadTask(candidateUrls, Array.from(this.tasks.values()), {
+        includeCompleted: !isLive,
+      });
+      if (existingTask) {
+        return { taskId: existingTask.id, duplicate: true };
+      }
     }
 
     const audioOnly =
@@ -517,30 +535,25 @@ export class TaskCoordinator {
 
     const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
 
-    if (item.groupId) {
-      const tabMedia = await mediaStore.getTabMedia(item.tabId);
-      const groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
-
-      if (groupItems.length > 1) {
-        if (layout === 'separate') {
-          let firstTaskId = '';
-          for (const feedItem of groupItems) {
-            const { taskId } = await this.startSingleStreamDownload(
-              feedItem,
-              {
-                ...params,
-                itemId: feedItem.id,
-                qualityId: feedItem.id === item.id ? params.qualityId : undefined,
-                layout: 'separate',
-              },
-              'separate',
-            );
-            if (!firstTaskId) firstTaskId = taskId;
-          }
-          return { taskId: firstTaskId };
-        } else {
-          return this.startBundledMediasiteDownload(item, groupItems, params, layout);
+    if (item.groupId && groupItems.length > 1) {
+      if (layout === 'separate') {
+        let firstTaskId = '';
+        for (const feedItem of groupItems) {
+          const { taskId } = await this.startSingleStreamDownload(
+            feedItem,
+            {
+              ...params,
+              itemId: feedItem.id,
+              qualityId: feedItem.id === item.id ? params.qualityId : undefined,
+              layout: 'separate',
+            },
+            'separate',
+          );
+          if (!firstTaskId) firstTaskId = taskId;
         }
+        return { taskId: firstTaskId };
+      } else {
+        return this.startBundledMediasiteDownload(item, groupItems, params, layout);
       }
     }
 

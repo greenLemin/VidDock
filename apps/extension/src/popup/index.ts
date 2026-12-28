@@ -10,7 +10,7 @@ import type {
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { findMatchingDownloadTask, isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -196,6 +196,7 @@ export class PopupController {
   private selectedLiveDurations = new Map<string, number>();
   private selectedItemIds = new Set<string>();
   private unselectedItemIds = new Set<string>();
+  private manuallySelectedItemIds = new Set<string>();
   private allDeselected = false;
   private isDownloadingAll = false;
   private uiPort: chrome.runtime.Port | null = null;
@@ -806,10 +807,12 @@ export class PopupController {
       this.unselectedItemIds.clear();
       for (const id of downloadableIds) {
         this.selectedItemIds.add(id);
+        this.manuallySelectedItemIds.add(id);
       }
     } else {
       this.allDeselected = true;
       this.selectedItemIds.clear();
+      this.manuallySelectedItemIds.clear();
       for (const id of downloadableIds) {
         this.unselectedItemIds.add(id);
       }
@@ -819,6 +822,119 @@ export class PopupController {
       cb.checked = selectAll;
     });
     this.updateBatchSelectionUI();
+  }
+
+  private findMatchingTaskForItem(item: MediaItem): DownloadTask | undefined {
+    return findMatchingDownloadTask(item.url, this.state?.tasks ?? [], {
+      includeCompleted: !item.isLive,
+    });
+  }
+
+  private findMatchingTaskForGroup(items: MediaItem[]): DownloadTask | undefined {
+    const isLive = items.some((i) => i.isLive);
+    return findMatchingDownloadTask(
+      items.map((i) => i.url),
+      this.state?.tasks ?? [],
+      { includeCompleted: !isLive },
+    );
+  }
+
+  private canRevealTask(task: DownloadTask): boolean {
+    return (
+      task.state === 'completed' &&
+      (Boolean(task.outputPath) || (typeof task.chromeDownloadId === 'number' && task.chromeDownloadId > 0))
+    );
+  }
+
+  private getMatchedDownloadableIds(): Set<string> {
+    const matched = new Set<string>();
+    if (!this.state?.items) return matched;
+    const mediasiteGroups = new Map<string, MediaItem[]>();
+    for (const item of this.state.items) {
+      if (item.source === 'mediasite' && item.groupId) {
+        const group = mediasiteGroups.get(item.groupId) || [];
+        group.push(item);
+        mediasiteGroups.set(item.groupId, group);
+      } else if (!item.unsupportedReason && !this.itemNeedsCompanion(item) && this.findMatchingTaskForItem(item)) {
+        matched.add(item.id);
+      }
+    }
+    for (const [groupId, groupItems] of mediasiteGroups.entries()) {
+      if (
+        !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i)) &&
+        this.findMatchingTaskForGroup(groupItems)
+      ) {
+        matched.add(groupId);
+      }
+    }
+    return matched;
+  }
+
+  private createDownloadStatusBadge(task: DownloadTask): HTMLElement {
+    const statusBadge = document.createElement('span');
+    if (task.state === 'completed') {
+      statusBadge.className = 'badge-download-status badge-downloaded';
+      statusBadge.textContent = 'Downloaded';
+    } else {
+      statusBadge.className = 'badge-download-status badge-in-progress';
+      statusBadge.textContent = 'In Progress';
+    }
+    return statusBadge;
+  }
+
+  private createMatchedTaskActions(
+    task: DownloadTask,
+    labelTitle: string,
+    focusItemId: string,
+    onDownloadAgain: () => Promise<void>,
+  ): HTMLElement {
+    if (task.state !== 'completed') {
+      const btnInProgress = document.createElement('button');
+      btnInProgress.type = 'button';
+      btnInProgress.className = 'btn-secondary btn-in-progress';
+      btnInProgress.style.width = '100%';
+      btnInProgress.disabled = true;
+      btnInProgress.textContent = 'In Progress';
+      btnInProgress.setAttribute('aria-label', `Download in progress: ${labelTitle}`);
+      btnInProgress.setAttribute(FOCUS_KEY_ATTR, 'download');
+      btnInProgress.setAttribute(FOCUS_ITEM_ATTR, focusItemId);
+      return btnInProgress;
+    }
+
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'media-card-actions';
+
+    if (this.canRevealTask(task)) {
+      const btnReveal = document.createElement('button');
+      btnReveal.type = 'button';
+      btnReveal.className = 'btn-secondary btn-reveal-file';
+      btnReveal.textContent = 'Reveal';
+      btnReveal.setAttribute('aria-label', `Reveal downloaded file for ${labelTitle}`);
+      btnReveal.setAttribute(FOCUS_KEY_ATTR, 'reveal');
+      btnReveal.setAttribute(FOCUS_ITEM_ATTR, focusItemId);
+      btnReveal.addEventListener('click', async () => {
+        await chrome.runtime.sendMessage({
+          type: 'taskAction',
+          taskId: task.id,
+          action: 'reveal',
+        });
+      });
+      actionsRow.appendChild(btnReveal);
+    }
+
+    const btnDownloadAgain = document.createElement('button');
+    btnDownloadAgain.type = 'button';
+    btnDownloadAgain.className = 'btn-primary btn-download-again';
+    btnDownloadAgain.textContent = 'Download Again';
+    btnDownloadAgain.setAttribute('aria-label', `Download again: ${labelTitle}`);
+    btnDownloadAgain.setAttribute(FOCUS_KEY_ATTR, 'download');
+    btnDownloadAgain.setAttribute(FOCUS_ITEM_ATTR, focusItemId);
+    btnDownloadAgain.addEventListener('click', async () => {
+      await onDownloadAgain();
+    });
+    actionsRow.appendChild(btnDownloadAgain);
+
+    return actionsRow;
   }
 
   itemNeedsCompanion(item: MediaItem): boolean {
@@ -908,9 +1024,16 @@ export class PopupController {
       dualStreamLayout: settings?.dualStreamLayout,
       directViaChrome: settings?.directViaChrome,
       nativeConnected: this.state.native?.connected,
-      activeLiveTaskIds: (this.state.tasks || [])
-        .filter((task) => task.isLive && isActive(task.state))
-        .map((task) => task.id),
+      taskStates: (this.state.tasks || [])
+        .filter((task) => task.state !== 'failed' && task.state !== 'cancelled')
+        .map((task) => ({
+          id: task.id,
+          bucket: task.state === 'completed' ? 'completed' : isActive(task.state) ? 'active' : 'pending',
+          isLive: Boolean(task.isLive),
+          sourceUrl: task.sourceUrl,
+          trackUrls: task.request?.tracks?.map((track) => track.url),
+          canReveal: this.canRevealTask(task),
+        })),
     };
     try {
       return JSON.stringify(payload);
@@ -1025,8 +1148,12 @@ export class PopupController {
     const showSelection = totalCards > 1;
 
     const downloadableIds = this.getDownloadableIds();
+    const matchedDownloadableIds = this.getMatchedDownloadableIds();
     for (const id of downloadableIds) {
       if (this.allDeselected) {
+        this.unselectedItemIds.add(id);
+      } else if (matchedDownloadableIds.has(id) && !this.manuallySelectedItemIds.has(id)) {
+        this.selectedItemIds.delete(id);
         this.unselectedItemIds.add(id);
       } else if (!this.unselectedItemIds.has(id)) {
         this.selectedItemIds.add(id);
@@ -1035,6 +1162,11 @@ export class PopupController {
     for (const id of Array.from(this.selectedItemIds)) {
       if (!downloadableIds.includes(id)) {
         this.selectedItemIds.delete(id);
+      }
+    }
+    for (const id of Array.from(this.manuallySelectedItemIds)) {
+      if (!downloadableIds.includes(id)) {
+        this.manuallySelectedItemIds.delete(id);
       }
     }
 
@@ -1133,10 +1265,12 @@ export class PopupController {
         if (checkbox.checked) {
           this.unselectedItemIds.delete(item.id);
           this.selectedItemIds.add(item.id);
+          this.manuallySelectedItemIds.add(item.id);
           this.allDeselected = false;
         } else {
           this.unselectedItemIds.add(item.id);
           this.selectedItemIds.delete(item.id);
+          this.manuallySelectedItemIds.delete(item.id);
           if (this.selectedItemIds.size === 0) {
             this.allDeselected = true;
           }
@@ -1145,6 +1279,8 @@ export class PopupController {
       });
       topLeft.appendChild(checkbox);
     }
+
+    const matchedTask = this.findMatchingTaskForItem(item);
 
     const badge = document.createElement('span');
     badge.className = `badge-stream badge-${item.kind === 'hls' ? 'hls' : item.kind === 'dash' ? 'dash' : item.source === 'mediasite' ? 'mediasite' : 'direct'}`;
@@ -1156,6 +1292,9 @@ export class PopupController {
       liveBadge.className = 'badge-live';
       liveBadge.innerHTML = `<span class="live-dot"></span>LIVE`;
       topLeft.appendChild(liveBadge);
+    }
+    if (matchedTask) {
+      topLeft.appendChild(this.createDownloadStatusBadge(matchedTask));
     }
     topRow.appendChild(topLeft);
 
@@ -1463,12 +1602,7 @@ export class PopupController {
     }
 
     // Active Live Task: Render Stop & Save button
-    const activeLiveTask = item.isLive
-      ? this.state?.tasks.find(
-          (t) =>
-            (t.sourceUrl === item.url || t.request?.tracks?.some((tr) => tr.url === item.url)) && isActive(t.state),
-        )
-      : undefined;
+    const activeLiveTask = item.isLive && matchedTask && isActive(matchedTask.state) ? matchedTask : undefined;
 
     if (activeLiveTask) {
       const btnStop = document.createElement('button');
@@ -1496,12 +1630,25 @@ export class PopupController {
     }
 
     // Download / Record Button
+    const needsCompanion = this.itemNeedsCompanion(item);
+
+    if (!item.unsupportedReason && !needsCompanion && matchedTask) {
+      card.appendChild(
+        this.createMatchedTaskActions(matchedTask, item.title, item.id, async () => {
+          await this.downloadMediaItem(item, card, { allowDuplicate: true });
+          this.scheduleTimer(() => {
+            void this.refreshState();
+          }, 500);
+        }),
+      );
+      return card;
+    }
+
     const btnDownload = document.createElement('button');
     btnDownload.type = 'button';
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const needsCompanion = this.itemNeedsCompanion(item);
     if (item.unsupportedReason) {
       btnDownload.disabled = true;
       btnDownload.style.opacity = '0.6';
@@ -1566,10 +1713,12 @@ export class PopupController {
         if (checkbox.checked) {
           this.unselectedItemIds.delete(groupId);
           this.selectedItemIds.add(groupId);
+          this.manuallySelectedItemIds.add(groupId);
           this.allDeselected = false;
         } else {
           this.unselectedItemIds.add(groupId);
           this.selectedItemIds.delete(groupId);
+          this.manuallySelectedItemIds.delete(groupId);
           if (this.selectedItemIds.size === 0) {
             this.allDeselected = true;
           }
@@ -1579,10 +1728,15 @@ export class PopupController {
       topLeft.appendChild(checkbox);
     }
 
+    const matchedTask = this.findMatchingTaskForGroup(items);
+
     const badge = document.createElement('span');
     badge.className = 'badge-stream badge-mediasite';
     badge.textContent = 'Mediasite';
     topLeft.appendChild(badge);
+    if (matchedTask) {
+      topLeft.appendChild(this.createDownloadStatusBadge(matchedTask));
+    }
     topRow.appendChild(topLeft);
 
     const maxDuration = Math.max(...items.map((i) => i.durationSec || 0));
@@ -1795,13 +1949,26 @@ export class PopupController {
     card.appendChild(layoutGroup);
 
     // Download Button
+    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
+    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
+
+    if (!unsupported && !needsCompanion && matchedTask) {
+      card.appendChild(
+        this.createMatchedTaskActions(matchedTask, titleText, groupId, async () => {
+          await this.downloadMediasiteGroup(groupId, items, card, { allowDuplicate: true });
+          this.scheduleTimer(() => {
+            void this.refreshState();
+          }, 500);
+        }),
+      );
+      return card;
+    }
+
     const btnDownload = document.createElement('button');
     btnDownload.type = 'button';
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
-    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
     if (unsupported) {
       btnDownload.disabled = true;
       btnDownload.style.opacity = '0.6';
@@ -2036,7 +2203,10 @@ export class PopupController {
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
-          const result = await this.downloadMediasiteGroup(groupId, groupItems);
+          const matchedTask = this.findMatchingTaskForGroup(groupItems);
+          const result = await this.downloadMediasiteGroup(groupId, groupItems, undefined, {
+            allowDuplicate: matchedTask?.state === 'completed',
+          });
           if (result.ok) queuedCount += 1;
           else failedCount += 1;
         }
@@ -2044,7 +2214,10 @@ export class PopupController {
 
       for (const item of otherItems) {
         if (targetIds.includes(item.id) && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
-          const result = await this.downloadMediaItem(item);
+          const matchedTask = this.findMatchingTaskForItem(item);
+          const result = await this.downloadMediaItem(item, undefined, {
+            allowDuplicate: matchedTask?.state === 'completed',
+          });
           if (result.ok) queuedCount += 1;
           else failedCount += 1;
         }
@@ -2074,7 +2247,11 @@ export class PopupController {
     }
   }
 
-  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<{ ok: boolean; error?: string }> {
+  private async downloadMediaItem(
+    item: MediaItem,
+    card?: HTMLElement,
+    options: { allowDuplicate?: boolean } = {},
+  ): Promise<{ ok: boolean; error?: string }> {
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
@@ -2127,6 +2304,7 @@ export class PopupController {
       layout: chosenLayout,
       liveMode,
       liveDurationSeconds,
+      ...(options.allowDuplicate ? { allowDuplicate: true } : {}),
     };
     if (subtitleIds !== undefined) {
       params.subtitleIds = subtitleIds;
@@ -2136,13 +2314,17 @@ export class PopupController {
     }
 
     try {
-      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string }>>({
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string; duplicate?: boolean }>>({
         type: 'startDownload',
         params,
       });
       if (res && res.ok) {
         if (btnDownload) {
-          btnDownload.textContent = item.isLive ? 'Recording Live Stream...' : 'Queued in VidDock';
+          btnDownload.textContent = res.data?.duplicate
+            ? 'Already Downloaded'
+            : item.isLive
+              ? 'Recording Live Stream...'
+              : 'Queued in VidDock';
         }
         if (item.isLive && res.data?.taskId && targetCard) {
           const liveTaskId = res.data.taskId;
@@ -2194,6 +2376,7 @@ export class PopupController {
     presentationId: string,
     items: MediaItem[],
     card?: HTMLElement,
+    options: { allowDuplicate?: boolean } = {},
   ): Promise<{ ok: boolean; error?: string }> {
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
     const targetCard =
@@ -2252,15 +2435,16 @@ export class PopupController {
       layout: chosenLayout,
       ...(chosenMediasiteSub ? { selectedSubtitles: chosenMediasiteSub } : {}),
       ...(mediasiteSubtitleIds !== undefined ? { subtitleIds: mediasiteSubtitleIds } : {}),
+      ...(options.allowDuplicate ? { allowDuplicate: true } : {}),
     };
 
     try {
-      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string }>>({
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string; duplicate?: boolean }>>({
         type: 'startDownload',
         params,
       });
       if (res && res.ok) {
-        if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
+        if (btnDownload) btnDownload.textContent = res.data?.duplicate ? 'Already Downloaded' : 'Queued in VidDock';
         return { ok: true };
       } else {
         const errorMessage = res?.error || 'Error starting download';

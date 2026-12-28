@@ -1,4 +1,6 @@
 /** URL helpers and stream classification. */
+import { isActive } from './state.ts';
+import type { DownloadTask } from './types.ts';
 
 export type UrlClass =
   | { type: 'hls' }
@@ -240,6 +242,81 @@ export function dedupeKey(url: string): string {
     .sort(([a, av], [b, bv]) => a.localeCompare(b) || (av < bv ? -1 : av > bv ? 1 : 0));
   const qs = params.map(([k, v]) => `${k}=${v}`).join('&');
   return `${u.protocol}//${u.host.toLowerCase()}${u.pathname}${qs ? `?${qs}` : ''}`;
+}
+
+export interface FindMatchingDownloadTaskOptions {
+  /** Include completed tasks when no in-flight task matches (default: true). */
+  includeCompleted?: boolean;
+}
+
+/**
+ * Find the most relevant download task matching one or more detected media URLs.
+ *
+ * URLs are normalized with `dedupeKey` so volatile auth/signature parameters (including ones
+ * redacted from persisted terminal history) still match. In-flight tasks (active, queued, paused)
+ * take priority over completed tasks; failed and cancelled records are ignored.
+ */
+export function findMatchingDownloadTask(
+  urls: string | readonly string[],
+  tasks: readonly DownloadTask[],
+  options: FindMatchingDownloadTaskOptions = {},
+): DownloadTask | undefined {
+  const includeCompleted = options.includeCompleted ?? true;
+  const inputUrls = typeof urls === 'string' ? [urls] : urls;
+  const targetKeys = new Set<string>();
+  for (const raw of inputUrls) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    targetKeys.add(dedupeKey(trimmed));
+  }
+  if (targetKeys.size === 0 || tasks.length === 0) return undefined;
+
+  const matchesTask = (task: DownloadTask): boolean => {
+    if (task.sourceUrl && targetKeys.has(dedupeKey(task.sourceUrl))) {
+      return true;
+    }
+    const tracks = task.request?.tracks;
+    if (tracks) {
+      for (const track of tracks) {
+        if (track.url && targetKeys.has(dedupeKey(track.url))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const taskTimestamp = (task: DownloadTask): number => task.updatedAt || task.createdAt || 0;
+
+  let bestInFlight: DownloadTask | undefined;
+  let bestInFlightPriority = -1;
+  let bestCompleted: DownloadTask | undefined;
+
+  for (const task of tasks) {
+    if (task.state === 'failed' || task.state === 'cancelled') continue;
+    if (!matchesTask(task)) continue;
+
+    if (task.state === 'completed') {
+      if (!includeCompleted) continue;
+      if (!bestCompleted || taskTimestamp(task) > taskTimestamp(bestCompleted)) {
+        bestCompleted = task;
+      }
+      continue;
+    }
+
+    // In-flight: active (preparing/downloading/processing/verifying), queued, or paused.
+    const priority = isActive(task.state) ? 2 : 1;
+    if (
+      !bestInFlight ||
+      priority > bestInFlightPriority ||
+      (priority === bestInFlightPriority && taskTimestamp(task) > taskTimestamp(bestInFlight))
+    ) {
+      bestInFlight = task;
+      bestInFlightPriority = priority;
+    }
+  }
+
+  return bestInFlight ?? bestCompleted;
 }
 
 /**

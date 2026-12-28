@@ -824,8 +824,8 @@ describe('Background core hardening', () => {
       );
 
       await coordinator.startDownload({ itemId: 'subs_single', subtitleIds: [] });
-      await coordinator.startDownload({ itemId: 'subs_single', subtitleIds: ['s2'] });
-      await coordinator.startDownload({ itemId: 'subs_single' });
+      await coordinator.startDownload({ itemId: 'subs_single', subtitleIds: ['s2'], allowDuplicate: true });
+      await coordinator.startDownload({ itemId: 'subs_single', allowDuplicate: true });
 
       const requests = client.startRequests();
       expect(requests[0]?.subtitles).toEqual([]);
@@ -1493,6 +1493,133 @@ describe('Background core hardening', () => {
       await coordinator.handleTaskAction(taskId, 'stop');
       expect(client.requests.map((request) => request.type)).toEqual(['download.cancel']);
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
+    });
+  });
+
+  describe('Duplicate download guard in startDownload', () => {
+    it('returns existing taskId with duplicate: true for in-flight and completed items, including signed URLs', async () => {
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'dup_vod_1',
+          kind: 'hls',
+          url: 'https://media.example.com/course/lec1.m3u8?token=abc123&expires=1999999999',
+        }),
+      );
+
+      const first = await coordinator.startDownload({ itemId: 'dup_vod_1' });
+      expect(first.duplicate).toBeUndefined();
+      expect(client.startRequests()).toHaveLength(1);
+
+      // In-flight duplicate returns existing task without starting a second download.
+      const second = await coordinator.startDownload({ itemId: 'dup_vod_1' });
+      expect(second).toEqual({ taskId: first.taskId, duplicate: true });
+      expect(client.startRequests()).toHaveLength(1);
+
+      // Complete the task (simulating redacted persisted URL) and detect a newly signed URL for the same media.
+      const task = coordinator.getTask(first.taskId)!;
+      task.state = 'completed';
+      task.sourceUrl = 'https://media.example.com/course/lec1.m3u8';
+      task.outputPath = '/tmp/lec1.mp4';
+
+      await mediaStore.clearTabMedia(1);
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'dup_vod_signed',
+          kind: 'hls',
+          url: 'https://media.example.com/course/lec1.m3u8?token=fresh999&sig=deadbeef',
+        }),
+      );
+
+      const third = await coordinator.startDownload({ itemId: 'dup_vod_signed' });
+      expect(third).toEqual({ taskId: first.taskId, duplicate: true });
+      expect(client.startRequests()).toHaveLength(1);
+
+      // Explicit allowDuplicate: true creates a new task.
+      const fourth = await coordinator.startDownload({ itemId: 'dup_vod_signed', allowDuplicate: true });
+      expect(fourth.duplicate).toBeUndefined();
+      expect(fourth.taskId).not.toBe(first.taskId);
+      expect(client.startRequests()).toHaveLength(2);
+    });
+
+    it('guards Mediasite group downloads across all group feed URLs', async () => {
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const groupId = 'ms_dup_group';
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'ms_cam',
+          kind: 'hls',
+          source: 'mediasite',
+          groupId,
+          url: 'https://mediasite.example.edu/cam.m3u8?token=a',
+          trackLabel: 'Camera',
+        }),
+      );
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'ms_slides',
+          kind: 'hls',
+          source: 'mediasite',
+          groupId,
+          url: 'https://mediasite.example.edu/slides.m3u8?token=b',
+          trackLabel: 'Slides',
+        }),
+      );
+
+      const first = await coordinator.startDownload({ itemId: 'ms_cam', layout: 'side-by-side' });
+      expect(first.duplicate).toBeUndefined();
+      expect(client.startRequests()).toHaveLength(1);
+
+      // Starting via the secondary feed item still detects the matching bundled task.
+      const duplicate = await coordinator.startDownload({ itemId: 'ms_slides', layout: 'separate' });
+      expect(duplicate).toEqual({ taskId: first.taskId, duplicate: true });
+      expect(client.startRequests()).toHaveLength(1);
+    });
+
+    it('allows retries after failed/cancelled tasks and allows new recordings of completed live streams', async () => {
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'failed_vod',
+          kind: 'hls',
+          url: 'https://media.example.com/retryable.m3u8',
+        }),
+      );
+      const firstVod = await coordinator.startDownload({ itemId: 'failed_vod' });
+      coordinator.getTask(firstVod.taskId)!.state = 'failed';
+
+      const secondVod = await coordinator.startDownload({ itemId: 'failed_vod' });
+      expect(secondVod.duplicate).toBeUndefined();
+      expect(secondVod.taskId).not.toBe(firstVod.taskId);
+
+      // Live stream: blocked while active, allowed once completed.
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'live_dup',
+          kind: 'hls',
+          url: 'https://live.example.com/channel.m3u8',
+          isLive: true,
+        }),
+      );
+      const firstLive = await coordinator.startDownload({ itemId: 'live_dup' });
+      coordinator.getTask(firstLive.taskId)!.state = 'downloading';
+
+      const blockedLive = await coordinator.startDownload({ itemId: 'live_dup' });
+      expect(blockedLive).toEqual({ taskId: firstLive.taskId, duplicate: true });
+
+      coordinator.getTask(firstLive.taskId)!.state = 'completed';
+      const newLive = await coordinator.startDownload({ itemId: 'live_dup' });
+      expect(newLive.duplicate).toBeUndefined();
+      expect(newLive.taskId).not.toBe(firstLive.taskId);
     });
   });
 });

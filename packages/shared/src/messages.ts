@@ -25,6 +25,8 @@ export interface StartDownloadParams {
   layout?: DualStreamLayout;
   liveMode?: LiveMode;
   liveDurationSeconds?: number;
+  /** Explicitly allow starting a new task even when a matching task exists in history. */
+  allowDuplicate?: boolean;
 }
 
 /** Terminal task states that history-clear requests may target individually. */

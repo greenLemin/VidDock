@@ -21,11 +21,14 @@ import {
   classifyUrl,
   extFromMime,
   dedupeKey,
+  findMatchingDownloadTask,
   routeKey,
   redactUrl,
   isSafeHeaderValue,
   isPrivateOrLocalHostname,
 } from '../src/url.ts';
+import type { DownloadTask } from '../src/types.ts';
+import { emptyProgress } from '../src/state.ts';
 
 describe('HLS parser (packages/shared/src/hls.ts)', () => {
   it('parseAttributes parses various attributes', () => {
@@ -789,5 +792,95 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
       (_v, i) => chunkRep(i),
     ).join('')}</AdaptationSet></Period></MPD>`;
     expect(() => parseMpd(tooManySegments, 'https://example.com/manifest.mpd')).toThrow(/total segments/);
+  });
+});
+
+describe('findMatchingDownloadTask (packages/shared/src/url.ts)', () => {
+  function makeTask(partial: Partial<DownloadTask> & { id: string; sourceUrl: string }): DownloadTask {
+    return {
+      engine: 'native',
+      kind: 'hls',
+      title: 'Test Video',
+      pageUrl: 'https://example.com/watch',
+      state: 'completed',
+      progress: emptyProgress(),
+      createdAt: 1000,
+      updatedAt: 1000,
+      ...partial,
+    };
+  }
+
+  it('matches normalized URLs across volatile signed query parameters and redacted storage URLs', () => {
+    const completed = makeTask({
+      id: 'task_redacted',
+      sourceUrl: 'https://cdn.example.com/video/master.m3u8?quality=1080',
+      state: 'completed',
+      updatedAt: 2000,
+    });
+
+    const match = findMatchingDownloadTask(
+      'https://cdn.example.com/video/master.m3u8?quality=1080&token=secret123&expires=1999999999&sig=abcdef',
+      [completed],
+    );
+    expect(match?.id).toBe('task_redacted');
+  });
+
+  it('matches against task.request.tracks URLs for bundled multi-track tasks', () => {
+    const bundled = makeTask({
+      id: 'task_bundled',
+      sourceUrl: 'https://mediasite.example.edu/camera/master.m3u8',
+      state: 'completed',
+      request: {
+        taskId: 'task_bundled',
+        title: 'Lecture',
+        fileName: 'Lecture',
+        container: 'auto',
+        tracks: [
+          { type: 'hls', url: 'https://mediasite.example.edu/camera/master.m3u8' },
+          { type: 'hls', url: 'https://mediasite.example.edu/slides/master.m3u8' },
+        ],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 1000 },
+      },
+    });
+
+    const match = findMatchingDownloadTask(['https://mediasite.example.edu/slides/master.m3u8?token=fresh'], [bundled]);
+    expect(match?.id).toBe('task_bundled');
+  });
+
+  it('prioritizes active, queued, and paused tasks over completed, and returns newest completed otherwise', () => {
+    const url = 'https://cdn.example.com/lecture.mp4';
+    const failed = makeTask({ id: 't_failed', sourceUrl: url, state: 'failed', updatedAt: 9000 });
+    const cancelled = makeTask({ id: 't_cancelled', sourceUrl: url, state: 'cancelled', updatedAt: 8000 });
+    const olderDone = makeTask({ id: 't_done_old', sourceUrl: url, state: 'completed', updatedAt: 2000 });
+    const newerDone = makeTask({ id: 't_done_new', sourceUrl: url, state: 'completed', updatedAt: 5000 });
+    const queued = makeTask({ id: 't_queued', sourceUrl: url, state: 'queued', updatedAt: 3000 });
+    const paused = makeTask({ id: 't_paused', sourceUrl: url, state: 'paused', updatedAt: 4000 });
+    const active = makeTask({ id: 't_active', sourceUrl: url, state: 'downloading', updatedAt: 3500 });
+
+    // Ignores failed and cancelled
+    expect(findMatchingDownloadTask(url, [failed, cancelled])).toBeUndefined();
+
+    // Newest completed when no in-flight task exists
+    expect(findMatchingDownloadTask(url, [olderDone, failed, newerDone, cancelled])?.id).toBe('t_done_new');
+
+    // Queued/paused beats completed
+    expect(findMatchingDownloadTask(url, [newerDone, queued, paused])?.id).toBe('t_paused');
+
+    // Active beats queued/paused/completed
+    expect(findMatchingDownloadTask(url, [newerDone, queued, paused, active])?.id).toBe('t_active');
+  });
+
+  it('respects includeCompleted: false for live streams', () => {
+    const url = 'https://live.example.com/stream.m3u8';
+    const completedLive = makeTask({ id: 't_live_done', sourceUrl: url, state: 'completed', isLive: true });
+    const activeLive = makeTask({ id: 't_live_active', sourceUrl: url, state: 'downloading', isLive: true });
+
+    expect(findMatchingDownloadTask(url, [completedLive], { includeCompleted: false })).toBeUndefined();
+    expect(findMatchingDownloadTask(url, [completedLive, activeLive], { includeCompleted: false })?.id).toBe(
+      't_live_active',
+    );
   });
 });
