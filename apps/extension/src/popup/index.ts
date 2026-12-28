@@ -10,7 +10,7 @@ import type {
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { groupMediaItems, isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -833,14 +833,10 @@ export class PopupController {
 
   getDownloadableIds(): string[] {
     if (!this.state?.items) return [];
+    const { mediasiteGroups, otherItems } = groupMediaItems(this.state.items);
     const ids: string[] = [];
-    const mediasiteGroups = new Map<string, MediaItem[]>();
-    for (const item of this.state.items) {
-      if (item.source === 'mediasite' && item.groupId) {
-        const g = mediasiteGroups.get(item.groupId) || [];
-        g.push(item);
-        mediasiteGroups.set(item.groupId, g);
-      } else if (!item.unsupportedReason && !this.itemNeedsCompanion(item)) {
+    for (const item of otherItems) {
+      if (!item.unsupportedReason && !this.itemNeedsCompanion(item)) {
         ids.push(item.id);
       }
     }
@@ -1003,18 +999,7 @@ export class PopupController {
     mediaList.innerHTML = '';
 
     // Group Mediasite items with groupId into a unified presentation card
-    const mediasiteGroups = new Map<string, MediaItem[]>();
-    const otherItems: MediaItem[] = [];
-
-    for (const item of items) {
-      if (item.source === 'mediasite' && item.groupId) {
-        const group = mediasiteGroups.get(item.groupId) || [];
-        group.push(item);
-        mediasiteGroups.set(item.groupId, group);
-      } else {
-        otherItems.push(item);
-      }
-    }
+    const { mediasiteGroups, otherItems } = groupMediaItems(items);
 
     const totalCards = mediasiteGroups.size + otherItems.length;
     if (countBadge) {
@@ -1319,53 +1304,6 @@ export class PopupController {
     }
     card.appendChild(controlsRow);
 
-    // Mediasite Layout Selector if applicable
-    if (item.source === 'mediasite' || item.groupId) {
-      const layoutGroup = document.createElement('div');
-      layoutGroup.className = 'mediasite-layout-group';
-
-      const layoutLabel = document.createElement('span');
-      layoutLabel.className = 'mediasite-layout-label';
-      layoutLabel.textContent = 'Dual-Stream Layout:';
-      layoutGroup.appendChild(layoutLabel);
-
-      const segmented = document.createElement('div');
-      segmented.className = 'segmented-control';
-      segmented.setAttribute('role', 'radiogroup');
-      segmented.setAttribute('aria-label', `Dual-stream layout for ${item.title}`);
-
-      const layouts: { id: DualStreamLayout; label: string }[] = [
-        { id: 'side-by-side', label: 'Side-by-Side' },
-        { id: 'pip', label: 'PiP' },
-        { id: 'multi-track', label: 'Tracks' },
-        { id: 'separate', label: 'Separate' },
-      ];
-
-      const layoutKey = item.groupId || item.id;
-      const currentLayout =
-        this.selectedLayouts.get(layoutKey) || this.state?.settings?.dualStreamLayout || item.layout || 'side-by-side';
-
-      layouts.forEach((l) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
-        btn.textContent = l.label;
-        btn.setAttribute('role', 'radio');
-        btn.setAttribute('data-layout', l.id);
-        btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
-        btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
-        btn.setAttribute(FOCUS_ITEM_ATTR, layoutKey);
-        btn.addEventListener('click', () => {
-          this.selectedLayouts.set(layoutKey, l.id);
-          this.markSegmentedSelection(segmented, btn);
-        });
-        segmented.appendChild(btn);
-      });
-
-      layoutGroup.appendChild(segmented);
-      card.appendChild(layoutGroup);
-    }
-
     // Live Stream Controls if applicable
     if (item.isLive) {
       const liveGroup = document.createElement('div');
@@ -1473,7 +1411,7 @@ export class PopupController {
     if (activeLiveTask) {
       const btnStop = document.createElement('button');
       btnStop.type = 'button';
-      btnStop.className = 'btn-primary btn-stop btn-stop-live';
+      btnStop.className = 'btn-danger btn-stop btn-stop-live';
       btnStop.style.width = '100%';
       btnStop.textContent = 'Stop & Save';
       btnStop.setAttribute('aria-label', `Stop and save recording for ${item.title}`);
@@ -1747,52 +1685,54 @@ export class PopupController {
 
     card.appendChild(controlsRow);
 
-    // Segmented Layout Control
-    const layoutGroup = document.createElement('div');
-    layoutGroup.className = 'mediasite-layout-group';
+    // Segmented Layout Control (only when multiple streams are present)
+    if (items.length >= 2) {
+      const layoutGroup = document.createElement('div');
+      layoutGroup.className = 'mediasite-layout-group';
 
-    const layoutLabel = document.createElement('span');
-    layoutLabel.className = 'mediasite-layout-label';
-    layoutLabel.textContent = 'Dual-Stream Layout:';
-    layoutGroup.appendChild(layoutLabel);
+      const layoutLabel = document.createElement('span');
+      layoutLabel.className = 'mediasite-layout-label';
+      layoutLabel.textContent = 'Dual-Stream Layout:';
+      layoutGroup.appendChild(layoutLabel);
 
-    const segmented = document.createElement('div');
-    segmented.className = 'segmented-control';
-    segmented.setAttribute('role', 'radiogroup');
-    segmented.setAttribute('aria-label', `Dual-stream layout for ${titleText}`);
+      const segmented = document.createElement('div');
+      segmented.className = 'segmented-control';
+      segmented.setAttribute('role', 'radiogroup');
+      segmented.setAttribute('aria-label', `Dual-stream layout for ${titleText}`);
 
-    const layouts: { id: DualStreamLayout; label: string }[] = [
-      { id: 'side-by-side', label: 'Side-by-Side' },
-      { id: 'pip', label: 'PiP' },
-      { id: 'multi-track', label: 'Tracks' },
-      { id: 'separate', label: 'Separate' },
-    ];
+      const layouts: { id: DualStreamLayout; label: string }[] = [
+        { id: 'side-by-side', label: 'Side-by-Side' },
+        { id: 'pip', label: 'PiP' },
+        { id: 'multi-track', label: 'Tracks' },
+        { id: 'separate', label: 'Separate' },
+      ];
 
-    const currentLayout =
-      this.selectedLayouts.get(groupId) ||
-      this.state?.settings?.dualStreamLayout ||
-      primaryItem.layout ||
-      'side-by-side';
+      const currentLayout =
+        this.selectedLayouts.get(groupId) ||
+        this.state?.settings?.dualStreamLayout ||
+        primaryItem.layout ||
+        'side-by-side';
 
-    layouts.forEach((l) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
-      btn.textContent = l.label;
-      btn.setAttribute('role', 'radio');
-      btn.setAttribute('data-layout', l.id);
-      btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
-      btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
-      btn.setAttribute(FOCUS_ITEM_ATTR, groupId);
-      btn.addEventListener('click', () => {
-        this.selectedLayouts.set(groupId, l.id);
-        this.markSegmentedSelection(segmented, btn);
+      layouts.forEach((l) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
+        btn.textContent = l.label;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('data-layout', l.id);
+        btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
+        btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
+        btn.setAttribute(FOCUS_ITEM_ATTR, groupId);
+        btn.addEventListener('click', () => {
+          this.selectedLayouts.set(groupId, l.id);
+          this.markSegmentedSelection(segmented, btn);
+        });
+        segmented.appendChild(btn);
       });
-      segmented.appendChild(btn);
-    });
 
-    layoutGroup.appendChild(segmented);
-    card.appendChild(layoutGroup);
+      layoutGroup.appendChild(segmented);
+      card.appendChild(layoutGroup);
+    }
 
     // Download Button
     const btnDownload = document.createElement('button');
@@ -1892,18 +1832,32 @@ export class PopupController {
 
     const activeLiveTask = activeTasks.find((t) => t.isLive);
     let dockStopBtn = dock.querySelector('.dock-stop-btn') as HTMLButtonElement | null;
+    const setDockTaskId = (btn: HTMLButtonElement, taskId: string): void => {
+      if (btn.dataset) {
+        btn.dataset.taskId = taskId;
+      } else {
+        btn.setAttribute('data-task-id', taskId);
+      }
+    };
+    const getDockTaskId = (btn: HTMLButtonElement): string | undefined =>
+      btn.dataset ? btn.dataset.taskId : (btn.getAttribute('data-task-id') ?? undefined);
+
     if (activeLiveTask) {
       if (!dockStopBtn) {
         dockStopBtn = document.createElement('button');
-        dockStopBtn.className = 'btn-secondary btn-sm dock-stop-btn btn-stop-live';
+        dockStopBtn.type = 'button';
+        dockStopBtn.className = 'btn-danger btn-sm dock-stop-btn btn-stop-live';
         dockStopBtn.textContent = 'Stop & Save';
+        setDockTaskId(dockStopBtn, activeLiveTask.id);
         dockStopBtn.setAttribute('aria-label', `Stop and save live recording: ${activeLiveTask.title}`);
         dockStopBtn.addEventListener('click', async () => {
+          const taskId = getDockTaskId(dockStopBtn!);
+          if (!taskId) return;
           dockStopBtn!.disabled = true;
           dockStopBtn!.textContent = 'Stopping...';
           await chrome.runtime.sendMessage({
             type: 'taskAction',
-            taskId: activeLiveTask.id,
+            taskId,
             action: 'stop',
           });
           this.scheduleTimer(() => {
@@ -1918,6 +1872,11 @@ export class PopupController {
           dock.appendChild(dockStopBtn);
         }
       } else {
+        if (getDockTaskId(dockStopBtn) !== activeLiveTask.id) {
+          setDockTaskId(dockStopBtn, activeLiveTask.id);
+          dockStopBtn.disabled = false;
+          dockStopBtn.textContent = 'Stop & Save';
+        }
         dockStopBtn.setAttribute('aria-label', `Stop and save live recording: ${activeLiveTask.title}`);
       }
     } else if (dockStopBtn) {
@@ -2018,51 +1977,63 @@ export class PopupController {
 
     try {
       const items = this.state.items || [];
-      const mediasiteGroups = new Map<string, MediaItem[]>();
-      const otherItems: MediaItem[] = [];
+      const { mediasiteGroups, otherItems } = groupMediaItems(items);
 
-      for (const item of items) {
-        if (item.source === 'mediasite' && item.groupId) {
-          const group = mediasiteGroups.get(item.groupId) || [];
-          group.push(item);
-          mediasiteGroups.set(item.groupId, group);
-        } else {
-          otherItems.push(item);
-        }
-      }
-
-      let queuedCount = 0;
-      let failedCount = 0;
+      let succeeded = 0;
+      let failed = 0;
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
           const result = await this.downloadMediasiteGroup(groupId, groupItems);
-          if (result.ok) queuedCount += 1;
-          else failedCount += 1;
+          if (result.ok) {
+            succeeded += 1;
+          } else {
+            failed += 1;
+          }
         }
       }
 
       for (const item of otherItems) {
         if (targetIds.includes(item.id) && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
           const result = await this.downloadMediaItem(item);
-          if (result.ok) queuedCount += 1;
-          else failedCount += 1;
+          if (result.ok) {
+            succeeded += 1;
+          } else {
+            failed += 1;
+          }
         }
       }
 
+      const statusLabel =
+        failed === 0 && succeeded > 0
+          ? 'All Queued'
+          : succeeded > 0
+            ? `Queued ${succeeded}, ${failed} Failed`
+            : 'Failed to Queue';
+
+      const statusLiveRegion = document.getElementById('batch-download-status');
+      if (statusLiveRegion) {
+        statusLiveRegion.textContent = statusLabel;
+      }
+
       if (btnDownloadAll) {
-        if (failedCount === 0 && queuedCount > 0) {
-          btnDownloadAll.textContent = 'All Queued';
-        } else if (queuedCount > 0 && failedCount > 0) {
-          btnDownloadAll.textContent = `Queued ${queuedCount}, ${failedCount} Failed`;
-        } else {
-          btnDownloadAll.textContent = 'Failed to Queue';
-        }
-        this.scheduleTimer(() => {
+        btnDownloadAll.textContent = statusLabel;
+        if (failed > 0 && succeeded === 0) {
           this.isDownloadingAll = false;
-          this.updateBatchSelectionUI();
-          void this.refreshState();
-        }, 1000);
+          btnDownloadAll.disabled = false;
+          this.scheduleTimer(() => {
+            if (!this.isDownloadingAll) {
+              this.updateBatchSelectionUI();
+              void this.refreshState();
+            }
+          }, 1000);
+        } else {
+          this.scheduleTimer(() => {
+            this.isDownloadingAll = false;
+            this.updateBatchSelectionUI();
+            void this.refreshState();
+          }, 1000);
+        }
       } else {
         this.isDownloadingAll = false;
         this.refreshState();
@@ -2102,8 +2073,11 @@ export class PopupController {
       this.state?.settings?.preferredQuality ?? 'best',
     );
     const chosenQuality = this.selectedQualities.get(item.id) || preferredQuality?.id || qualities[0]?.id;
-    const activeSegment = targetCard?.querySelector
-      ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
+    const layoutGroup = targetCard?.querySelector
+      ? (targetCard.querySelector('.mediasite-layout-group') as HTMLElement | null)
+      : null;
+    const activeSegment = layoutGroup?.querySelector
+      ? (layoutGroup.querySelector('.segment-btn.active') as HTMLElement | null)
       : null;
     const domLayout = (activeSegment?.dataset?.layout || activeSegment?.getAttribute?.('data-layout')) as
       DualStreamLayout | undefined;
@@ -2149,7 +2123,7 @@ export class PopupController {
           if (!targetCard.querySelector('.btn-stop')) {
             const btnStop = document.createElement('button');
             btnStop.type = 'button';
-            btnStop.className = 'btn-primary btn-stop btn-stop-live';
+            btnStop.className = 'btn-danger btn-stop btn-stop-live';
             btnStop.style.width = '100%';
             btnStop.style.marginTop = '6px';
             btnStop.textContent = 'Stop & Save';
@@ -2218,8 +2192,11 @@ export class PopupController {
         ? primaryItem.qualities
         : [{ id: 'q0', label: 'Default' }];
 
-    const activeSegment = targetCard?.querySelector
-      ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
+    const layoutGroup = targetCard?.querySelector
+      ? (targetCard.querySelector('.mediasite-layout-group') as HTMLElement | null)
+      : null;
+    const activeSegment = layoutGroup?.querySelector
+      ? (layoutGroup.querySelector('.segment-btn.active') as HTMLElement | null)
       : null;
     const domLayout = (activeSegment?.dataset?.layout || activeSegment?.getAttribute?.('data-layout')) as
       DualStreamLayout | undefined;
@@ -2265,17 +2242,18 @@ export class PopupController {
       } else {
         const errorMessage = res?.error || 'Error starting download';
         if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
+          btnDownload.textContent = errorMessage;
           btnDownload.disabled = false;
         }
         return { ok: false, error: errorMessage };
       }
     } catch (err: unknown) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
       if (btnDownload) {
-        btnDownload.textContent = 'Download Failed';
+        btnDownload.textContent = errorMessage || 'Download Failed';
         btnDownload.disabled = false;
       }
-      return { ok: false, error: err instanceof Error ? err.message : 'Download Failed' };
+      return { ok: false, error: errorMessage || 'Download Failed' };
     }
   }
 }

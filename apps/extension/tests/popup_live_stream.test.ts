@@ -15,6 +15,7 @@ interface MockElement {
   type?: string;
   innerHTML: string;
   style: Record<string, string>;
+  dataset: Record<string, string | undefined>;
   children: MockElement[];
   parentElement: MockElement | null;
   attributes: Map<string, string>;
@@ -106,6 +107,7 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
   const listeners = new Map<string, ((e?: unknown) => void)[]>();
   const children: MockElement[] = [];
   const style: Record<string, string> = {};
+  const dataset: Record<string, string | undefined> = {};
   let _textContent = '';
   let _innerHTML = '';
   let _value = '';
@@ -147,6 +149,7 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
     disabled: false,
     title: '',
     style,
+    dataset,
     children,
     parentElement: null,
     attributes,
@@ -374,6 +377,11 @@ describe('LIVE-UI: Popup Live Stream Controls', () => {
     expect(sentMessage?.params.itemId).toBe('live_hls_test_2');
     expect(sentMessage?.params.liveMode).toBe('duration');
     expect(sentMessage?.params.liveDurationSeconds).toBe(1800);
+
+    const postStartStopBtn = card.querySelector('.btn-stop') as unknown as MockElement;
+    expect(postStartStopBtn).not.toBeNull();
+    expect(postStartStopBtn.classList.contains('btn-danger')).toBe(true);
+    expect(postStartStopBtn.classList.contains('btn-primary')).toBe(false);
   });
 
   it('renders Stop & Save button for an active live task in card and dispatches stop action', async () => {
@@ -443,9 +451,11 @@ describe('LIVE-UI: Popup Live Stream Controls', () => {
       liveItem,
     );
 
-    // Verify Stop & Save button is rendered
+    // Verify Stop & Save button is rendered with danger styling
     const btnStop = card.querySelector('.btn-stop') as unknown as MockElement;
     expect(btnStop).not.toBeNull();
+    expect(btnStop.classList.contains('btn-danger')).toBe(true);
+    expect(btnStop.classList.contains('btn-primary')).toBe(false);
     expect(btnStop.textContent).toBe('Stop & Save');
 
     // Click Stop & Save button
@@ -494,11 +504,11 @@ describe('LIVE-UI: Popup Live Stream Controls', () => {
       scanning: false,
     };
 
-    let sentAction: { type: string; taskId: string; action: string } | undefined;
+    const sentActions: { type: string; taskId: string; action: string }[] = [];
     vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
       const typed = msg as { type: string; taskId: string; action: string };
       if (typed.type === 'taskAction') {
-        sentAction = typed;
+        sentActions.push(typed);
         return { ok: true };
       }
       return { ok: true };
@@ -509,15 +519,75 @@ describe('LIVE-UI: Popup Live Stream Controls', () => {
     const dock = elements.get('tasks-summary-dock')!;
     const dockStopBtn = dock.querySelector('.dock-stop-btn') as unknown as MockElement;
     expect(dockStopBtn).not.toBeNull();
+    expect(dockStopBtn.classList.contains('btn-danger')).toBe(true);
+    expect(dockStopBtn.classList.contains('btn-secondary')).toBe(false);
+    expect(dockStopBtn.dataset.taskId).toBe('task_live_dock_1');
     expect(dockStopBtn.textContent).toBe('Stop & Save');
 
     dockStopBtn.click();
 
     await new Promise((resolve) => setTimeout(resolve, 10));
 
-    expect(sentAction).toBeDefined();
-    expect(sentAction?.type).toBe('taskAction');
-    expect(sentAction?.taskId).toBe('task_live_dock_1');
-    expect(sentAction?.action).toBe('stop');
+    expect(sentActions).toHaveLength(1);
+    expect(sentActions[0]).toEqual({
+      type: 'taskAction',
+      taskId: 'task_live_dock_1',
+      action: 'stop',
+    });
+    expect(dockStopBtn.disabled).toBe(true);
+    expect(dockStopBtn.textContent).toBe('Stopping...');
+
+    // Switch dock state to a second active live task while reusing the existing dock Stop button
+    (controller as unknown as { state: unknown }).state = {
+      tabId: 10,
+      tabTitle: 'Second Live Stream',
+      tabUrl: 'https://example.com/live-2',
+      items: [],
+      tasks: [
+        {
+          id: 'task_live_dock_2',
+          title: 'Second Live Broadcast',
+          state: 'downloading',
+          engine: 'native',
+          kind: 'hls',
+          sourceUrl: 'https://example.com/live/second.m3u8',
+          pageUrl: 'https://example.com/live-2',
+          isLive: true,
+          liveMode: 'until_stopped',
+          progress: {
+            percent: 5,
+            bytesDownloaded: 5000000,
+            bytesPerSec: 1200000,
+            segmentsDone: 5,
+            segmentsTotal: 0,
+            elapsedMs: 5000,
+          },
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+      settings: {},
+      native: { connected: true },
+      scanning: false,
+    };
+
+    (controller as unknown as { renderTasksDock: () => void }).renderTasksDock();
+
+    expect(dock.querySelector('.dock-stop-btn')).toBe(dockStopBtn);
+    expect(dockStopBtn.dataset.taskId).toBe('task_live_dock_2');
+    expect(dockStopBtn.disabled).toBe(false);
+    expect(dockStopBtn.textContent).toBe('Stop & Save');
+    expect(dockStopBtn.getAttribute('aria-label')).toBe('Stop and save live recording: Second Live Broadcast');
+
+    dockStopBtn.click();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(sentActions).toHaveLength(2);
+    expect(sentActions[1]).toEqual({
+      type: 'taskAction',
+      taskId: 'task_live_dock_2',
+      action: 'stop',
+    });
   });
 });

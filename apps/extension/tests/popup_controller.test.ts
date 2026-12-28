@@ -215,6 +215,7 @@ describe('Popup Controller & Host Warning Tests', () => {
       'btn-refresh-media',
       'btn-empty-rescan',
       'btn-download-all',
+      'batch-download-status',
       'dock-view-all',
       'media-count',
       'media-list',
@@ -1154,5 +1155,157 @@ describe('Popup Controller & Host Warning Tests', () => {
 
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
+  });
+
+  it('omits .mediasite-layout-group on createMediaCard and single-item presentation cards, but renders it for two-item groups', () => {
+    const controller = new PopupController();
+    const singleMediasiteItem: MediaItem = {
+      id: 'ms-single',
+      url: 'https://mediasite.edu/single.m3u8',
+      pageUrl: 'https://mediasite.edu/Play/single',
+      tabId: 1,
+      title: 'Single Stream Mediasite Lecture',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-single',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', ref: 'https://mediasite.edu/single.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const secondMediasiteItem: MediaItem = {
+      ...singleMediasiteItem,
+      id: 'ms-slides',
+      url: 'https://mediasite.edu/slides.m3u8',
+      title: 'Slides Stream',
+      hasAudio: false,
+    };
+
+    const singleMediaCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](singleMediasiteItem);
+    expect(singleMediaCard.querySelector('.mediasite-layout-group')).toBeNull();
+
+    const singlePresentationCard = (
+      controller as unknown as {
+        createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+      }
+    )['createMediasitePresentationCard']('pres-single', [singleMediasiteItem]);
+    expect(singlePresentationCard.querySelector('.mediasite-layout-group')).toBeNull();
+
+    const dualPresentationCard = (
+      controller as unknown as {
+        createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+      }
+    )['createMediasitePresentationCard']('pres-dual', [singleMediasiteItem, secondMediasiteItem]);
+    expect(dualPresentationCard.querySelector('.mediasite-layout-group')).not.toBeNull();
+  });
+
+  it('reports accurate downloadAll outcomes for full success, partial failure, and total failure', async () => {
+    const makeVideo = (id: string, title: string): MediaItem => ({
+      id,
+      url: `https://example.com/${id}.mp4`,
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title,
+      kind: 'direct',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    });
+
+    const items = [makeVideo('v1', 'Video 1'), makeVideo('v2', 'Video 2')];
+    const btnDownloadAll = elements.get('btn-download-all')!;
+    const batchStatus = elements.get('batch-download-status')!;
+
+    // 1. Full success
+    const controllerSuccess = new PopupController();
+    (controllerSuccess as unknown as { state: Partial<PopupState> }).state = { items, tasks: [] };
+    (controllerSuccess as unknown as { renderMediaList: () => void })['renderMediaList']();
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true, data: { taskId: 't1' } } as never);
+
+    await controllerSuccess.downloadAll();
+    expect(btnDownloadAll.textContent).toBe('All Queued');
+    expect(batchStatus.textContent).toBe('All Queued');
+    controllerSuccess.dispose();
+
+    // 2. Partial failure (1 succeeded, 1 failed)
+    const controllerPartial = new PopupController();
+    (controllerPartial as unknown as { state: Partial<PopupState> }).state = { items, tasks: [] };
+    (controllerPartial as unknown as { renderMediaList: () => void })['renderMediaList']();
+    let callIdx = 0;
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async () => {
+      callIdx += 1;
+      if (callIdx === 1) return { ok: true, data: { taskId: 't1' } };
+      return { ok: false, error: 'Host busy' };
+    });
+
+    await controllerPartial.downloadAll();
+    expect(btnDownloadAll.textContent).toBe('Queued 1, 1 Failed');
+    expect(batchStatus.textContent).toBe('Queued 1, 1 Failed');
+    controllerPartial.dispose();
+
+    // 3. Total failure (all failed -> error label + retry re-enabled)
+    const controllerFailure = new PopupController();
+    (controllerFailure as unknown as { state: Partial<PopupState> }).state = { items, tasks: [] };
+    (controllerFailure as unknown as { renderMediaList: () => void })['renderMediaList']();
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: false, error: 'Companion offline' } as never);
+
+    await controllerFailure.downloadAll();
+    expect(btnDownloadAll.textContent).toBe('Failed to Queue');
+    expect(batchStatus.textContent).toBe('Failed to Queue');
+    expect(btnDownloadAll.disabled).toBe(false);
+    controllerFailure.dispose();
+  });
+
+  it('surfaces res.error on card failure in downloadMediasiteGroup', async () => {
+    const controller = new PopupController();
+    const msItem: MediaItem = {
+      id: 'ms-err-1',
+      url: 'https://mediasite.edu/err.m3u8',
+      pageUrl: 'https://mediasite.edu/Play/err',
+      tabId: 1,
+      title: 'Mediasite Error Test',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-err',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1', label: '1080p', ref: 'https://mediasite.edu/err.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const card = (
+      controller as unknown as {
+        createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+      }
+    )['createMediasitePresentationCard']('pres-err', [msItem]);
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({
+      ok: false,
+      error: 'FFmpeg not found',
+    } as never);
+
+    const result = await (
+      controller as unknown as {
+        downloadMediasiteGroup: (
+          id: string,
+          items: MediaItem[],
+          card?: MockElement,
+        ) => Promise<{ ok: boolean; error?: string }>;
+      }
+    )['downloadMediasiteGroup']('pres-err', [msItem], card);
+
+    expect(result).toEqual({ ok: false, error: 'FFmpeg not found' });
+    const btnDownload = card.querySelector('button.btn-primary')!;
+    expect(btnDownload.textContent).toBe('FFmpeg not found');
+    expect(btnDownload.disabled).toBe(false);
   });
 });

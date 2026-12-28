@@ -172,4 +172,75 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
     const badge = mockEnv.mockChrome.action.getBadge(5);
     expect(badge?.text).toBe('');
   });
+
+  it('sets badge text to 1 for a two-stream Mediasite group and 2 with an additional standalone stream', async () => {
+    const msCam: MediaItem = {
+      id: 'ms_cam',
+      tabId: 9,
+      kind: 'hls',
+      url: 'https://mediasite.university.edu/cam.m3u8',
+      title: 'Lecture 4 - Camera',
+      pageUrl: 'https://mediasite.university.edu/Play/pres123',
+      qualities: [{ id: 'q1', label: '1080p', ref: 'https://mediasite.university.edu/cam.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      groupId: 'pres123',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const msSlides: MediaItem = {
+      id: 'ms_slides',
+      tabId: 9,
+      kind: 'hls',
+      url: 'https://mediasite.university.edu/slides.m3u8',
+      title: 'Lecture 4 - Slides',
+      pageUrl: 'https://mediasite.university.edu/Play/pres123',
+      qualities: [{ id: 'q1', label: '720p', ref: 'https://mediasite.university.edu/slides.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      groupId: 'pres123',
+      hasVideo: true,
+      hasAudio: false,
+      detectedAt: Date.now(),
+    };
+
+    await store.addMediaItem(msCam);
+    await store.addMediaItem(msSlides);
+
+    expect((await store.getTabMedia(9)).length).toBe(2);
+    await store.updateTabBadge(9, 0);
+    expect(mockEnv.mockChrome.action.getBadge(9)?.text).toBe('1');
+    expect(mockEnv.mockChrome.action.getBadge(9)?.color).toBe('#0071E3');
+
+    const standalone: MediaItem = {
+      id: 'standalone_mp4',
+      tabId: 9,
+      kind: 'direct',
+      url: 'https://cdn.university.edu/bonus.mp4',
+      title: 'Bonus Clip',
+      pageUrl: 'https://mediasite.university.edu/Play/pres123',
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    await store.addMediaItem(standalone);
+    expect((await store.getTabMedia(9)).length).toBe(3);
+    await store.updateTabBadge(9, 0);
+    expect(mockEnv.mockChrome.action.getBadge(9)?.text).toBe('2');
+    expect(mockEnv.mockChrome.action.getBadge(9)?.color).toBe('#0071E3');
+
+    // Active download count still overrides with green badge
+    await store.updateTabBadge(9, 1);
+    expect(mockEnv.mockChrome.action.getBadge(9)?.text).toBe('1');
+    expect(mockEnv.mockChrome.action.getBadge(9)?.color).toBe('#34C759');
+  });
 });
