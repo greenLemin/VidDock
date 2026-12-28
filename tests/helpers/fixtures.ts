@@ -10,6 +10,70 @@ const execFileP = promisify(execFile);
 export const FIXTURE_ROOT = path.resolve(import.meta.dirname, '../../.tmp/fixtures');
 export const FIXTURE_DURATION = 6;
 
+const LOCK_PATH = path.join(path.dirname(FIXTURE_ROOT), '.fixtures.lock');
+const LOCK_POLL_MS = 100;
+const LOCK_TIMEOUT_MS = 120_000;
+const LOCK_STALE_MS = 180_000;
+
+let inFlightEnsure: Promise<string> | null = null;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function tryClearStaleLock(): void {
+  try {
+    const raw = fs.readFileSync(LOCK_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
+    const expired = typeof parsed.createdAt === 'number' && Date.now() - parsed.createdAt > LOCK_STALE_MS;
+    const dead = typeof parsed.pid === 'number' && !isProcessAlive(parsed.pid);
+    if (expired || dead) {
+      fs.rmSync(LOCK_PATH, { force: true });
+    }
+  } catch {
+    try {
+      const stat = fs.statSync(LOCK_PATH);
+      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        fs.rmSync(LOCK_PATH, { force: true });
+      }
+    } catch {
+      /* lock already removed */
+    }
+  }
+}
+
+async function acquireFixtureLock(marker: string): Promise<boolean> {
+  fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(marker)) {
+      return false;
+    }
+    try {
+      const fd = fs.openSync(LOCK_PATH, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err;
+      }
+      tryClearStaleLock();
+      await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    }
+  }
+  throw new Error(`Timed out waiting for fixture generation lock at ${LOCK_PATH}`);
+}
+
 async function ff(args: string[]): Promise<void> {
   await execFileP('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args], { maxBuffer: 32 * 1024 * 1024 });
 }
@@ -39,196 +103,222 @@ export async function ensureFixtures(): Promise<string> {
     ensureMultiPeriodManifest();
     return FIXTURE_ROOT;
   }
-  fs.rmSync(FIXTURE_ROOT, { recursive: true, force: true });
-  mk();
-  const enc = await pickH264();
-  const gop = ['-g', '25', '-keyint_min', '25', '-sc_threshold', '0'];
-  const sample = path.join(FIXTURE_ROOT, 'sample.mp4');
-  await ff([
-    '-f',
-    'lavfi',
-    '-i',
-    `testsrc=duration=${FIXTURE_DURATION}:size=320x240:rate=25`,
-    '-f',
-    'lavfi',
-    '-i',
-    `sine=frequency=440:duration=${FIXTURE_DURATION}:sample_rate=44100`,
-    ...enc,
-    ...gop,
-    '-c:a',
-    'aac',
-    '-b:a',
-    '64k',
-    '-shortest',
-    sample,
-  ]);
-  // Same content, lower resolution.
-  const small = path.join(FIXTURE_ROOT, 'sample-small.mp4');
-  await ff(['-i', sample, '-vf', 'scale=160:120', ...enc, ...gop, '-c:a', 'copy', small]);
+  if (!inFlightEnsure) {
+    inFlightEnsure = ensureFixturesLocked(marker).finally(() => {
+      inFlightEnsure = null;
+    });
+  }
+  return inFlightEnsure;
+}
 
-  // --- HLS multi-quality, muxed audio+video ---
-  mk('hls', 'v240');
-  mk('hls', 'v120');
-  const hlsArgs = (dir: string) => [
-    '-c',
-    'copy',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_playlist_type',
-    'vod',
-    '-hls_segment_filename',
-    path.join(FIXTURE_ROOT, 'hls', dir, 'seg%03d.ts'),
-    path.join(FIXTURE_ROOT, 'hls', dir, 'index.m3u8'),
-  ];
-  await ff(['-i', sample, ...hlsArgs('v240')]);
-  await ff(['-i', small, ...hlsArgs('v120')]);
-  fs.writeFileSync(
-    path.join(FIXTURE_ROOT, 'hls', 'master.m3u8'),
-    [
-      '#EXTM3U',
-      '#EXT-X-STREAM-INF:BANDWIDTH=150000,RESOLUTION=160x120,CODECS="avc1.42c00d,mp4a.40.2"',
-      'v120/index.m3u8',
-      '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x240,CODECS="avc1.42c01e,mp4a.40.2"',
-      'v240/index.m3u8',
-      '',
-    ].join('\n'),
-  );
+async function ensureFixturesLocked(marker: string): Promise<string> {
+  const acquired = await acquireFixtureLock(marker);
+  if (!acquired) {
+    ensureMultiPeriodManifest();
+    return FIXTURE_ROOT;
+  }
+  try {
+    if (fs.existsSync(marker)) {
+      ensureMultiPeriodManifest();
+      return FIXTURE_ROOT;
+    }
+    fs.rmSync(FIXTURE_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    mk();
+    const enc = await pickH264();
+    const gop = ['-g', '25', '-keyint_min', '25', '-sc_threshold', '0'];
+    const sample = path.join(FIXTURE_ROOT, 'sample.mp4');
+    await ff([
+      '-f',
+      'lavfi',
+      '-i',
+      `testsrc=duration=${FIXTURE_DURATION}:size=320x240:rate=25`,
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=440:duration=${FIXTURE_DURATION}:sample_rate=44100`,
+      ...enc,
+      ...gop,
+      '-c:a',
+      'aac',
+      '-b:a',
+      '64k',
+      '-shortest',
+      sample,
+    ]);
+    // Same content, lower resolution.
+    const small = path.join(FIXTURE_ROOT, 'sample-small.mp4');
+    await ff(['-i', sample, '-vf', 'scale=160:120', ...enc, ...gop, '-c:a', 'copy', small]);
 
-  // --- HLS with separate audio and video renditions ---
-  mk('hls-sep', 'video');
-  mk('hls-sep', 'audio');
-  await ff([
-    '-i',
-    sample,
-    '-map',
-    '0:v',
-    '-c',
-    'copy',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_playlist_type',
-    'vod',
-    '-hls_segment_filename',
-    path.join(FIXTURE_ROOT, 'hls-sep', 'video', 'seg%03d.ts'),
-    path.join(FIXTURE_ROOT, 'hls-sep', 'video', 'index.m3u8'),
-  ]);
-  await ff([
-    '-i',
-    sample,
-    '-map',
-    '0:a',
-    '-c',
-    'copy',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_playlist_type',
-    'vod',
-    '-hls_segment_filename',
-    path.join(FIXTURE_ROOT, 'hls-sep', 'audio', 'seg%03d.ts'),
-    path.join(FIXTURE_ROOT, 'hls-sep', 'audio', 'index.m3u8'),
-  ]);
-  fs.writeFileSync(
-    path.join(FIXTURE_ROOT, 'hls-sep', 'master.m3u8'),
-    [
-      '#EXTM3U',
-      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"',
-      '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x240,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="aud"',
-      'video/index.m3u8',
-      '',
-    ].join('\n'),
-  );
+    // --- HLS multi-quality, muxed audio+video ---
+    mk('hls', 'v240');
+    mk('hls', 'v120');
+    const hlsArgs = (dir: string) => [
+      '-c',
+      'copy',
+      '-f',
+      'hls',
+      '-hls_time',
+      '2',
+      '-hls_playlist_type',
+      'vod',
+      '-hls_segment_filename',
+      path.join(FIXTURE_ROOT, 'hls', dir, 'seg%03d.ts'),
+      path.join(FIXTURE_ROOT, 'hls', dir, 'index.m3u8'),
+    ];
+    await ff(['-i', sample, ...hlsArgs('v240')]);
+    await ff(['-i', small, ...hlsArgs('v120')]);
+    fs.writeFileSync(
+      path.join(FIXTURE_ROOT, 'hls', 'master.m3u8'),
+      [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=150000,RESOLUTION=160x120,CODECS="avc1.42c00d,mp4a.40.2"',
+        'v120/index.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x240,CODECS="avc1.42c01e,mp4a.40.2"',
+        'v240/index.m3u8',
+        '',
+      ].join('\n'),
+    );
 
-  // --- HLS AES-128 ---
-  mk('hls-aes');
-  const key = crypto.randomBytes(16);
-  fs.writeFileSync(path.join(FIXTURE_ROOT, 'hls-aes', 'key.bin'), key);
-  fs.writeFileSync(
-    path.join(FIXTURE_ROOT, 'hls-aes', 'keyinfo'),
-    ['key.bin', path.join(FIXTURE_ROOT, 'hls-aes', 'key.bin'), crypto.randomBytes(16).toString('hex')].join('\n'),
-  );
-  await ff([
-    '-i',
-    sample,
-    '-c',
-    'copy',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_playlist_type',
-    'vod',
-    '-hls_key_info_file',
-    path.join(FIXTURE_ROOT, 'hls-aes', 'keyinfo'),
-    '-hls_segment_filename',
-    path.join(FIXTURE_ROOT, 'hls-aes', 'seg%03d.ts'),
-    path.join(FIXTURE_ROOT, 'hls-aes', 'index.m3u8'),
-  ]);
+    // --- HLS with separate audio and video renditions ---
+    mk('hls-sep', 'video');
+    mk('hls-sep', 'audio');
+    await ff([
+      '-i',
+      sample,
+      '-map',
+      '0:v',
+      '-c',
+      'copy',
+      '-f',
+      'hls',
+      '-hls_time',
+      '2',
+      '-hls_playlist_type',
+      'vod',
+      '-hls_segment_filename',
+      path.join(FIXTURE_ROOT, 'hls-sep', 'video', 'seg%03d.ts'),
+      path.join(FIXTURE_ROOT, 'hls-sep', 'video', 'index.m3u8'),
+    ]);
+    await ff([
+      '-i',
+      sample,
+      '-map',
+      '0:a',
+      '-c',
+      'copy',
+      '-f',
+      'hls',
+      '-hls_time',
+      '2',
+      '-hls_playlist_type',
+      'vod',
+      '-hls_segment_filename',
+      path.join(FIXTURE_ROOT, 'hls-sep', 'audio', 'seg%03d.ts'),
+      path.join(FIXTURE_ROOT, 'hls-sep', 'audio', 'index.m3u8'),
+    ]);
+    fs.writeFileSync(
+      path.join(FIXTURE_ROOT, 'hls-sep', 'master.m3u8'),
+      [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x240,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="aud"',
+        'video/index.m3u8',
+        '',
+      ].join('\n'),
+    );
 
-  // --- HLS fMP4 (init segment) ---
-  mk('hls-fmp4');
-  await ff([
-    '-i',
-    sample,
-    '-c',
-    'copy',
-    '-f',
-    'hls',
-    '-hls_time',
-    '2',
-    '-hls_playlist_type',
-    'vod',
-    '-hls_segment_type',
-    'fmp4',
-    '-hls_fmp4_init_filename',
-    'init.mp4',
-    '-hls_segment_filename',
-    path.join(FIXTURE_ROOT, 'hls-fmp4', 'seg%03d.m4s'),
-    path.join(FIXTURE_ROOT, 'hls-fmp4', 'index.m3u8'),
-  ]);
+    // --- HLS AES-128 ---
+    mk('hls-aes');
+    const key = crypto.randomBytes(16);
+    fs.writeFileSync(path.join(FIXTURE_ROOT, 'hls-aes', 'key.bin'), key);
+    fs.writeFileSync(
+      path.join(FIXTURE_ROOT, 'hls-aes', 'keyinfo'),
+      ['key.bin', path.join(FIXTURE_ROOT, 'hls-aes', 'key.bin'), crypto.randomBytes(16).toString('hex')].join('\n'),
+    );
+    await ff([
+      '-i',
+      sample,
+      '-c',
+      'copy',
+      '-f',
+      'hls',
+      '-hls_time',
+      '2',
+      '-hls_playlist_type',
+      'vod',
+      '-hls_key_info_file',
+      path.join(FIXTURE_ROOT, 'hls-aes', 'keyinfo'),
+      '-hls_segment_filename',
+      path.join(FIXTURE_ROOT, 'hls-aes', 'seg%03d.ts'),
+      path.join(FIXTURE_ROOT, 'hls-aes', 'index.m3u8'),
+    ]);
 
-  // --- DASH: two video representations + one audio ---
-  mk('dash');
-  await ff([
-    '-i',
-    sample,
-    '-i',
-    small,
-    '-map',
-    '0:v',
-    '-map',
-    '1:v',
-    '-map',
-    '0:a',
-    '-c',
-    'copy',
-    '-f',
-    'dash',
-    '-seg_duration',
-    '2',
-    '-use_template',
-    '1',
-    '-use_timeline',
-    '1',
-    '-adaptation_sets',
-    'id=0,streams=0,1 id=1,streams=2',
-    path.join(FIXTURE_ROOT, 'dash', 'manifest.mpd'),
-  ]);
+    // --- HLS fMP4 (init segment) ---
+    mk('hls-fmp4');
+    await ff([
+      '-i',
+      sample,
+      '-c',
+      'copy',
+      '-f',
+      'hls',
+      '-hls_time',
+      '2',
+      '-hls_playlist_type',
+      'vod',
+      '-hls_segment_type',
+      'fmp4',
+      '-hls_fmp4_init_filename',
+      'init.mp4',
+      '-hls_segment_filename',
+      path.join(FIXTURE_ROOT, 'hls-fmp4', 'seg%03d.m4s'),
+      path.join(FIXTURE_ROOT, 'hls-fmp4', 'index.m3u8'),
+    ]);
 
-  // --- Mediasite-like presentation: two feeds (camera + screen) ---
-  mk('mediasite');
-  fs.copyFileSync(sample, path.join(FIXTURE_ROOT, 'mediasite', 'camera.mp4'));
-  fs.copyFileSync(small, path.join(FIXTURE_ROOT, 'mediasite', 'screen.mp4'));
+    // --- DASH: two video representations + one audio ---
+    mk('dash');
+    await ff([
+      '-i',
+      sample,
+      '-i',
+      small,
+      '-map',
+      '0:v',
+      '-map',
+      '1:v',
+      '-map',
+      '0:a',
+      '-c',
+      'copy',
+      '-f',
+      'dash',
+      '-seg_duration',
+      '2',
+      '-use_template',
+      '1',
+      '-use_timeline',
+      '1',
+      '-adaptation_sets',
+      'id=0,streams=0,1 id=1,streams=2',
+      path.join(FIXTURE_ROOT, 'dash', 'manifest.mpd'),
+    ]);
 
-  ensureMultiPeriodManifest();
+    // --- Mediasite-like presentation: two feeds (camera + screen) ---
+    mk('mediasite');
+    fs.copyFileSync(sample, path.join(FIXTURE_ROOT, 'mediasite', 'camera.mp4'));
+    fs.copyFileSync(small, path.join(FIXTURE_ROOT, 'mediasite', 'screen.mp4'));
 
-  fs.writeFileSync(marker, new Date().toISOString());
-  return FIXTURE_ROOT;
+    ensureMultiPeriodManifest();
+
+    fs.writeFileSync(marker, new Date().toISOString());
+    return FIXTURE_ROOT;
+  } finally {
+    try {
+      fs.rmSync(LOCK_PATH, { force: true });
+    } catch {
+      /* ignore lock cleanup failure */
+    }
+  }
 }
 
 export function ensureMultiPeriodManifest(): void {
