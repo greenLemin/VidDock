@@ -13,7 +13,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { DownloadJob, publishReservedOutput } from '../src/job.ts';
 import { planTrack } from '../src/plans.ts';
 import { MAX_INCOMING, MessageDecoder, encodeMessage } from '../src/framing.ts';
@@ -103,11 +103,14 @@ interface EncryptedHlsFixture {
   iv: Buffer;
 }
 
-function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
+function createEncryptedFmp4Fixture(ffmpegPath: string): EncryptedHlsFixture {
   const dir = tempDir('aes-map');
   const fragPath = path.join(dir, 'frag.mp4');
   execFileSync(
-    'ffmpeg',
+    ffmpegPath,
     [
       '-hide_banner',
       '-loglevel',
@@ -168,25 +171,27 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-const hasFfmpeg = (() => {
-  try {
-    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-describe.skipIf(!hasFfmpeg)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
-  let fixture: EncryptedHlsFixture;
-  beforeAll(() => {
-    fixture = createEncryptedFmp4Fixture();
-  });
+describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+  const sampleIv = crypto.randomBytes(16);
+  const samplePlaylistText = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${sampleIv.toString('hex')}`,
+    '#EXT-X-MAP:URI="init.mp4"',
+    '#EXTINF:1.0000,',
+    'seg0.m4s',
+    '#EXTINF:1.0000,',
+    'seg1.m4s',
+    '#EXT-X-ENDLIST',
+    '',
+  ].join('\n');
 
   it('planner attaches the active key/sequence context to the EXT-X-MAP init part', async () => {
     const base = 'https://cdn.example.com/vod/index.m3u8';
     const client = {
-      getText: async () => ({ text: fixture.playlistText, finalUrl: base }),
+      getText: async () => ({ text: samplePlaylistText, finalUrl: base }),
     } as unknown as HttpClient;
     const plan = await planTrack(
       { type: 'hls', url: base },
@@ -203,13 +208,13 @@ describe.skipIf(!hasFfmpeg)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () =>
     expect(parts[0]!.key?.url).toBe('https://cdn.example.com/vod/key.bin');
     expect(parts[0]!.key?.seq).toBe(0);
     // Explicit EXT-X-KEY IV is honored byte-for-byte (not the sequence-number default IV).
-    expect(parts[0]!.key?.iv?.equals(fixture.iv)).toBe(true);
+    expect(parts[0]!.key?.iv?.equals(sampleIv)).toBe(true);
     expect(parts.slice(1).every((part) => part.key?.url === 'https://cdn.example.com/vod/key.bin')).toBe(true);
   });
 
   it('rejects an AES-128 encrypted EXT-X-MAP whose key omits the required IV attribute', async () => {
     const base = 'https://cdn.example.com/vod/index.m3u8';
-    const playlistText = fixture.playlistText.replace(/,IV=0x[0-9a-f]+/i, '');
+    const playlistText = samplePlaylistText.replace(/,IV=0x[0-9a-f]+/i, '');
     const client = {
       getText: async () => ({ text: playlistText, finalUrl: base }),
     } as unknown as HttpClient;
@@ -295,73 +300,77 @@ seg-b0.m4s
     expect(plan.streams[0]!.lastMapKey).toContain('init-b.mp4');
   });
 
-  it('DownloadJob downloads, decrypts and assembles a byte-identical valid fMP4 (real ffprobe/ffmpeg)', async () => {
-    const server = http.createServer((req, res) => {
-      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-      const file = path.join(fixture.dir, pathname.replace(/^\//, ''));
-      if (!fs.existsSync(file)) {
-        res.writeHead(404).end();
-        return;
-      }
-      const body = fs.readFileSync(file);
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': body.length });
-      res.end(body);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'DownloadJob downloads, decrypts and assembles a byte-identical valid fMP4 (real ffprobe/ffmpeg)',
+    async () => {
+      const fixture = createEncryptedFmp4Fixture(ffmpegBin!);
+      const server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+        const file = path.join(fixture.dir, pathname.replace(/^\//, ''));
+        if (!fs.existsSync(file)) {
+          res.writeHead(404).end();
+          return;
+        }
+        const body = fs.readFileSync(file);
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': body.length });
+        res.end(body);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
-    const outDir = tempDir('out');
-    const workRoot = tempDir('work');
-    const previousAllowed = process.env.VIDDOCK_ALLOWED_ROOT;
-    process.env.VIDDOCK_ALLOWED_ROOT = outDir;
+      const outDir = tempDir('out');
+      const workRoot = tempDir('work');
+      const previousAllowed = process.env.VIDDOCK_ALLOWED_ROOT;
+      process.env.VIDDOCK_ALLOWED_ROOT = outDir;
 
-    const updates: string[] = [];
-    const job = new DownloadJob(
-      {
-        taskId: 'aes_map_job',
-        runId: 'run_a',
-        title: 'AES map fixture',
-        fileName: 'aes map fixture',
-        outputDir: outDir,
-        container: 'auto',
-        tracks: [{ type: 'hls', url: `${origin}/index.m3u8` }],
-        subtitles: [],
-        subtitleMode: 'none',
-        headers: {},
-        options: { segmentConcurrency: 1, maxRetries: 0, retryBaseMs: 0, segmentToleranceRate: 0 },
-        expectedDurationSec: 2,
-        layout: 'multi-track',
-      },
-      {
-        workRoot,
-        ffmpeg: 'ffmpeg',
-        ffprobe: 'ffprobe',
-        // Only the final remux is stubbed: the assembled stream is already a valid fMP4.
-        runFfmpeg: async (_bin, args) => {
-          const inputIndex = args.indexOf('-i');
-          fs.copyFileSync(args[inputIndex + 1]!, args[args.length - 1]!);
-          return { code: 0, stderr: '' };
+      const updates: string[] = [];
+      const job = new DownloadJob(
+        {
+          taskId: 'aes_map_job',
+          runId: 'run_a',
+          title: 'AES map fixture',
+          fileName: 'aes map fixture',
+          outputDir: outDir,
+          container: 'auto',
+          tracks: [{ type: 'hls', url: `${origin}/index.m3u8` }],
+          subtitles: [],
+          subtitleMode: 'none',
+          headers: {},
+          options: { segmentConcurrency: 1, maxRetries: 0, retryBaseMs: 0, segmentToleranceRate: 0 },
+          expectedDurationSec: 2,
+          layout: 'multi-track',
         },
-        onUpdate: (info) => updates.push(info.state),
-      },
-    );
+        {
+          workRoot,
+          ffmpeg: ffmpegBin!,
+          ffprobe: ffprobeBin!,
+          // Only the final remux is stubbed: the assembled stream is already a valid fMP4.
+          runFfmpeg: async (_bin, args) => {
+            const inputIndex = args.indexOf('-i');
+            fs.copyFileSync(args[inputIndex + 1]!, args[args.length - 1]!);
+            return { code: 0, stderr: '' };
+          },
+          onUpdate: (info) => updates.push(info.state),
+        },
+      );
 
-    try {
-      await job.run();
-      expect(job.info.state).toBe('completed');
-      expect(job.info.error).toBeUndefined();
-      const outputPath = job.info.outputPath!;
-      expect(fs.existsSync(outputPath)).toBe(true);
-      // Byte-level proof: decrypted init + decrypted segments equal the original fMP4 exactly.
-      expect(fs.readFileSync(outputPath).equals(fixture.plainFmp4)).toBe(true);
-      // Real ffprobe/ffmpeg verification already ran inside the pipeline (state reaches completed).
-      expect(updates).toContain('completed');
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (previousAllowed === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
-      else process.env.VIDDOCK_ALLOWED_ROOT = previousAllowed;
-    }
-  });
+      try {
+        await job.run();
+        expect(job.info.state).toBe('completed');
+        expect(job.info.error).toBeUndefined();
+        const outputPath = job.info.outputPath!;
+        expect(fs.existsSync(outputPath)).toBe(true);
+        // Byte-level proof: decrypted init + decrypted segments equal the original fMP4 exactly.
+        expect(fs.readFileSync(outputPath).equals(fixture.plainFmp4)).toBe(true);
+        // Real ffprobe/ffmpeg verification already ran inside the pipeline (state reaches completed).
+        expect(updates).toContain('completed');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        if (previousAllowed === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
+        else process.env.VIDDOCK_ALLOWED_ROOT = previousAllowed;
+      }
+    },
+  );
 });
 
 describe('SEC-D4: framing fails closed and oversized replies are surfaced', () => {
@@ -431,18 +440,18 @@ describe('SEC-D4: framing fails closed and oversized replies are surfaced', () =
 });
 
 describe('REL-D5: reserved output file is removed when publishing fails', () => {
-  it('a failed publish never leaves a 0-byte reserved file in the output folder', () => {
+  it('a failed publish never leaves a 0-byte reserved file in the output folder', async () => {
     const outDir = tempDir('publish-fail');
     const missingSource = path.join(outDir, 'does-not-exist.mp4');
-    expect(() => publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).toThrow();
+    await expect(publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).rejects.toThrow();
     expect(fs.readdirSync(outDir)).toHaveLength(0);
   });
 
-  it('a successful publish keeps the file', () => {
+  it('a successful publish keeps the file', async () => {
     const outDir = tempDir('publish-ok');
     const source = path.join(outDir, 'source.bin');
     fs.writeFileSync(source, 'payload');
-    const published = publishReservedOutput(source, outDir, 'Lecture', 'mp4');
+    const published = await publishReservedOutput(source, outDir, 'Lecture', 'mp4');
     expect(fs.readFileSync(published, 'utf8')).toBe('payload');
     expect(fs.readdirSync(outDir).sort()).toEqual(['Lecture.mp4']);
   });
@@ -501,13 +510,13 @@ describe('S1: superseded run cannot delete the replacement work dir', () => {
       expect(fs.existsSync(workDir)).toBe(true);
 
       // Simulate a late cleanup tail from the superseded run: must not delete the replacement's dir.
-      jobA.cleanup();
+      await jobA.cleanup();
       expect(fs.existsSync(workDir)).toBe(true);
 
       // The registered owner still releases the directory normally.
       manager.remove('race_task');
-      expect(fs.existsSync(workDir)).toBe(false);
       await manager.shutdown();
+      expect(fs.existsSync(workDir)).toBe(false);
     } finally {
       if (server) {
         (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
