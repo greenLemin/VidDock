@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { NativeDownloadRequest, TaskInfo } from '@viddock/shared';
 import { DownloadJob, ProgressTracker } from '../src/job.ts';
@@ -1249,5 +1251,135 @@ seg_init_0.ts
       }
     },
     30_000,
+  );
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'probes extensionless direct WebM URL and publishes a .webm file instead of fake .mp4',
+    async () => {
+      const execFileP = promisify(execFile);
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-extensionless-webm-'));
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+
+      const webmFixture = path.join(tmpDir, 'source.webm');
+      await execFileP(ffmpegBin!, [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=duration=1:size=64x64:rate=10',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=1:sample_rate=48000',
+        '-c:v',
+        'libvpx',
+        '-b:v',
+        '100k',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '32k',
+        '-shortest',
+        webmFixture,
+      ]);
+      const webmBytes = fs.readFileSync(webmFixture);
+
+      const webmServer = http.createServer((req, res) => {
+        const url = new URL(req.url || '/', `http://${req.headers.host}`);
+        if (url.pathname === '/stream' && url.searchParams.get('id') === '42') {
+          res.writeHead(200, { 'content-type': 'video/webm', 'content-length': String(webmBytes.length) });
+          res.end(webmBytes);
+          return;
+        }
+        res.writeHead(404).end('Not found');
+      });
+      await new Promise<void>((resolve) => webmServer.listen(0, '127.0.0.1', resolve));
+      const streamUrl = `http://127.0.0.1:${(webmServer.address() as AddressInfo).port}/stream?id=42`;
+
+      try {
+        const job = new DownloadJob(
+          {
+            taskId: 'job_extensionless_webm',
+            title: 'Extensionless WebM',
+            fileName: 'extensionless_webm',
+            container: 'auto',
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: outDir,
+            tracks: [{ type: 'direct', url: streamUrl }],
+            options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+          },
+          { workRoot: tmpDir, ffmpeg: ffmpegBin, ffprobe: ffprobeBin, onUpdate: () => {} },
+        );
+
+        await job.run();
+        expect(job.state).toBe('completed');
+        expect(job.info.outputPath).toBeDefined();
+        expect(job.info.outputPath!.endsWith('.webm')).toBe(true);
+        expect(fs.existsSync(job.info.outputPath!)).toBe(true);
+
+        const info = await probe(ffprobeBin!, job.info.outputPath!);
+        expect(info.streams.some((s) => s.codec_type === 'video' && s.codec_name === 'vp8')).toBe(true);
+        expect(info.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'opus')).toBe(true);
+      } finally {
+        webmServer.closeAllConnections();
+        await new Promise<void>((resolve) => webmServer.close(() => resolve()));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'fails with BAD_MEDIA instead of publishing fake .mp4 when extensionless direct URL returns HTML',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-extensionless-html-'));
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+
+      const htmlBody = Buffer.from('<!doctype html><html><body>Login required</body></html>');
+      const htmlServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html', 'content-length': String(htmlBody.length) });
+        res.end(htmlBody);
+      });
+      await new Promise<void>((resolve) => htmlServer.listen(0, '127.0.0.1', resolve));
+      const streamUrl = `http://127.0.0.1:${(htmlServer.address() as AddressInfo).port}/stream?id=bad`;
+
+      try {
+        const job = new DownloadJob(
+          {
+            taskId: 'job_extensionless_html',
+            title: 'Extensionless HTML',
+            fileName: 'extensionless_html',
+            container: 'auto',
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: outDir,
+            tracks: [{ type: 'direct', url: streamUrl }],
+            options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+          },
+          { workRoot: tmpDir, ffmpeg: ffmpegBin, ffprobe: ffprobeBin, onUpdate: () => {} },
+        );
+
+        await job.run();
+        expect(job.state).toBe('failed');
+        expect(job.info.errorCode).toBe('BAD_MEDIA');
+        expect(job.info.outputPath).toBeUndefined();
+        expect(fs.readdirSync(outDir)).toEqual([]);
+      } finally {
+        htmlServer.closeAllConnections();
+        await new Promise<void>((resolve) => htmlServer.close(() => resolve()));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
   );
 });
