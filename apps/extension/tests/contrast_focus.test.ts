@@ -59,7 +59,7 @@ describe('TASK-P1-05: WCAG 2.1 AA Contrast Ratios & Focus Rings', () => {
     const darkTertiary = match![2]!;
 
     expect(lightTertiary.toLowerCase()).toBe('#59595e');
-    expect(darkTertiary.toLowerCase()).toBe('#8e8e93');
+    expect(darkTertiary.toLowerCase()).toBe('#9e9ea5');
 
     // Contrast against light canvas #f5f5f7
     const lightRatio = contrastRatio('#f5f5f7', lightTertiary);
@@ -104,8 +104,23 @@ describe('TASK-P1-05: WCAG 2.1 AA Contrast Ratios & Focus Rings', () => {
       expect(contrastRatio(bg, lightTertiary)).toBeGreaterThanOrEqual(4.5);
     }
 
-    // Dark mode text vs canvas (#000000) and surface-secondary (#1c1c1e)
-    const darkBgs = ['#000000', '#1c1c1e'];
+    // Dark mode text vs canvas (#000000), surface-secondary (#1c1c1e),
+    // surface-elevated (#2c2c2e), and composited --bg-card-hover (#343436 over #000000)
+    const cardHoverMatch =
+      /--bg-card-hover:\s*light-dark\(rgba\(\d+,\s*\d+,\s*\d+,\s*[\d.]+\),\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)\);/.exec(
+        tokensCss,
+      );
+    expect(cardHoverMatch).not.toBeNull();
+    const darkCardHover = compositeRgbaOverHex(
+      parseInt(cardHoverMatch![1]!, 10),
+      parseInt(cardHoverMatch![2]!, 10),
+      parseInt(cardHoverMatch![3]!, 10),
+      parseFloat(cardHoverMatch![4]!),
+      '#000000',
+    );
+    expect(darkCardHover).toBe('#343436');
+
+    const darkBgs = ['#000000', '#1c1c1e', '#2c2c2e', darkCardHover];
     for (const bg of darkBgs) {
       expect(contrastRatio(bg, darkPrimary)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(bg, darkSecondary)).toBeGreaterThanOrEqual(4.5);
@@ -288,17 +303,86 @@ describe('TASK-P1-05: WCAG 2.1 AA Contrast Ratios & Focus Rings', () => {
     expect(redBgMatch).not.toBeNull();
 
     const darkRedText = redMatch![2]!;
-    expect(darkRedText.toLowerCase()).toBe('#ff6961');
+    expect(darkRedText.toLowerCase()).toBe('#ff8a80');
 
     const darkBgR = parseInt(redBgMatch![5]!, 10);
     const darkBgG = parseInt(redBgMatch![6]!, 10);
     const darkBgB = parseInt(redBgMatch![7]!, 10);
     const darkBgA = parseFloat(redBgMatch![8]!);
 
-    // Composited background on dark surface #1c1c1e
-    const compositedBg = compositeRgbaOverHex(darkBgR, darkBgG, darkBgB, darkBgA, '#1c1c1e');
-    const ratio = contrastRatio(darkRedText, compositedBg);
-    expect(ratio).toBeGreaterThanOrEqual(4.5);
+    // Composited background on dark surfaces: secondary (#1c1c1e), elevated (#2c2c2e), and hovered card (#343436)
+    for (const baseBg of ['#1c1c1e', '#2c2c2e', '#343436']) {
+      const compositedBg = compositeRgbaOverHex(darkBgR, darkBgG, darkBgB, darkBgA, baseBg);
+      const ratio = contrastRatio(darkRedText, compositedBg);
+      expect(ratio).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('verifies dark mode composited status-indigo pill achieves >= 4.5:1 contrast', () => {
+    const indigoMatch = /--status-indigo:\s*light-dark\(\s*(#[0-9a-fA-F]{6})\s*,\s*(#[0-9a-fA-F]{6})\s*\);/.exec(
+      tokensCss,
+    );
+    const indigoBgMatch =
+      /--status-indigo-bg:\s*light-dark\(rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\),\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)\);/.exec(
+        tokensCss,
+      );
+    expect(indigoMatch).not.toBeNull();
+    expect(indigoBgMatch).not.toBeNull();
+
+    const darkIndigoText = indigoMatch![2]!;
+    expect(darkIndigoText.toLowerCase()).toBe('#a5a4ff');
+
+    const darkBgR = parseInt(indigoBgMatch![5]!, 10);
+    const darkBgG = parseInt(indigoBgMatch![6]!, 10);
+    const darkBgB = parseInt(indigoBgMatch![7]!, 10);
+    const darkBgA = parseFloat(indigoBgMatch![8]!);
+
+    for (const baseBg of ['#1c1c1e', '#2c2c2e', '#343436']) {
+      const compositedBg = compositeRgbaOverHex(darkBgR, darkBgG, darkBgB, darkBgA, baseBg);
+      const ratio = contrastRatio(darkIndigoText, compositedBg);
+      expect(ratio).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('verifies popup .error-surface-message uses var(--text-primary) and achieves >= 4.5:1 over composited --status-red-bg', () => {
+    const popupCssPath = path.resolve(__dirname, '../src/popup/style.css');
+    const popupCss = fs.readFileSync(popupCssPath, 'utf8');
+
+    expect(popupCss).toMatch(/\.error-surface\s*\{[^}]*background:\s*var\(--status-red-bg\);/);
+    expect(popupCss).toMatch(/\.error-surface-message\s*\{[^}]*color:\s*var\(--text-primary\);/);
+
+    const primaryMatch = /--text-primary:\s*light-dark\(\s*(#[0-9a-fA-F]{6})\s*,\s*(#[0-9a-fA-F]{6})\s*\);/.exec(
+      tokensCss,
+    );
+    const redBgMatch =
+      /--status-red-bg:\s*light-dark\(rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\),\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)\);/.exec(
+        tokensCss,
+      );
+    expect(primaryMatch).not.toBeNull();
+    expect(redBgMatch).not.toBeNull();
+
+    const lightPrimary = primaryMatch![1]!;
+    const darkPrimary = primaryMatch![2]!;
+
+    const lightBgR = parseInt(redBgMatch![1]!, 10);
+    const lightBgG = parseInt(redBgMatch![2]!, 10);
+    const lightBgB = parseInt(redBgMatch![3]!, 10);
+    const lightBgA = parseFloat(redBgMatch![4]!);
+
+    const darkBgR = parseInt(redBgMatch![5]!, 10);
+    const darkBgG = parseInt(redBgMatch![6]!, 10);
+    const darkBgB = parseInt(redBgMatch![7]!, 10);
+    const darkBgA = parseFloat(redBgMatch![8]!);
+
+    for (const baseBg of ['#f5f5f7', '#ffffff']) {
+      const compositedBg = compositeRgbaOverHex(lightBgR, lightBgG, lightBgB, lightBgA, baseBg);
+      expect(contrastRatio(lightPrimary, compositedBg)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    for (const baseBg of ['#000000', '#1c1c1e', '#2c2c2e']) {
+      const compositedBg = compositeRgbaOverHex(darkBgR, darkBgG, darkBgB, darkBgA, baseBg);
+      expect(contrastRatio(darkPrimary, compositedBg)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it('verifies the dark-mode switch knob reaches >= 3:1 against the on-state track', () => {
