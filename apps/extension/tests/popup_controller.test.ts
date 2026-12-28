@@ -779,6 +779,77 @@ describe('Popup Controller & Host Warning Tests', () => {
     });
   });
 
+  it('binds #btn-download-all once across init() without duplicate startDownload calls', async () => {
+    const controller = new PopupController();
+    const btnDownloadAll = elements.get('btn-download-all')!;
+
+    await chrome.storage.local.set({ hasSeenOnboarding: true });
+
+    const items: MediaItem[] = [
+      {
+        id: 'init-item-1',
+        url: 'https://example.com/stream1.m3u8',
+        pageUrl: 'https://example.com',
+        tabId: 1,
+        title: 'Init Video 1',
+        kind: 'hls',
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: Date.now(),
+      },
+      {
+        id: 'init-item-2',
+        url: 'https://example.com/stream2.mp4',
+        pageUrl: 'https://example.com',
+        tabId: 1,
+        title: 'Init Video 2',
+        kind: 'direct',
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: Date.now(),
+      },
+    ];
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      if ((msg as { type?: string })?.type === 'getState') {
+        return {
+          ok: true,
+          data: {
+            tabId: 1,
+            tabTitle: 'Test',
+            tabUrl: 'https://example.com',
+            items,
+            tasks: [],
+            settings: {},
+            native: { connected: true, ffmpeg: '/usr/bin/ffmpeg', ffprobe: '/usr/bin/ffprobe' },
+            scanning: false,
+          },
+        } as never;
+      }
+      return { ok: true, data: { taskId: 'task-1' } } as never;
+    });
+
+    await controller.init();
+    expect(btnDownloadAll.classList.contains('hidden')).toBe(false);
+
+    btnDownloadAll.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      const startCalls = sendSpy.mock.calls.filter((call) => (call[0] as { type?: string })?.type === 'startDownload');
+      expect(startCalls.length).toBe(2);
+    });
+
+    controller.dispose();
+  });
+
   it('does not offer Audio Only for a video-only direct file without separate audio tracks', () => {
     const controller = new PopupController();
     const videoItem: MediaItem = {

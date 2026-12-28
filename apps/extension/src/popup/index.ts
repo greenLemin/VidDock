@@ -57,6 +57,56 @@ function clampPercent(value: number | undefined): number {
   return Math.min(100, Math.max(0, safe));
 }
 
+interface GroupedMediaItems {
+  mediasiteGroups: Map<string, MediaItem[]>;
+  otherItems: MediaItem[];
+}
+
+function groupMediaItems(items: readonly MediaItem[]): GroupedMediaItems {
+  const mediasiteGroups = new Map<string, MediaItem[]>();
+  const otherItems: MediaItem[] = [];
+
+  for (const item of items) {
+    if (item.source === 'mediasite' && item.groupId) {
+      const group = mediasiteGroups.get(item.groupId) || [];
+      group.push(item);
+      mediasiteGroups.set(item.groupId, group);
+    } else {
+      otherItems.push(item);
+    }
+  }
+
+  return { mediasiteGroups, otherItems };
+}
+
+function createSelectChevron(): HTMLSpanElement {
+  const chevron = document.createElement('span');
+  chevron.className = 'select-chevron';
+  chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+  return chevron;
+}
+
+function createStyledSelect(options: {
+  wrapperClassName?: string;
+  selectClassName: string;
+  ariaLabel: string;
+  focusKey: string;
+  focusItemId: string;
+}): { wrapper: HTMLDivElement; select: HTMLSelectElement } {
+  const wrapper = document.createElement('div');
+  wrapper.className = options.wrapperClassName ? `select-wrapper ${options.wrapperClassName}` : 'select-wrapper';
+
+  const select = document.createElement('select');
+  select.className = options.selectClassName;
+  select.setAttribute('aria-label', options.ariaLabel);
+  select.setAttribute(FOCUS_KEY_ATTR, options.focusKey);
+  select.setAttribute(FOCUS_ITEM_ATTR, options.focusItemId);
+
+  wrapper.appendChild(select);
+  wrapper.appendChild(createSelectChevron());
+  return { wrapper, select };
+}
+
 const FOCUS_KEY_ATTR = 'data-focus-key';
 const FOCUS_ITEM_ATTR = 'data-focus-item';
 
@@ -412,16 +462,7 @@ export class PopupController {
       this.toggleSelectAll(Boolean(chkSelectAll.checked));
     });
 
-    const btnDownloadAll = document.getElementById('btn-download-all');
-    if (
-      btnDownloadAll &&
-      !(btnDownloadAll as unknown as { _hasDownloadAllListener?: boolean })._hasDownloadAllListener
-    ) {
-      (btnDownloadAll as unknown as { _hasDownloadAllListener?: boolean })._hasDownloadAllListener = true;
-      btnDownloadAll.addEventListener('click', () => {
-        this.downloadAll();
-      });
-    }
+    this.bindDownloadAllListener(document.getElementById('btn-download-all'));
 
     document.addEventListener('keydown', (e: KeyboardEvent) => {
       const modal = document.getElementById('onboarding-modal');
@@ -475,6 +516,15 @@ export class PopupController {
           }
         }
       }
+    });
+  }
+
+  private bindDownloadAllListener(btnDownloadAll: HTMLElement | null): void {
+    const guarded = btnDownloadAll as (HTMLElement & { _hasDownloadAllListener?: boolean }) | null;
+    if (!guarded || guarded._hasDownloadAllListener) return;
+    guarded._hasDownloadAllListener = true;
+    guarded.addEventListener('click', () => {
+      this.downloadAll();
     });
   }
 
@@ -808,14 +858,10 @@ export class PopupController {
 
   getDownloadableIds(): string[] {
     if (!this.state?.items) return [];
+    const { mediasiteGroups, otherItems } = groupMediaItems(this.state.items);
     const ids: string[] = [];
-    const mediasiteGroups = new Map<string, MediaItem[]>();
-    for (const item of this.state.items) {
-      if (item.source === 'mediasite' && item.groupId) {
-        const g = mediasiteGroups.get(item.groupId) || [];
-        g.push(item);
-        mediasiteGroups.set(item.groupId, g);
-      } else if (!item.unsupportedReason) {
+    for (const item of otherItems) {
+      if (!item.unsupportedReason) {
         ids.push(item.id);
       }
     }
@@ -976,18 +1022,7 @@ export class PopupController {
     mediaList.innerHTML = '';
 
     // Group Mediasite items with groupId into a unified presentation card
-    const mediasiteGroups = new Map<string, MediaItem[]>();
-    const otherItems: MediaItem[] = [];
-
-    for (const item of items) {
-      if (item.source === 'mediasite' && item.groupId) {
-        const group = mediasiteGroups.get(item.groupId) || [];
-        group.push(item);
-        mediasiteGroups.set(item.groupId, group);
-      } else {
-        otherItems.push(item);
-      }
-    }
+    const { mediasiteGroups, otherItems } = groupMediaItems(items);
 
     const totalCards = mediasiteGroups.size + otherItems.length;
     if (countBadge) {
@@ -1011,14 +1046,7 @@ export class PopupController {
       }
     }
 
-    if (btnDownloadAll) {
-      if (!(btnDownloadAll as unknown as { _hasDownloadAllListener?: boolean })._hasDownloadAllListener) {
-        (btnDownloadAll as unknown as { _hasDownloadAllListener?: boolean })._hasDownloadAllListener = true;
-        btnDownloadAll.addEventListener('click', () => {
-          this.downloadAll();
-        });
-      }
-    }
+    this.bindDownloadAllListener(btnDownloadAll);
 
     for (const [groupId, groupItems] of mediasiteGroups.entries()) {
       const card = this.createMediasitePresentationCard(groupId, groupItems, showSelection);
@@ -1082,34 +1110,37 @@ export class PopupController {
     }
   }
 
-  private createMediaCard(item: MediaItem, showSelection = true): HTMLElement {
-    const card = document.createElement('div');
-    card.className = 'media-card';
-    card.setAttribute('data-item-id', item.id);
-
-    // Top Row: Checkbox, Stream Badge, Live Indicator, Duration
+  private createCardTopRow(options: {
+    selectionId: string;
+    checkboxAriaLabel: string;
+    showCheckbox: boolean;
+    badgeClassName: string;
+    badgeText: string;
+    isLive?: boolean;
+    durationSec?: number;
+  }): HTMLDivElement {
     const topRow = document.createElement('div');
     topRow.className = 'media-card-top';
 
     const topLeft = document.createElement('div');
     topLeft.className = 'media-top-left';
 
-    if (showSelection && !item.unsupportedReason) {
+    if (options.showCheckbox) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.className = 'media-select-checkbox';
-      checkbox.setAttribute('aria-label', `Select ${item.title} for download`);
+      checkbox.setAttribute('aria-label', options.checkboxAriaLabel);
       checkbox.setAttribute(FOCUS_KEY_ATTR, 'media-checkbox');
-      checkbox.setAttribute(FOCUS_ITEM_ATTR, item.id);
-      checkbox.checked = this.selectedItemIds.has(item.id);
+      checkbox.setAttribute(FOCUS_ITEM_ATTR, options.selectionId);
+      checkbox.checked = this.selectedItemIds.has(options.selectionId);
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) {
-          this.unselectedItemIds.delete(item.id);
-          this.selectedItemIds.add(item.id);
+          this.unselectedItemIds.delete(options.selectionId);
+          this.selectedItemIds.add(options.selectionId);
           this.allDeselected = false;
         } else {
-          this.unselectedItemIds.add(item.id);
-          this.selectedItemIds.delete(item.id);
+          this.unselectedItemIds.add(options.selectionId);
+          this.selectedItemIds.delete(options.selectionId);
           if (this.selectedItemIds.size === 0) {
             this.allDeselected = true;
           }
@@ -1120,11 +1151,11 @@ export class PopupController {
     }
 
     const badge = document.createElement('span');
-    badge.className = `badge-stream badge-${item.kind === 'hls' ? 'hls' : item.kind === 'dash' ? 'dash' : item.source === 'mediasite' ? 'mediasite' : 'direct'}`;
-    badge.textContent = item.source === 'mediasite' ? 'Mediasite' : item.kind.toUpperCase();
+    badge.className = options.badgeClassName;
+    badge.textContent = options.badgeText;
     topLeft.appendChild(badge);
 
-    if (item.isLive) {
+    if (options.isLive) {
       const liveBadge = document.createElement('span');
       liveBadge.className = 'badge-live';
       liveBadge.innerHTML = `<span class="live-dot"></span>LIVE`;
@@ -1132,71 +1163,67 @@ export class PopupController {
     }
     topRow.appendChild(topLeft);
 
-    if (item.durationSec) {
+    if (options.durationSec && options.durationSec > 0) {
       const duration = document.createElement('span');
       duration.className = 'media-duration';
-      duration.textContent = formatDuration(item.durationSec);
+      duration.textContent = formatDuration(options.durationSec);
       topRow.appendChild(duration);
     }
-    card.appendChild(topRow);
 
-    // Body Row: Video Poster Thumbnail (if present) and Title
-    const posterUrl = (item as unknown as { posterUrl?: string }).posterUrl || item.thumbnail;
+    return topRow;
+  }
+
+  private createCardTitleSection(
+    titleText: string,
+    posterUrl: string | undefined,
+    context: PosterUrlContext,
+  ): HTMLElement {
     const title = document.createElement('h3');
     title.className = 'media-title';
-    title.textContent = item.title;
-    title.title = item.title;
+    title.textContent = titleText;
+    title.title = titleText;
 
-    if (posterUrl) {
-      const bodyRow = document.createElement('div');
-      bodyRow.className = 'media-body-row';
-      bodyRow.appendChild(
-        this.createPosterThumbnail(posterUrl, `Thumbnail for ${item.title}`, {
-          pageUrl: item.pageUrl,
-          mediaUrl: item.url,
-        }),
-      );
-
-      const contentCol = document.createElement('div');
-      contentCol.className = 'media-body-content';
-      contentCol.appendChild(title);
-      bodyRow.appendChild(contentCol);
-
-      card.appendChild(bodyRow);
-    } else {
-      card.appendChild(title);
+    if (!posterUrl) {
+      return title;
     }
 
-    // Quality Selector Dropdown
-    const controlsRow = document.createElement('div');
-    controlsRow.className = 'media-controls-row';
+    const bodyRow = document.createElement('div');
+    bodyRow.className = 'media-body-row';
+    bodyRow.appendChild(this.createPosterThumbnail(posterUrl, `Thumbnail for ${titleText}`, context));
 
-    const selectWrapper = document.createElement('div');
-    selectWrapper.className = 'select-wrapper';
+    const contentCol = document.createElement('div');
+    contentCol.className = 'media-body-content';
+    contentCol.appendChild(title);
+    bodyRow.appendChild(contentCol);
+    return bodyRow;
+  }
 
-    const select = document.createElement('select');
-    select.className = 'select-apple';
-    select.setAttribute('aria-label', `Select quality for ${item.title}`);
+  private createQualitySelect(options: {
+    selectionKey: string;
+    title: string;
+    rawQualities?: Quality[];
+    allowAudioOnly: boolean;
+  }): HTMLDivElement {
+    const { wrapper: selectWrapper, select } = createStyledSelect({
+      selectClassName: 'select-apple',
+      ariaLabel: `Select quality for ${options.title}`,
+      focusKey: 'quality',
+      focusItemId: options.selectionKey,
+    });
 
-    const qualities = item.qualities && item.qualities.length > 0 ? item.qualities : [{ id: 'q0', label: 'Default' }];
+    const qualities =
+      options.rawQualities && options.rawQualities.length > 0 ? options.rawQualities : [{ id: 'q0', label: 'Default' }];
 
     const preferredQuality = selectPreferredQuality(
-      item.qualities ?? [],
+      options.rawQualities ?? [],
       this.state?.settings?.preferredQuality ?? 'best',
     );
 
-    // Audio extraction is only meaningful when a separate audio rendition
-    // exists, or when the item itself is already audio-only.
-    const canOfferAudioOnly =
-      !item.isLive &&
-      (item as unknown as { type?: string }).type !== 'audio' &&
-      (item.audioTracks.length > 0 || !item.hasVideo);
-
-    const rememberedQuality = this.selectedQualities.get(item.id);
+    const rememberedQuality = this.selectedQualities.get(options.selectionKey);
     const selectedQ =
       rememberedQuality !== undefined &&
       (qualities.some((quality) => quality.id === rememberedQuality) ||
-        (rememberedQuality === 'audio-only' && canOfferAudioOnly))
+        (rememberedQuality === 'audio-only' && options.allowAudioOnly))
         ? rememberedQuality
         : preferredQuality?.id || qualities[0]?.id || 'q0';
 
@@ -1208,7 +1235,7 @@ export class PopupController {
       select.appendChild(opt);
     }
 
-    if (canOfferAudioOnly) {
+    if (options.allowAudioOnly) {
       const audioOpt = document.createElement('option');
       audioOpt.value = 'audio-only';
       audioOpt.textContent = 'Audio Only (M4A)';
@@ -1217,23 +1244,237 @@ export class PopupController {
     }
 
     select.addEventListener('change', () => {
-      this.selectedQualities.set(item.id, select.value);
+      this.selectedQualities.set(options.selectionKey, select.value);
     });
-    select.setAttribute(FOCUS_KEY_ATTR, 'quality');
-    select.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
-    const chevron = document.createElement('span');
-    chevron.className = 'select-chevron';
-    chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-    selectWrapper.appendChild(select);
-    selectWrapper.appendChild(chevron);
     // A single-choice quality control is noise: hide it and keep the implicit
     // preference. (It stays in the DOM so existing harness/controller lookups
     // and the audio-only edge case keep working.)
-    if (qualities.length <= 1 && !canOfferAudioOnly) {
+    if (qualities.length <= 1 && !options.allowAudioOnly) {
       selectWrapper.classList.add('hidden');
     }
+
+    return selectWrapper;
+  }
+
+  private createSubtitleSelect(options: {
+    selectionKey: string;
+    title: string;
+    subtitles: NonNullable<MediaItem['subtitles']>;
+  }): HTMLDivElement {
+    const { wrapper: subWrapper, select: subSelect } = createStyledSelect({
+      wrapperClassName: 'subtitle-wrapper',
+      selectClassName: 'select-apple subtitle-select',
+      ariaLabel: `Subtitles for ${options.title}`,
+      focusKey: 'subtitle',
+      focusItemId: options.selectionKey,
+    });
+
+    const optAll = document.createElement('option');
+    optAll.value = 'all';
+    optAll.textContent = 'All Subtitles';
+    subSelect.appendChild(optAll);
+
+    const optNone = document.createElement('option');
+    optNone.value = 'none';
+    optNone.textContent = 'No Subtitles';
+    subSelect.appendChild(optNone);
+
+    const currentSub =
+      this.selectedSubtitles.get(options.selectionKey) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+
+    for (const sub of options.subtitles) {
+      const optSub = document.createElement('option');
+      optSub.value = sub.id;
+      optSub.textContent = sub.label || sub.language || sub.id;
+      if (sub.id === currentSub) optSub.selected = true;
+      subSelect.appendChild(optSub);
+    }
+
+    if (currentSub === 'all') optAll.selected = true;
+    else if (currentSub === 'none') optNone.selected = true;
+
+    subSelect.addEventListener('change', () => {
+      this.selectedSubtitles.set(options.selectionKey, subSelect.value);
+    });
+
+    return subWrapper;
+  }
+
+  private createDualStreamLayoutControl(
+    layoutKey: string,
+    title: string,
+    fallbackLayout?: DualStreamLayout,
+  ): HTMLDivElement {
+    const layoutGroup = document.createElement('div');
+    layoutGroup.className = 'mediasite-layout-group';
+
+    const layoutLabel = document.createElement('span');
+    layoutLabel.className = 'mediasite-layout-label';
+    layoutLabel.textContent = 'Dual-Stream Layout:';
+    layoutGroup.appendChild(layoutLabel);
+
+    const segmented = document.createElement('div');
+    segmented.className = 'segmented-control';
+    segmented.setAttribute('role', 'radiogroup');
+    segmented.setAttribute('aria-label', `Dual-stream layout for ${title}`);
+
+    const layouts: { id: DualStreamLayout; label: string }[] = [
+      { id: 'side-by-side', label: 'Side-by-Side' },
+      { id: 'pip', label: 'PiP' },
+      { id: 'multi-track', label: 'Tracks' },
+      { id: 'separate', label: 'Separate' },
+    ];
+
+    const currentLayout =
+      this.selectedLayouts.get(layoutKey) || this.state?.settings?.dualStreamLayout || fallbackLayout || 'side-by-side';
+
+    layouts.forEach((l) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
+      btn.textContent = l.label;
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('data-layout', l.id);
+      btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
+      btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
+      btn.setAttribute(FOCUS_ITEM_ATTR, layoutKey);
+      btn.addEventListener('click', () => {
+        this.selectedLayouts.set(layoutKey, l.id);
+        this.markSegmentedSelection(segmented, btn);
+      });
+      segmented.appendChild(btn);
+    });
+
+    layoutGroup.appendChild(segmented);
+    return layoutGroup;
+  }
+
+  private createStopLiveButton(options: {
+    taskId: string;
+    className: string;
+    ariaLabel: string;
+    width?: string;
+    marginTop?: string;
+    focusItemId?: string;
+  }): HTMLButtonElement {
+    const btnStop = document.createElement('button');
+    btnStop.type = 'button';
+    btnStop.className = options.className;
+    if (options.width) {
+      btnStop.style.width = options.width;
+    }
+    if (options.marginTop) {
+      btnStop.style.marginTop = options.marginTop;
+    }
+    btnStop.textContent = 'Stop & Save';
+    btnStop.setAttribute('aria-label', options.ariaLabel);
+    if (options.focusItemId !== undefined) {
+      btnStop.setAttribute(FOCUS_KEY_ATTR, 'stop-live');
+      btnStop.setAttribute(FOCUS_ITEM_ATTR, options.focusItemId);
+    }
+    btnStop.addEventListener('click', async () => {
+      btnStop.disabled = true;
+      btnStop.textContent = 'Stopping...';
+      await chrome.runtime.sendMessage({
+        type: 'taskAction',
+        taskId: options.taskId,
+        action: 'stop',
+      });
+      this.scheduleTimer(() => {
+        void this.refreshState();
+      }, 500);
+    });
+    return btnStop;
+  }
+
+  private createPrimaryDownloadButton(options: {
+    unsupportedReason?: string;
+    needsCompanion: boolean;
+    innerHTML: string;
+    ariaLabel: string;
+    focusItemId: string;
+    onDownload: () => Promise<void>;
+  }): HTMLButtonElement {
+    const btnDownload = document.createElement('button');
+    btnDownload.type = 'button';
+    btnDownload.className = 'btn-primary';
+    btnDownload.style.width = '100%';
+
+    if (options.unsupportedReason) {
+      btnDownload.disabled = true;
+      btnDownload.style.opacity = '0.6';
+      btnDownload.textContent = options.unsupportedReason;
+    } else if (options.needsCompanion) {
+      btnDownload.textContent = 'Install companion to download';
+      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
+      btnDownload.addEventListener('click', () => {
+        if (typeof chrome.runtime.openOptionsPage === 'function') {
+          void chrome.runtime.openOptionsPage();
+        } else {
+          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+        }
+      });
+    } else {
+      btnDownload.innerHTML = options.innerHTML;
+      btnDownload.setAttribute('aria-label', options.ariaLabel);
+      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+      btnDownload.setAttribute(FOCUS_ITEM_ATTR, options.focusItemId);
+      btnDownload.addEventListener('click', async () => {
+        await options.onDownload();
+        this.scheduleTimer(() => {
+          void this.refreshState();
+        }, 500);
+      });
+    }
+
+    return btnDownload;
+  }
+
+  private createMediaCard(item: MediaItem, showSelection = true): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'media-card';
+    card.setAttribute('data-item-id', item.id);
+
+    // Top Row: Checkbox, Stream Badge, Live Indicator, Duration
+    card.appendChild(
+      this.createCardTopRow({
+        selectionId: item.id,
+        checkboxAriaLabel: `Select ${item.title} for download`,
+        showCheckbox: showSelection && !item.unsupportedReason,
+        badgeClassName: `badge-stream badge-${item.kind === 'hls' ? 'hls' : item.kind === 'dash' ? 'dash' : item.source === 'mediasite' ? 'mediasite' : 'direct'}`,
+        badgeText: item.source === 'mediasite' ? 'Mediasite' : item.kind.toUpperCase(),
+        isLive: item.isLive,
+        durationSec: item.durationSec,
+      }),
+    );
+
+    // Body Row: Video Poster Thumbnail (if present) and Title
+    const posterUrl = (item as unknown as { posterUrl?: string }).posterUrl || item.thumbnail;
+    card.appendChild(
+      this.createCardTitleSection(item.title, posterUrl, {
+        pageUrl: item.pageUrl,
+        mediaUrl: item.url,
+      }),
+    );
+
+    // Quality Selector Dropdown
+    const controlsRow = document.createElement('div');
+    controlsRow.className = 'media-controls-row';
+
+    // Audio extraction is only meaningful when a separate audio rendition
+    // exists, or when the item itself is already audio-only.
+    const canOfferAudioOnly =
+      !item.isLive &&
+      (item as unknown as { type?: string }).type !== 'audio' &&
+      (item.audioTracks.length > 0 || !item.hasVideo);
+
+    const selectWrapper = this.createQualitySelect({
+      selectionKey: item.id,
+      title: item.title,
+      rawQualities: item.qualities,
+      allowAudioOnly: canOfferAudioOnly,
+    });
     controlsRow.appendChild(selectWrapper);
 
     let subtitleControlAdded = false;
@@ -1241,50 +1482,13 @@ export class PopupController {
     // Subtitle Track Selection
     if (item.subtitles && item.subtitles.length > 0) {
       subtitleControlAdded = true;
-      const subWrapper = document.createElement('div');
-      subWrapper.className = 'select-wrapper subtitle-wrapper';
-
-      const subSelect = document.createElement('select');
-      subSelect.className = 'select-apple subtitle-select';
-      subSelect.setAttribute('aria-label', `Subtitles for ${item.title}`);
-
-      const optAll = document.createElement('option');
-      optAll.value = 'all';
-      optAll.textContent = 'All Subtitles';
-      subSelect.appendChild(optAll);
-
-      const optNone = document.createElement('option');
-      optNone.value = 'none';
-      optNone.textContent = 'No Subtitles';
-      subSelect.appendChild(optNone);
-
-      const currentSub =
-        this.selectedSubtitles.get(item.id) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
-
-      for (const sub of item.subtitles) {
-        const optSub = document.createElement('option');
-        optSub.value = sub.id;
-        optSub.textContent = sub.label || sub.language || sub.id;
-        if (sub.id === currentSub) optSub.selected = true;
-        subSelect.appendChild(optSub);
-      }
-
-      if (currentSub === 'all') optAll.selected = true;
-      else if (currentSub === 'none') optNone.selected = true;
-
-      subSelect.addEventListener('change', () => {
-        this.selectedSubtitles.set(item.id, subSelect.value);
-      });
-      subSelect.setAttribute(FOCUS_KEY_ATTR, 'subtitle');
-      subSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
-
-      const subChevron = document.createElement('span');
-      subChevron.className = 'select-chevron';
-      subChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-      subWrapper.appendChild(subSelect);
-      subWrapper.appendChild(subChevron);
-      controlsRow.appendChild(subWrapper);
+      controlsRow.appendChild(
+        this.createSubtitleSelect({
+          selectionKey: item.id,
+          title: item.title,
+          subtitles: item.subtitles,
+        }),
+      );
     }
 
     if (!subtitleControlAdded && selectWrapper.classList.contains('hidden')) {
@@ -1294,49 +1498,7 @@ export class PopupController {
 
     // Mediasite Layout Selector if applicable
     if (item.source === 'mediasite' || item.groupId) {
-      const layoutGroup = document.createElement('div');
-      layoutGroup.className = 'mediasite-layout-group';
-
-      const layoutLabel = document.createElement('span');
-      layoutLabel.className = 'mediasite-layout-label';
-      layoutLabel.textContent = 'Dual-Stream Layout:';
-      layoutGroup.appendChild(layoutLabel);
-
-      const segmented = document.createElement('div');
-      segmented.className = 'segmented-control';
-      segmented.setAttribute('role', 'radiogroup');
-      segmented.setAttribute('aria-label', `Dual-stream layout for ${item.title}`);
-
-      const layouts: { id: DualStreamLayout; label: string }[] = [
-        { id: 'side-by-side', label: 'Side-by-Side' },
-        { id: 'pip', label: 'PiP' },
-        { id: 'multi-track', label: 'Tracks' },
-        { id: 'separate', label: 'Separate' },
-      ];
-
-      const layoutKey = item.groupId || item.id;
-      const currentLayout =
-        this.selectedLayouts.get(layoutKey) || this.state?.settings?.dualStreamLayout || item.layout || 'side-by-side';
-
-      layouts.forEach((l) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
-        btn.textContent = l.label;
-        btn.setAttribute('role', 'radio');
-        btn.setAttribute('data-layout', l.id);
-        btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
-        btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
-        btn.setAttribute(FOCUS_ITEM_ATTR, layoutKey);
-        btn.addEventListener('click', () => {
-          this.selectedLayouts.set(layoutKey, l.id);
-          this.markSegmentedSelection(segmented, btn);
-        });
-        segmented.appendChild(btn);
-      });
-
-      layoutGroup.appendChild(segmented);
-      card.appendChild(layoutGroup);
+      card.appendChild(this.createDualStreamLayoutControl(item.groupId || item.id, item.title, item.layout));
     }
 
     // Live Stream Controls if applicable
@@ -1370,12 +1532,12 @@ export class PopupController {
       durLabel.textContent = 'Duration:';
       durPicker.appendChild(durLabel);
 
-      const durSelectWrapper = document.createElement('div');
-      durSelectWrapper.className = 'select-wrapper';
-
-      const durSelect = document.createElement('select');
-      durSelect.className = 'select-apple select-duration';
-      durSelect.setAttribute('aria-label', `Select live capture duration for ${item.title}`);
+      const { wrapper: durSelectWrapper, select: durSelect } = createStyledSelect({
+        selectClassName: 'select-apple select-duration',
+        ariaLabel: `Select live capture duration for ${item.title}`,
+        focusKey: 'duration',
+        focusItemId: item.id,
+      });
 
       const durations = [
         { seconds: 300, label: '5 minutes' },
@@ -1397,15 +1559,7 @@ export class PopupController {
       durSelect.addEventListener('change', () => {
         this.selectedLiveDurations.set(item.id, Number(durSelect.value));
       });
-      durSelect.setAttribute(FOCUS_KEY_ATTR, 'duration');
-      durSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
-      const chevron = document.createElement('span');
-      chevron.className = 'select-chevron';
-      chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-      durSelectWrapper.appendChild(durSelect);
-      durSelectWrapper.appendChild(chevron);
       durPicker.appendChild(durSelectWrapper);
 
       modes.forEach((m) => {
@@ -1444,74 +1598,37 @@ export class PopupController {
       : undefined;
 
     if (activeLiveTask) {
-      const btnStop = document.createElement('button');
-      btnStop.type = 'button';
-      btnStop.className = 'btn-primary btn-stop btn-stop-live';
-      btnStop.style.width = '100%';
-      btnStop.textContent = 'Stop & Save';
-      btnStop.setAttribute('aria-label', `Stop and save recording for ${item.title}`);
-      btnStop.setAttribute(FOCUS_KEY_ATTR, 'stop-live');
-      btnStop.setAttribute(FOCUS_ITEM_ATTR, item.id);
-      btnStop.addEventListener('click', async () => {
-        btnStop.disabled = true;
-        btnStop.textContent = 'Stopping...';
-        await chrome.runtime.sendMessage({
-          type: 'taskAction',
+      card.appendChild(
+        this.createStopLiveButton({
           taskId: activeLiveTask.id,
-          action: 'stop',
-        });
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
-      });
-      card.appendChild(btnStop);
+          className: 'btn-primary btn-stop btn-stop-live',
+          ariaLabel: `Stop and save recording for ${item.title}`,
+          width: '100%',
+          focusItemId: item.id,
+        }),
+      );
       return card;
     }
 
     // Download / Record Button
-    const btnDownload = document.createElement('button');
-    btnDownload.type = 'button';
-    btnDownload.className = 'btn-primary';
-    btnDownload.style.width = '100%';
-
-    const needsCompanion =
+    const needsCompanion = Boolean(
       this.state?.native !== undefined &&
       !this.state.native.connected &&
-      (item.kind !== 'direct' || !this.state.settings?.directViaChrome || item.isLive);
-    if (item.unsupportedReason) {
-      btnDownload.disabled = true;
-      btnDownload.style.opacity = '0.6';
-      btnDownload.textContent = item.unsupportedReason;
-    } else if (needsCompanion) {
-      btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
-      btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
-      });
-    } else {
-      btnDownload.innerHTML = item.isLive
-        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
-        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
-      btnDownload.setAttribute(
-        'aria-label',
-        item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
-      );
-      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
-      btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+      (item.kind !== 'direct' || !this.state.settings?.directViaChrome || item.isLive),
+    );
 
-      btnDownload.addEventListener('click', async () => {
-        await this.downloadMediaItem(item, card);
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
-      });
-    }
-
-    card.appendChild(btnDownload);
+    card.appendChild(
+      this.createPrimaryDownloadButton({
+        unsupportedReason: item.unsupportedReason,
+        needsCompanion,
+        innerHTML: item.isLive
+          ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
+          : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`,
+        ariaLabel: item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
+        focusItemId: item.id,
+        onDownload: () => this.downloadMediaItem(item, card),
+      }),
+    );
     return card;
   }
 
@@ -1522,52 +1639,18 @@ export class PopupController {
     card.setAttribute('data-presentation-id', groupId);
 
     // Top Row: Checkbox, Stream Badge and Duration
-    const topRow = document.createElement('div');
-    topRow.className = 'media-card-top';
-
-    const topLeft = document.createElement('div');
-    topLeft.className = 'media-top-left';
-
     const isUnsupported = items.some((i) => i.unsupportedReason);
-    if (showSelection && !isUnsupported) {
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.className = 'media-select-checkbox';
-      checkbox.setAttribute('aria-label', `Select ${groupId} presentation for download`);
-      checkbox.setAttribute(FOCUS_KEY_ATTR, 'media-checkbox');
-      checkbox.setAttribute(FOCUS_ITEM_ATTR, groupId);
-      checkbox.checked = this.selectedItemIds.has(groupId);
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) {
-          this.unselectedItemIds.delete(groupId);
-          this.selectedItemIds.add(groupId);
-          this.allDeselected = false;
-        } else {
-          this.unselectedItemIds.add(groupId);
-          this.selectedItemIds.delete(groupId);
-          if (this.selectedItemIds.size === 0) {
-            this.allDeselected = true;
-          }
-        }
-        this.updateBatchSelectionUI();
-      });
-      topLeft.appendChild(checkbox);
-    }
-
-    const badge = document.createElement('span');
-    badge.className = 'badge-stream badge-mediasite';
-    badge.textContent = 'Mediasite';
-    topLeft.appendChild(badge);
-    topRow.appendChild(topLeft);
-
     const maxDuration = Math.max(...items.map((i) => i.durationSec || 0));
-    if (maxDuration > 0) {
-      const duration = document.createElement('span');
-      duration.className = 'media-duration';
-      duration.textContent = formatDuration(maxDuration);
-      topRow.appendChild(duration);
-    }
-    card.appendChild(topRow);
+    card.appendChild(
+      this.createCardTopRow({
+        selectionId: groupId,
+        checkboxAriaLabel: `Select ${groupId} presentation for download`,
+        showCheckbox: showSelection && !isUnsupported,
+        badgeClassName: 'badge-stream badge-mediasite',
+        badgeText: 'Mediasite',
+        durationSec: maxDuration,
+      }),
+    );
 
     // Presentation Title
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
@@ -1580,30 +1663,12 @@ export class PopupController {
       primaryItem.thumbnail ||
       items.find((i) => (i as unknown as { posterUrl?: string }).posterUrl || i.thumbnail)?.thumbnail;
 
-    const title = document.createElement('h3');
-    title.className = 'media-title';
-    title.textContent = titleText;
-    title.title = titleText;
-
-    if (posterUrl) {
-      const bodyRow = document.createElement('div');
-      bodyRow.className = 'media-body-row';
-      bodyRow.appendChild(
-        this.createPosterThumbnail(posterUrl, `Thumbnail for ${titleText}`, {
-          pageUrl: primaryItem.pageUrl,
-          mediaUrl: primaryItem.url,
-        }),
-      );
-
-      const contentCol = document.createElement('div');
-      contentCol.className = 'media-body-content';
-      contentCol.appendChild(title);
-      bodyRow.appendChild(contentCol);
-
-      card.appendChild(bodyRow);
-    } else {
-      card.appendChild(title);
-    }
+    card.appendChild(
+      this.createCardTitleSection(titleText, posterUrl, {
+        pageUrl: primaryItem.pageUrl,
+        mediaUrl: primaryItem.url,
+      }),
+    );
 
     // Detected Feeds Row
     const feedsRow = document.createElement('div');
@@ -1628,183 +1693,44 @@ export class PopupController {
     // Quality Selector Dropdown
     const controlsRow = document.createElement('div');
     controlsRow.className = 'media-controls-row';
-
-    const selectWrapper = document.createElement('div');
-    selectWrapper.className = 'select-wrapper';
-
-    const select = document.createElement('select');
-    select.className = 'select-apple';
-    select.setAttribute('aria-label', `Select quality for ${titleText}`);
-
-    const qualities =
-      primaryItem.qualities && primaryItem.qualities.length > 0
-        ? primaryItem.qualities
-        : [{ id: 'q0', label: 'Default' }];
-
-    const preferredQuality = selectPreferredQuality(
-      primaryItem.qualities ?? [],
-      this.state?.settings?.preferredQuality ?? 'best',
+    controlsRow.appendChild(
+      this.createQualitySelect({
+        selectionKey: groupId,
+        title: titleText,
+        rawQualities: primaryItem.qualities,
+        allowAudioOnly: false,
+      }),
     );
-    const selectedQ = this.selectedQualities.get(groupId) || preferredQuality?.id || qualities[0]?.id || 'q0';
-
-    for (const q of qualities) {
-      const opt = document.createElement('option');
-      opt.value = q.id;
-      opt.textContent = q.label;
-      if (q.id === selectedQ) opt.selected = true;
-      select.appendChild(opt);
-    }
-
-    select.addEventListener('change', () => {
-      this.selectedQualities.set(groupId, select.value);
-    });
-    select.setAttribute(FOCUS_KEY_ATTR, 'quality');
-    select.setAttribute(FOCUS_ITEM_ATTR, groupId);
-
-    const chevron = document.createElement('span');
-    chevron.className = 'select-chevron';
-    chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-    selectWrapper.appendChild(select);
-    selectWrapper.appendChild(chevron);
-    if (qualities.length <= 1) {
-      selectWrapper.classList.add('hidden');
-    }
-    controlsRow.appendChild(selectWrapper);
 
     // Subtitle selection for the presentation group (shared by all feeds).
     if (primaryItem.subtitles && primaryItem.subtitles.length > 0) {
-      const subWrapper = document.createElement('div');
-      subWrapper.className = 'select-wrapper subtitle-wrapper';
-
-      const subSelect = document.createElement('select');
-      subSelect.className = 'select-apple subtitle-select';
-      subSelect.setAttribute('aria-label', `Subtitles for ${titleText}`);
-
-      const optAll = document.createElement('option');
-      optAll.value = 'all';
-      optAll.textContent = 'All Subtitles';
-      subSelect.appendChild(optAll);
-
-      const optNone = document.createElement('option');
-      optNone.value = 'none';
-      optNone.textContent = 'No Subtitles';
-      subSelect.appendChild(optNone);
-
-      const currentSub =
-        this.selectedSubtitles.get(groupId) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
-
-      for (const sub of primaryItem.subtitles) {
-        const optSub = document.createElement('option');
-        optSub.value = sub.id;
-        optSub.textContent = sub.label || sub.language || sub.id;
-        if (sub.id === currentSub) optSub.selected = true;
-        subSelect.appendChild(optSub);
-      }
-
-      if (currentSub === 'all') optAll.selected = true;
-      else if (currentSub === 'none') optNone.selected = true;
-
-      subSelect.addEventListener('change', () => {
-        this.selectedSubtitles.set(groupId, subSelect.value);
-      });
-      subSelect.setAttribute(FOCUS_KEY_ATTR, 'subtitle');
-      subSelect.setAttribute(FOCUS_ITEM_ATTR, groupId);
-
-      const subChevron = document.createElement('span');
-      subChevron.className = 'select-chevron';
-      subChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-      subWrapper.appendChild(subSelect);
-      subWrapper.appendChild(subChevron);
-      controlsRow.appendChild(subWrapper);
+      controlsRow.appendChild(
+        this.createSubtitleSelect({
+          selectionKey: groupId,
+          title: titleText,
+          subtitles: primaryItem.subtitles,
+        }),
+      );
     }
 
     card.appendChild(controlsRow);
 
     // Segmented Layout Control
-    const layoutGroup = document.createElement('div');
-    layoutGroup.className = 'mediasite-layout-group';
-
-    const layoutLabel = document.createElement('span');
-    layoutLabel.className = 'mediasite-layout-label';
-    layoutLabel.textContent = 'Dual-Stream Layout:';
-    layoutGroup.appendChild(layoutLabel);
-
-    const segmented = document.createElement('div');
-    segmented.className = 'segmented-control';
-    segmented.setAttribute('role', 'radiogroup');
-    segmented.setAttribute('aria-label', `Dual-stream layout for ${titleText}`);
-
-    const layouts: { id: DualStreamLayout; label: string }[] = [
-      { id: 'side-by-side', label: 'Side-by-Side' },
-      { id: 'pip', label: 'PiP' },
-      { id: 'multi-track', label: 'Tracks' },
-      { id: 'separate', label: 'Separate' },
-    ];
-
-    const currentLayout =
-      this.selectedLayouts.get(groupId) ||
-      this.state?.settings?.dualStreamLayout ||
-      primaryItem.layout ||
-      'side-by-side';
-
-    layouts.forEach((l) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
-      btn.textContent = l.label;
-      btn.setAttribute('role', 'radio');
-      btn.setAttribute('data-layout', l.id);
-      btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
-      btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
-      btn.setAttribute(FOCUS_ITEM_ATTR, groupId);
-      btn.addEventListener('click', () => {
-        this.selectedLayouts.set(groupId, l.id);
-        this.markSegmentedSelection(segmented, btn);
-      });
-      segmented.appendChild(btn);
-    });
-
-    layoutGroup.appendChild(segmented);
-    card.appendChild(layoutGroup);
+    card.appendChild(this.createDualStreamLayoutControl(groupId, titleText, primaryItem.layout));
 
     // Download Button
-    const btnDownload = document.createElement('button');
-    btnDownload.type = 'button';
-    btnDownload.className = 'btn-primary';
-    btnDownload.style.width = '100%';
-
     const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
     const needsCompanion = this.state?.native !== undefined && !this.state.native.connected;
-    if (unsupported) {
-      btnDownload.disabled = true;
-      btnDownload.style.opacity = '0.6';
-      btnDownload.textContent = unsupported;
-    } else if (needsCompanion) {
-      btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
-      btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
-      });
-    } else {
-      btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
-      btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
-      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
-      btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
-      btnDownload.addEventListener('click', async () => {
-        await this.downloadMediasiteGroup(groupId, items, card);
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
-      });
-    }
-
-    card.appendChild(btnDownload);
+    card.appendChild(
+      this.createPrimaryDownloadButton({
+        unsupportedReason: unsupported,
+        needsCompanion,
+        innerHTML: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`,
+        ariaLabel: `Download presentation: ${titleText}`,
+        focusItemId: groupId,
+        onDownload: () => this.downloadMediasiteGroup(groupId, items, card),
+      }),
+    );
     return card;
   }
 
@@ -1869,21 +1795,10 @@ export class PopupController {
     let dockStopBtn = dock.querySelector('.dock-stop-btn') as HTMLButtonElement | null;
     if (activeLiveTask) {
       if (!dockStopBtn) {
-        dockStopBtn = document.createElement('button');
-        dockStopBtn.className = 'btn-secondary btn-sm dock-stop-btn btn-stop-live';
-        dockStopBtn.textContent = 'Stop & Save';
-        dockStopBtn.setAttribute('aria-label', `Stop and save live recording: ${activeLiveTask.title}`);
-        dockStopBtn.addEventListener('click', async () => {
-          dockStopBtn!.disabled = true;
-          dockStopBtn!.textContent = 'Stopping...';
-          await chrome.runtime.sendMessage({
-            type: 'taskAction',
-            taskId: activeLiveTask.id,
-            action: 'stop',
-          });
-          this.scheduleTimer(() => {
-            void this.refreshState();
-          }, 500);
+        dockStopBtn = this.createStopLiveButton({
+          taskId: activeLiveTask.id,
+          className: 'btn-secondary btn-sm dock-stop-btn btn-stop-live',
+          ariaLabel: `Stop and save live recording: ${activeLiveTask.title}`,
         });
         const dockHeader = dock.querySelector('.dock-header');
         const viewAll = document.getElementById('dock-view-all');
@@ -1992,19 +1907,7 @@ export class PopupController {
     }
 
     try {
-      const items = this.state.items || [];
-      const mediasiteGroups = new Map<string, MediaItem[]>();
-      const otherItems: MediaItem[] = [];
-
-      for (const item of items) {
-        if (item.source === 'mediasite' && item.groupId) {
-          const group = mediasiteGroups.get(item.groupId) || [];
-          group.push(item);
-          mediasiteGroups.set(item.groupId, group);
-        } else {
-          otherItems.push(item);
-        }
-      }
+      const { mediasiteGroups, otherItems } = groupMediaItems(this.state.items || []);
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
@@ -2036,6 +1939,67 @@ export class PopupController {
     }
   }
 
+  private resolveActiveLayout(
+    targetCard: HTMLElement | null,
+    layoutKey: string,
+    fallbackLayout: DualStreamLayout | undefined,
+    preferMediasiteSetting = false,
+  ): DualStreamLayout {
+    const activeSegment = targetCard?.querySelector
+      ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
+      : null;
+    const domLayout = (activeSegment?.dataset?.layout || activeSegment?.getAttribute?.('data-layout')) as
+      DualStreamLayout | undefined;
+
+    const settingsLayout = preferMediasiteSetting
+      ? ((this.state?.settings as unknown as { mediasiteLayout?: DualStreamLayout })?.mediasiteLayout ??
+        this.state?.settings?.dualStreamLayout)
+      : this.state?.settings?.dualStreamLayout;
+
+    return domLayout || this.selectedLayouts.get(layoutKey) || settingsLayout || fallbackLayout || 'side-by-side';
+  }
+
+  private async executeStartDownload(options: {
+    btnDownload: HTMLButtonElement | null;
+    params: StartDownloadParams & {
+      selectedQuality?: string;
+      selectedSubtitles?: string;
+      audioOnly?: boolean;
+    };
+    startingLabel: string;
+    successLabel: string;
+    formatError: (error?: string) => string;
+    formatException: (err: unknown) => string;
+    onSuccess?: (taskId?: string) => void;
+  }): Promise<void> {
+    const { btnDownload } = options;
+    if (btnDownload) {
+      btnDownload.disabled = true;
+      btnDownload.textContent = options.startingLabel;
+    }
+
+    try {
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string }>>({
+        type: 'startDownload',
+        params: options.params,
+      });
+      if (res && res.ok) {
+        if (btnDownload) {
+          btnDownload.textContent = options.successLabel;
+        }
+        options.onSuccess?.(res.data?.taskId);
+      } else if (btnDownload) {
+        btnDownload.textContent = options.formatError(res?.error);
+        btnDownload.disabled = false;
+      }
+    } catch (err: unknown) {
+      if (btnDownload) {
+        btnDownload.textContent = options.formatException(err);
+        btnDownload.disabled = false;
+      }
+    }
+  }
+
   private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<void> {
     const targetCard =
       card ||
@@ -2045,11 +2009,6 @@ export class PopupController {
     const btnDownload = targetCard?.querySelector
       ? (targetCard.querySelector('button.btn-primary:not(.btn-stop)') as HTMLButtonElement | null)
       : null;
-
-    if (btnDownload) {
-      btnDownload.disabled = true;
-      btnDownload.textContent = item.isLive ? 'Starting stream capture...' : 'Starting...';
-    }
 
     const qualities = item.qualities && item.qualities.length > 0 ? item.qualities : [{ id: 'q0', label: 'Default' }];
     const liveMode = item.isLive ? this.selectedLiveModes.get(item.id) || 'dvr' : undefined;
@@ -2064,18 +2023,7 @@ export class PopupController {
       this.state?.settings?.preferredQuality ?? 'best',
     );
     const chosenQuality = this.selectedQualities.get(item.id) || preferredQuality?.id || qualities[0]?.id;
-    const activeSegment = targetCard?.querySelector
-      ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
-      : null;
-    const domLayout = (activeSegment?.dataset?.layout || activeSegment?.getAttribute?.('data-layout')) as
-      DualStreamLayout | undefined;
-
-    const chosenLayout =
-      domLayout ||
-      this.selectedLayouts.get(item.groupId || item.id) ||
-      this.state?.settings?.dualStreamLayout ||
-      item.layout ||
-      'side-by-side';
+    const chosenLayout = this.resolveActiveLayout(targetCard, item.groupId || item.id, item.layout, false);
 
     const params: StartDownloadParams & {
       selectedQuality?: string;
@@ -2097,55 +2045,28 @@ export class PopupController {
       params.selectedSubtitles = selectedSubtitle;
     }
 
-    try {
-      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string }>>({
-        type: 'startDownload',
-        params,
-      });
-      if (res && res.ok) {
-        if (btnDownload) {
-          btnDownload.textContent = item.isLive ? 'Recording Live Stream...' : 'Queued in VidDock';
+    await this.executeStartDownload({
+      btnDownload,
+      params,
+      startingLabel: item.isLive ? 'Starting stream capture...' : 'Starting...',
+      successLabel: item.isLive ? 'Recording Live Stream...' : 'Queued in VidDock',
+      formatError: (error) => error || 'Unable to start the download.',
+      formatException: (err) => (err instanceof Error ? err.message : String(err)),
+      onSuccess: (taskId) => {
+        if (item.isLive && taskId && targetCard && !targetCard.querySelector('.btn-stop')) {
+          targetCard.appendChild(
+            this.createStopLiveButton({
+              taskId,
+              className: 'btn-primary btn-stop btn-stop-live',
+              ariaLabel: `Stop and save recording for ${item.title}`,
+              width: '100%',
+              marginTop: '6px',
+              focusItemId: item.id,
+            }),
+          );
         }
-        if (item.isLive && res.data?.taskId && targetCard) {
-          const liveTaskId = res.data.taskId;
-          if (!targetCard.querySelector('.btn-stop')) {
-            const btnStop = document.createElement('button');
-            btnStop.type = 'button';
-            btnStop.className = 'btn-primary btn-stop btn-stop-live';
-            btnStop.style.width = '100%';
-            btnStop.style.marginTop = '6px';
-            btnStop.textContent = 'Stop & Save';
-            btnStop.setAttribute('aria-label', `Stop and save recording for ${item.title}`);
-            btnStop.setAttribute(FOCUS_KEY_ATTR, 'stop-live');
-            btnStop.setAttribute(FOCUS_ITEM_ATTR, item.id);
-            btnStop.addEventListener('click', async () => {
-              btnStop.disabled = true;
-              btnStop.textContent = 'Stopping...';
-              await chrome.runtime.sendMessage({
-                type: 'taskAction',
-                taskId: liveTaskId,
-                action: 'stop',
-              });
-              this.scheduleTimer(() => {
-                void this.refreshState();
-              }, 500);
-            });
-            targetCard.appendChild(btnStop);
-          }
-        }
-      } else {
-        const errorMessage = res?.error || 'Unable to start the download.';
-        if (btnDownload) {
-          btnDownload.textContent = errorMessage;
-          btnDownload.disabled = false;
-        }
-      }
-    } catch (err: unknown) {
-      if (btnDownload) {
-        btnDownload.textContent = err instanceof Error ? err.message : String(err);
-        btnDownload.disabled = false;
-      }
-    }
+      },
+    });
   }
 
   private async downloadMediasiteGroup(presentationId: string, items: MediaItem[], card?: HTMLElement): Promise<void> {
@@ -2162,32 +2083,12 @@ export class PopupController {
       ? (targetCard.querySelector('button.btn-primary') as HTMLButtonElement | null)
       : null;
 
-    if (btnDownload) {
-      btnDownload.disabled = true;
-      btnDownload.textContent = 'Starting...';
-    }
-
     const qualities =
       primaryItem.qualities && primaryItem.qualities.length > 0
         ? primaryItem.qualities
         : [{ id: 'q0', label: 'Default' }];
 
-    const activeSegment = targetCard?.querySelector
-      ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
-      : null;
-    const domLayout = (activeSegment?.dataset?.layout || activeSegment?.getAttribute?.('data-layout')) as
-      DualStreamLayout | undefined;
-
-    const settingsMediasiteLayout =
-      (this.state?.settings as unknown as { mediasiteLayout?: DualStreamLayout })?.mediasiteLayout ??
-      this.state?.settings?.dualStreamLayout;
-
-    const chosenLayout: DualStreamLayout =
-      domLayout ||
-      this.selectedLayouts.get(presentationId) ||
-      settingsMediasiteLayout ||
-      primaryItem.layout ||
-      'side-by-side';
+    const chosenLayout = this.resolveActiveLayout(targetCard, presentationId, primaryItem.layout, true);
 
     const preferredQuality = selectPreferredQuality(
       primaryItem.qualities ?? [],
@@ -2208,25 +2109,14 @@ export class PopupController {
       ...(mediasiteSubtitleIds !== undefined ? { subtitleIds: mediasiteSubtitleIds } : {}),
     };
 
-    try {
-      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ taskId: string }>>({
-        type: 'startDownload',
-        params,
-      });
-      if (res && res.ok) {
-        if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
-      } else {
-        if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
-          btnDownload.disabled = false;
-        }
-      }
-    } catch {
-      if (btnDownload) {
-        btnDownload.textContent = 'Download Failed';
-        btnDownload.disabled = false;
-      }
-    }
+    await this.executeStartDownload({
+      btnDownload,
+      params,
+      startingLabel: 'Starting...',
+      successLabel: 'Queued in VidDock',
+      formatError: () => 'Error starting download',
+      formatException: () => 'Download Failed',
+    });
   }
 }
 
