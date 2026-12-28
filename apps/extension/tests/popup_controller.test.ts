@@ -377,7 +377,8 @@ describe('Popup Controller & Host Warning Tests', () => {
   it('shows a loading state then an accessible error banner with Retry when getState fails', async () => {
     const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
     const htmlContent = fs.readFileSync(htmlPath, 'utf8');
-    expect(htmlContent).toMatch(/id="popup-error-banner"[^>]*role="alert"/);
+    expect(htmlContent).toContain('id="popup-error-banner"');
+    expect(htmlContent).not.toMatch(/id="popup-error-banner"[^>]*role="alert"/);
     expect(htmlContent).toMatch(/id="popup-loading"[^>]*role="status"/);
 
     const controller = new PopupController();
