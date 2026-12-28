@@ -4,6 +4,7 @@ import {
   isMediasiteUrl,
   kindFromMime,
   mediasitePresentationId,
+  orderVideoStreamsForLayout,
   parsePlayerOptions,
 } from '../src/mediasite.ts';
 
@@ -344,5 +345,124 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     const audioStream = res?.streams.find((s) => s.streamType === 2);
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
+    expect(audioStream?.role).toBe('audio');
+  });
+
+  it('assigns structured roles and accurate labels for reverse-ordered manifests (StreamType 1 before StreamType 0)', () => {
+    const json = {
+      Presentation: {
+        Title: 'Reverse Ordered Lecture',
+        Streams: [
+          {
+            StreamType: 1,
+            VideoUrls: [{ Location: 'https://example.com/slides.m3u8', MimeType: 'application/vnd.apple.mpegurl' }],
+          },
+          {
+            StreamType: 0,
+            VideoUrls: [{ Location: 'https://example.com/camera.m3u8', MimeType: 'application/vnd.apple.mpegurl' }],
+          },
+          {
+            StreamType: 2,
+            AudioUrls: [{ Location: 'https://example.com/audio.m4a', MimeType: 'audio/mp4' }],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.streams).toHaveLength(3);
+    expect(res?.streams[0]?.role).toBe('slides');
+    expect(res?.streams[0]?.label).toBe('Slides (stream 1, type 1)');
+    expect(res?.streams[1]?.role).toBe('camera');
+    expect(res?.streams[1]?.label).toBe('Secondary video (stream 2, type 0)');
+    expect(res?.streams[2]?.role).toBe('audio');
+    expect(res?.streams[2]?.label).toBe('Audio');
+  });
+
+  it('assigns structured roles for normal-ordered manifests and unknown when StreamType is omitted', () => {
+    const json = {
+      Presentation: {
+        Title: 'Normal Ordered Lecture',
+        Streams: [
+          {
+            StreamType: 0,
+            VideoUrls: [{ Location: 'https://example.com/camera.mp4', MimeType: 'video/mp4' }],
+          },
+          {
+            StreamType: 1,
+            VideoUrls: [{ Location: 'https://example.com/slides.mp4', MimeType: 'video/mp4' }],
+          },
+          {
+            VideoUrls: [{ Location: 'https://example.com/other.mp4', MimeType: 'video/mp4' }],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.streams[0]?.role).toBe('camera');
+    expect(res?.streams[0]?.label).toBe('Primary video (stream 1, type 0)');
+    expect(res?.streams[1]?.role).toBe('slides');
+    expect(res?.streams[1]?.label).toBe('Slides (stream 2, type 1)');
+    expect(res?.streams[2]?.role).toBe('unknown');
+  });
+});
+
+describe('orderVideoStreamsForLayout', () => {
+  it('orders reverse-ordered two-stream inputs by structured role for both pip and side-by-side', () => {
+    const streams = [
+      { id: 'slides', role: 'slides' as const, label: 'Primary video' },
+      { id: 'camera', role: 'camera' as const, label: 'Secondary video' },
+    ];
+
+    const pip = orderVideoStreamsForLayout(streams, 'pip', (s) => ({ role: s.role, label: s.label }));
+    expect(pip.map((s) => s.id)).toEqual(['slides', 'camera']);
+
+    const sbs = orderVideoStreamsForLayout(streams, 'side-by-side', (s) => ({ role: s.role, label: s.label }));
+    expect(sbs.map((s) => s.id)).toEqual(['camera', 'slides']);
+  });
+
+  it('orders three-stream inputs with two cameras and one slides feed consistently', () => {
+    const streams = [
+      { id: 'cam1', role: 'camera' as const, label: 'Primary video (stream 1, type 0)' },
+      { id: 'cam2', role: 'camera' as const, label: 'Secondary video (stream 2, type 0)' },
+      { id: 'slides', role: 'slides' as const, label: 'Slides (stream 3, type 1)' },
+    ];
+
+    const pip = orderVideoStreamsForLayout(streams, 'pip', (s) => ({ role: s.role, label: s.label }));
+    expect(pip.map((s) => s.id)).toEqual(['slides', 'cam1', 'cam2']);
+
+    const sbs = orderVideoStreamsForLayout(streams, 'side-by-side', (s) => ({ role: s.role, label: s.label }));
+    expect(sbs.map((s) => s.id)).toEqual(['cam1', 'slides', 'cam2']);
+  });
+
+  it('falls back to label heuristics when role is omitted and preserves order on ties', () => {
+    const labeled = [
+      { id: 'first', label: 'Presentation Slides' },
+      { id: 'second', label: 'Presenter Camera' },
+    ];
+    expect(orderVideoStreamsForLayout(labeled, 'pip', (s) => ({ label: s.label })).map((s) => s.id)).toEqual([
+      'first',
+      'second',
+    ]);
+    expect(orderVideoStreamsForLayout(labeled, 'side-by-side', (s) => ({ label: s.label })).map((s) => s.id)).toEqual([
+      'second',
+      'first',
+    ]);
+
+    const generic = [
+      { id: 'a', label: 'Track A' },
+      { id: 'b', label: 'Track B' },
+    ];
+    expect(orderVideoStreamsForLayout(generic, 'pip', (s) => ({ label: s.label })).map((s) => s.id)).toEqual([
+      'a',
+      'b',
+    ]);
+    expect(orderVideoStreamsForLayout(generic, 'side-by-side', (s) => ({ label: s.label })).map((s) => s.id)).toEqual([
+      'a',
+      'b',
+    ]);
   });
 });

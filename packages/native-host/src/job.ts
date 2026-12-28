@@ -627,7 +627,7 @@ export class DownloadJob {
         if (signal.aborted) throw e;
         throw new UserFacingError(`Downloaded ${s.kind} stream is not valid media (ffprobe failed)`, 'BAD_MEDIA');
       }
-      out.push({ file: s.file, kind: s.kind, probe: pr, label: s.label });
+      out.push({ file: s.file, kind: s.kind, probe: pr, label: s.label, role: s.role });
     }
     return out;
   }

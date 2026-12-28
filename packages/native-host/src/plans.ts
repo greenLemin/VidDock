@@ -10,6 +10,7 @@ import type {
   HlsMedia,
   HlsVariant,
   NativeTrack,
+  StreamRole,
 } from '@viddock/shared';
 import { HttpClient, HttpError } from './http.ts';
 import type { RangeSpec } from './http.ts';
@@ -43,6 +44,7 @@ export interface StreamPlan {
   direct?: boolean;
   durationSec?: number;
   label?: string;
+  role?: StreamRole;
   isLive?: boolean;
   pollUrl?: string;
   targetDuration?: number;
@@ -191,6 +193,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
       track.audioOnly === true || /audio|mic|sound/i.test(track.label || '') || isAudioUrlOrMime(undefined, track.url);
     const s = await planHlsMedia(track.url, isAudio ? 'audio' : 'muxed', isAudio ? 'audio' : 'main', ctx);
     s.label = track.label;
+    s.role = track.role;
     return { label: track.label, streams: [s], durationSec: s.durationSec };
   }
   if (pl.drm) throw new UserFacingError(`${pl.drm}. VidDock does not bypass DRM.`, 'DRM');
@@ -204,6 +207,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
     if (renditionUrl) {
       const audioPlan = await planHlsMedia(renditionUrl, 'audio', 'audio', ctx);
       audioPlan.label = track.label || 'Audio';
+      audioPlan.role = track.role;
       return { label: track.label, streams: [audioPlan], durationSec: audioPlan.durationSec };
     }
     // A master listing only audio renditions (no separate EXT-X-MEDIA audio) is still audio-only.
@@ -218,6 +222,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
       if (!variant) throw new UserFacingError('Master playlist has no variants', 'BAD_PLAYLIST');
       const audioPlan = await planHlsMedia(variant.url, 'audio', 'audio', ctx);
       audioPlan.label = track.label || 'Audio';
+      audioPlan.role = track.role;
       return { label: track.label, streams: [audioPlan], durationSec: audioPlan.durationSec };
     }
     throw new UserFacingError(
@@ -232,6 +237,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
       // Variant URL not listed (e.g. token changed): trust it but derive nothing.
       const s = await planHlsMedia(variantUrl, 'muxed', 'main', ctx);
       s.label = track.label;
+      s.role = track.role;
       const streams = [s];
       const fallbackAudioUrl = audioUrl ?? pickAudioRendition(pl);
       if (fallbackAudioUrl) {
@@ -252,6 +258,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
   const selectedAudioUrl = audioUrl ?? pickAudioRendition(pl, variant);
   const video = await planHlsMedia(variant.url, selectedAudioUrl ? 'video' : 'muxed', 'main', ctx);
   video.label = track.label;
+  video.role = track.role;
   const streams: StreamPlan[] = [video];
   if (selectedAudioUrl) {
     const audioPlan = await planHlsMedia(selectedAudioUrl, 'audio', 'audio', ctx);
@@ -352,6 +359,7 @@ async function dashStream(
   ctx: PlanContext,
   label?: string,
   liveOpts?: { isLive?: boolean; pollUrl?: string; targetDuration?: number },
+  role?: StreamRole,
 ): Promise<StreamPlan> {
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`, id);
   await fs.promises.mkdir(dir, { recursive: true });
@@ -363,6 +371,7 @@ async function dashStream(
       file,
       direct: true,
       label,
+      role,
       parts: [{ url: reps[0]!.singleFile, dest: file, resume: true, isInit: true }],
       isLive: liveOpts?.isLive,
       pollUrl: liveOpts?.pollUrl,
@@ -402,6 +411,7 @@ async function dashStream(
     kind,
     file,
     label,
+    role,
     parts,
     durationSec,
     isLive: liveOpts?.isLive,
@@ -515,9 +525,19 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
   const liveOpts = { isLive: mpd.isLive, pollUrl: track.url, targetDuration: 2 };
   const streams: StreamPlan[] = [];
   if (videoRepsToChain.length > 0)
-    streams.push(await dashStream(videoRepsToChain, 'video', 'video', ctx, track.label, liveOpts));
+    streams.push(await dashStream(videoRepsToChain, 'video', 'video', ctx, track.label, liveOpts, track.role));
   if (audioRepsToChain.length > 0)
-    streams.push(await dashStream(audioRepsToChain, 'audio', 'audio', ctx, track.label || 'Audio', liveOpts));
+    streams.push(
+      await dashStream(
+        audioRepsToChain,
+        'audio',
+        'audio',
+        ctx,
+        track.label || 'Audio',
+        liveOpts,
+        videoRepsToChain.length === 0 ? track.role : undefined,
+      ),
+    );
 
   const durationSec = mpd.durationSec || streams[0]?.durationSec;
   return { label: track.label, streams, durationSec };
@@ -541,6 +561,7 @@ async function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: 
         file,
         direct: true,
         label: track.label,
+        role: track.role,
         parts: [{ url: track.url, dest: file, resume: true, isInit: true }],
       },
     ],

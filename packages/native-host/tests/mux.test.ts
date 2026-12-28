@@ -636,6 +636,120 @@ describe('dual-stream live remuxing integration', () => {
     expect(filter).toContain('hstack=inputs=2[v]');
   });
 
+  it('places slides on [main] and camera on [pip] in PiP for reverse-ordered inputs using structured role', () => {
+    // Reverse-ordered inputs (MS-08): slides at index 0, camera at index 1, even with misleading labels
+    const inputs: MuxInput[] = [
+      {
+        ...makeMockInput({ file: '/tmp/work/t0/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Primary video',
+        role: 'slides',
+      },
+      {
+        ...makeMockInput({ file: '/tmp/work/t1/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Secondary video (stream 2, type 0)',
+        role: 'camera',
+      },
+    ];
+
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_reverse_role.mp4',
+      title: 'PiP Reverse Role Test',
+      layout: 'pip',
+    });
+
+    const filter = args[args.indexOf('-filter_complex') + 1]!;
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24[v]');
+  });
+
+  it('places camera on [left] and slides on [right] in two-stream Side-by-Side for reverse-ordered inputs', () => {
+    // Reverse-ordered two-stream inputs (MS-09): slides at index 0, camera at index 1
+    const inputs: MuxInput[] = [
+      {
+        ...makeMockInput({ file: '/tmp/work/t0/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Slides (stream 1, type 1)',
+        role: 'slides',
+      },
+      {
+        ...makeMockInput({ file: '/tmp/work/t1/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Secondary video (stream 2, type 0)',
+        role: 'camera',
+      },
+    ];
+
+    const choice = chooseContainer('auto', inputs, 'side-by-side');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'sbs_reverse_role.mp4',
+      title: 'SbS Reverse Role Test',
+      layout: 'side-by-side',
+    });
+
+    const filter = args[args.indexOf('-filter_complex') + 1]!;
+    expect(filter).toContain(
+      '[1:v:0]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left]',
+    );
+    expect(filter).toContain(
+      '[0:v:0]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right]',
+    );
+    expect(filter).toContain('[left][right]hstack=inputs=2[v]');
+  });
+
+  it('selects slides and first camera consistently for 3-stream presentations with structured roles', () => {
+    const inputs: MuxInput[] = [
+      {
+        ...makeMockInput({ file: '/tmp/work/t0/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Primary video (stream 1, type 0)',
+        role: 'camera',
+      },
+      {
+        ...makeMockInput({ file: '/tmp/work/t1/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Secondary video (stream 2, type 0)',
+        role: 'camera',
+      },
+      {
+        ...makeMockInput({ file: '/tmp/work/t2/main/stream.ts', videoCodecs: ['h264'] }),
+        label: 'Slides (stream 3, type 1)',
+        role: 'slides',
+      },
+    ];
+
+    const pipArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'pip'),
+      output: 'pip_3_roles.mp4',
+      title: 'PiP 3 Roles',
+      layout: 'pip',
+    });
+    const pipFilter = pipArgs[pipArgs.indexOf('-filter_complex') + 1]!;
+    expect(pipFilter).toContain('[2:v:0]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(pipFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,scale=iw/3.5:-2,setsar=1[pip]');
+
+    const sbsArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'side-by-side'),
+      output: 'sbs_3_roles.mp4',
+      title: 'SbS 3 Roles',
+      layout: 'side-by-side',
+    });
+    const sbsFilter = sbsArgs[sbsArgs.indexOf('-filter_complex') + 1]!;
+    expect(sbsFilter).toContain(
+      '[0:v:0]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left]',
+    );
+    expect(sbsFilter).toContain(
+      '[2:v:0]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right]',
+    );
+  });
+
   it('TASK-P2-01: normalizes timestamps with setpts=PTS-STARTPTS in side-by-side and pip filtergraphs', () => {
     const inputs = [
       makeMockInput({ file: 'camera.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] }),

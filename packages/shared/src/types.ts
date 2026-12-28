@@ -40,6 +40,9 @@ export interface SubtitleTrack {
 /** Layout strategies for multi-feed / dual-stream video presentations (e.g. Mediasite camera + slides). */
 export type DualStreamLayout = 'separate' | 'side-by-side' | 'pip' | 'multi-track';
 
+/** Structured stream role for multi-feed presentations (e.g. Mediasite camera vs slides vs audio). */
+export type StreamRole = 'camera' | 'slides' | 'audio' | 'unknown';
+
 /** Metadata for an individual slide within a presentation. */
 export interface MediasiteSlide {
   /** 0-based sequential slide index in presentation order. */
@@ -65,6 +68,7 @@ export interface MediasiteMediaUrl {
 export interface MediasiteStream {
   index: number;
   streamType?: number;
+  role?: StreamRole;
   label: string;
   urls: MediasiteMediaUrl[];
   /** True when the stream is only slide images (no downloadable video). */
@@ -111,6 +115,8 @@ export interface MediaItem {
   groupId?: string;
   /** Human label for multi-feed presentations, e.g. "Primary video". */
   trackLabel?: string;
+  /** Structured role for multi-feed presentations, e.g. Mediasite camera vs slides. */
+  streamRole?: StreamRole;
   hasVideo: boolean;
   hasAudio: boolean;
   isLive?: boolean;
@@ -208,6 +214,8 @@ export type NativeTrack =
       /** Selected separate audio playlist URL. */
       audioUrl?: string;
       label?: string;
+      /** Structured role for multi-feed presentations (optional for backward compatibility). */
+      role?: StreamRole;
       /** When true, only the audio rendition is downloaded (audio-only request). */
       audioOnly?: boolean;
     }
@@ -217,10 +225,12 @@ export type NativeTrack =
       videoRepId?: string;
       audioRepId?: string;
       label?: string;
+      /** Structured role for multi-feed presentations (optional for backward compatibility). */
+      role?: StreamRole;
       /** When true, only the selected audio representation is downloaded. */
       audioOnly?: boolean;
     }
-  | { type: 'direct'; url: string; label?: string; audioOnly?: boolean };
+  | { type: 'direct'; url: string; label?: string; role?: StreamRole; audioOnly?: boolean };
 
 export interface NativeSubtitle {
   url: string;

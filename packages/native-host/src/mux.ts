@@ -1,4 +1,5 @@
-import type { Container, DualStreamLayout } from '@viddock/shared';
+import { orderVideoStreamsForLayout } from '@viddock/shared';
+import type { Container, DualStreamLayout, StreamRole } from '@viddock/shared';
 import type { ProbeResult } from './ffmpeg.ts';
 
 export interface MuxInput {
@@ -6,6 +7,7 @@ export interface MuxInput {
   kind: 'video' | 'audio' | 'muxed';
   probe: ProbeResult;
   label?: string;
+  role?: StreamRole;
 }
 
 export interface MuxSubtitle {
@@ -167,34 +169,12 @@ export function buildMuxArgs(opts: {
 
   const isDualStream = (layout === 'side-by-side' || layout === 'pip') && videoStreams.length >= 2;
   if (isDualStream) {
-    let v0 = videoStreams[0]!;
-    let v1 = videoStreams[1]!;
-
-    const getScore = (v: StreamRef) => {
+    const orderedVideos = orderVideoStreamsForLayout(videoStreams, layout, (v) => {
       const inp = inputs[v.inputIndex];
-      const text = `${inp?.label || ''} ${inp?.file || ''}`;
-      let score = 0;
-      if (/slide|screen|presentation|content|secondary|type\s*1/i.test(text)) score += 100;
-      if (/camera|presenter|primary|type\s*0/i.test(text)) score -= 100;
-      return score;
-    };
-
-    if (layout === 'pip') {
-      if (videoStreams.length > 2) {
-        const sorted = [...videoStreams].sort((a, b) => getScore(b) - getScore(a));
-        v0 = sorted[0]!;
-        v1 = sorted[1]!;
-      } else if (getScore(v0) < getScore(v1)) {
-        const tmp = v0;
-        v0 = v1;
-        v1 = tmp;
-      }
-    } else if (layout === 'side-by-side' && videoStreams.length > 2) {
-      const sorted = [...videoStreams].sort((a, b) => getScore(b) - getScore(a));
-      // sorted[0] is slides/screen (highest score), sorted[sorted.length - 1] is camera (lowest score)
-      v0 = sorted[sorted.length - 1]!;
-      v1 = sorted[0]!;
-    }
+      return { role: inp?.role, label: inp?.label, fallbackText: inp?.file };
+    });
+    const v0 = orderedVideos[0]!;
+    const v1 = orderedVideos[1]!;
 
     const v0Ref = `${v0.inputIndex}:v:${v0.videoIndex}`;
     const v1Ref = `${v1.inputIndex}:v:${v1.videoIndex}`;

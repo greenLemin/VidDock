@@ -231,5 +231,33 @@ describe('validateDownloadRequest', () => {
         }),
       ).toThrow('audioOnly must be a boolean');
     });
+
+    it('validates optional track role across all track types', () => {
+      const validated = validateDownloadRequest({
+        ...baseRequest,
+        tracks: [
+          { type: 'hls', url: 'https://example.com/slides.m3u8', role: 'slides' },
+          { type: 'dash', url: 'https://example.com/cam.mpd', role: 'camera' },
+          { type: 'direct', url: 'https://example.com/mic.m4a', role: 'audio' },
+          { type: 'direct', url: 'https://example.com/other.mp4', role: 'unknown' },
+          { type: 'direct', url: 'https://example.com/legacy.mp4' },
+        ],
+      });
+      expect(validated.tracks.map((t) => t.role)).toEqual(['slides', 'camera', 'audio', 'unknown', undefined]);
+
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          tracks: [{ type: 'hls', url: 'https://example.com/a.m3u8', role: 'presenter' }],
+        }),
+      ).toThrow('Invalid request: tracks[0].role unsupported');
+
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          tracks: [{ type: 'direct', url: 'https://example.com/a.mp4', role: 1 }],
+        }),
+      ).toThrow('Invalid request: tracks[0].role unsupported');
+    });
   });
 });

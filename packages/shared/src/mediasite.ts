@@ -15,6 +15,7 @@ import type {
   MediasitePresentation,
   MediasiteSlide,
   MediasiteStream,
+  StreamRole,
 } from './types.ts';
 import { parseUrl } from './url.ts';
 
@@ -25,6 +26,7 @@ export type {
   MediasitePresentation,
   MediasiteSlide,
   MediasiteStream,
+  StreamRole,
 };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -68,11 +70,95 @@ export function deriveHlsFromSmooth(url: string): string {
   return `${base}(format=m3u8-aapl)`;
 }
 
+function streamRoleFromType(streamType: number | undefined): StreamRole {
+  if (streamType === 0) return 'camera';
+  if (streamType === 1) return 'slides';
+  if (streamType === 2) return 'audio';
+  return 'unknown';
+}
+
 function streamLabel(index: number, total: number, streamType: number | undefined, slides: boolean): string {
   if (slides) return 'Slides';
   if (total <= 1) return 'Presentation video';
-  if (index === 0) return 'Primary video';
+  if (streamType === 1) return `Slides (stream ${index + 1}, type 1)`;
+  if (index === 0) {
+    return streamType !== undefined ? `Primary video (stream 1, type ${streamType})` : 'Primary video';
+  }
   return `Secondary video (stream ${index + 1}${streamType !== undefined ? `, type ${streamType}` : ''})`;
+}
+
+export interface StreamOrderCandidate {
+  role?: StreamRole;
+  label?: string;
+  /** Optional fallback text (e.g. item title or input file path) used only when role is absent/unknown. */
+  fallbackText?: string;
+}
+
+/**
+ * Scores a video stream candidate by how strongly it represents slides vs camera.
+ * Higher scores favor slides (`[main]` in PiP, `[right]` in side-by-side);
+ * lower scores favor camera (`[pip]` in PiP, `[left]` in side-by-side).
+ * Structured `role` takes precedence over label/text heuristics.
+ */
+export function scoreVideoStreamForSlides(candidate: StreamOrderCandidate): number {
+  if (candidate.role === 'slides') return 1000;
+  if (candidate.role === 'camera') return -1000;
+
+  const text = `${candidate.label || ''} ${candidate.fallbackText || ''}`;
+  let score = 0;
+  if (/slide|presentation|screen|content|secondary|type\s*1/i.test(text)) score += 100;
+  if (/camera|presenter|primary|type\s*0/i.test(text)) score -= 100;
+  return score;
+}
+
+/**
+ * Orders video streams for dual-stream composite layouts (`pip` and `side-by-side`)
+ * using structured `role` first and label fallback second.
+ * - `pip`: `[slides, camera, ...rest]` (index 0 -> `[main]`, index 1 -> `[pip]`)
+ * - `side-by-side`: `[camera, slides, ...rest]` (index 0 -> `[left]`, index 1 -> `[right]`)
+ * Preserves input order when scores tie or when fewer than 2 streams are provided.
+ */
+export function orderVideoStreamsForLayout<T>(
+  items: readonly T[],
+  layout: DualStreamLayout | undefined,
+  toCandidate: (item: T) => StreamOrderCandidate,
+): T[] {
+  if (items.length < 2 || (layout !== 'pip' && layout !== 'side-by-side')) {
+    return [...items];
+  }
+
+  const entries = items.map((item, idx) => ({
+    item,
+    idx,
+    score: scoreVideoStreamForSlides(toCandidate(item)),
+  }));
+
+  if (layout === 'pip') {
+    let slidesEntry = entries[0]!;
+    for (const entry of entries) {
+      if (entry.score > slidesEntry.score) slidesEntry = entry;
+    }
+    const remaining = entries.filter((e) => e !== slidesEntry);
+    let cameraEntry = remaining[0]!;
+    for (const entry of remaining) {
+      if (entry.score < cameraEntry.score) cameraEntry = entry;
+    }
+    const rest = remaining.filter((e) => e !== cameraEntry);
+    return [slidesEntry.item, cameraEntry.item, ...rest.map((e) => e.item)];
+  }
+
+  // side-by-side: camera on [left] (index 0), slides on [right] (index 1)
+  let cameraEntry = entries[0]!;
+  for (const entry of entries) {
+    if (entry.score < cameraEntry.score) cameraEntry = entry;
+  }
+  const remaining = entries.filter((e) => e !== cameraEntry);
+  let slidesEntry = remaining[0]!;
+  for (const entry of remaining) {
+    if (entry.score > slidesEntry.score) slidesEntry = entry;
+  }
+  const rest = remaining.filter((e) => e !== slidesEntry);
+  return [cameraEntry.item, slidesEntry.item, ...rest.map((e) => e.item)];
 }
 
 function parseSlide(raw: any, defaultIndex: number, pageUrl: string): MediasiteSlide | undefined {
@@ -210,6 +296,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
       streams.push({
         index: streams.length,
         streamType: 2,
+        role: 'audio',
         label: 'Audio',
         urls: presAudioUrls,
         slidesOnly: false,
@@ -225,12 +312,19 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
   const videoStreams = streams.filter((s) => !s.slidesOnly && !audioStreams.includes(s));
 
   videoStreams.forEach((s, i) => {
+    s.role = streamRoleFromType(s.streamType);
     s.label = streamLabel(i, videoStreams.length, s.streamType, false);
   });
   audioStreams.forEach((s) => {
+    s.role = 'audio';
     s.label = 'Audio';
   });
-  streams.filter((s) => s.slidesOnly).forEach((s) => (s.label = 'Slides'));
+  streams
+    .filter((s) => s.slidesOnly)
+    .forEach((s) => {
+      s.role = 'slides';
+      s.label = 'Slides';
+    });
 
   // Collect, deduplicate, and sort all presentation slides
   const collectedSlides: MediasiteSlide[] = [];

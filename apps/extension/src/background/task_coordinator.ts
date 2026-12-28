@@ -20,6 +20,7 @@ import {
   isActive,
   isHttpUrl,
   isTerminal,
+  orderVideoStreamsForLayout,
   sanitizeFilename,
 } from '@viddock/shared';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
@@ -568,27 +569,16 @@ export class TaskCoordinator {
       site: siteFromPageUrl(primaryItem.pageUrl),
     });
 
-    const videoItems = groupItems.filter((m) => m.hasVideo);
+    const videoItems = orderVideoStreamsForLayout(
+      groupItems.filter((m) => m.hasVideo),
+      layout,
+      (m) => ({
+        role: m.streamRole,
+        label: m.trackLabel,
+        fallbackText: m.title,
+      }),
+    );
     const audioItems = groupItems.filter((m) => !m.hasVideo && m.hasAudio);
-
-    const getScore = (m: MediaItem) => {
-      const text = `${m.trackLabel || ''} ${m.title || ''}`;
-      let score = 0;
-      if (/slide|presentation|screen|content|secondary|type\s*1/i.test(text)) score += 100;
-      if (/camera|presenter|primary|type\s*0/i.test(text)) score -= 100;
-      return score;
-    };
-
-    if (layout === 'pip' && videoItems.length >= 2) {
-      videoItems.sort((a, b) => getScore(b) - getScore(a));
-    } else if (layout === 'side-by-side' && videoItems.length > 2) {
-      const sorted = [...videoItems].sort((a, b) => getScore(b) - getScore(a));
-      const slidesItem = sorted[0]!;
-      const cameraItem = sorted[sorted.length - 1]!;
-      const rest = sorted.slice(1, -1);
-      videoItems.length = 0;
-      videoItems.push(cameraItem, slidesItem, ...rest);
-    }
 
     const tracks: NativeTrack[] = [];
     for (const vItem of videoItems) {
@@ -607,6 +597,7 @@ export class TaskCoordinator {
           variantUrl: hlsVariantUrl(vItem, q?.ref),
           audioUrl,
           label: vItem.trackLabel || vItem.title,
+          role: vItem.streamRole,
         });
       } else if (vItem.kind === 'dash') {
         tracks.push({
@@ -615,12 +606,14 @@ export class TaskCoordinator {
           videoRepId: dashVideoRepId(vItem, q?.ref),
           audioRepId,
           label: vItem.trackLabel || vItem.title,
+          role: vItem.streamRole,
         });
       } else {
         tracks.push({
           type: 'direct',
           url: vItem.url,
           label: vItem.trackLabel || vItem.title,
+          role: vItem.streamRole,
         });
       }
     }
@@ -631,6 +624,7 @@ export class TaskCoordinator {
           type: 'hls',
           url: aItem.url,
           label: aItem.trackLabel || 'Audio',
+          role: aItem.streamRole,
           audioOnly: true,
         });
       } else if (aItem.kind === 'dash') {
@@ -638,6 +632,7 @@ export class TaskCoordinator {
           type: 'dash',
           url: aItem.url,
           label: aItem.trackLabel || 'Audio',
+          role: aItem.streamRole,
           audioOnly: true,
         });
       } else {
@@ -645,6 +640,7 @@ export class TaskCoordinator {
           type: 'direct',
           url: aItem.url,
           label: aItem.trackLabel || 'Audio',
+          role: aItem.streamRole,
           audioOnly: true,
         });
       }

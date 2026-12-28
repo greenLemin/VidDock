@@ -351,6 +351,12 @@ export class TabMediaStore {
 
     if (incoming.groupId && !existing.groupId) existing.groupId = incoming.groupId;
     if (incoming.trackLabel && !existing.trackLabel) existing.trackLabel = incoming.trackLabel;
+    if (
+      incoming.streamRole &&
+      (!existing.streamRole || (existing.streamRole === 'unknown' && incoming.streamRole !== 'unknown'))
+    ) {
+      existing.streamRole = incoming.streamRole;
+    }
     if (incoming.layout && !existing.layout) existing.layout = incoming.layout;
 
     // A richer manifest replaces the placeholder "Default" quality; otherwise merge refinements.

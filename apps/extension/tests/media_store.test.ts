@@ -172,4 +172,49 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
     const badge = mockEnv.mockChrome.action.getBadge(5);
     expect(badge?.text).toBe('');
   });
+
+  it('preserves and upgrades streamRole during item deduplication merge', async () => {
+    const initial: MediaItem = {
+      id: 'ms_1',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://cdn.example.com/slides.m3u8',
+      title: 'Lecture - Video',
+      pageUrl: 'https://university.edu/course/1',
+      qualities: [{ id: 'best', label: 'Best', ref: 'https://cdn.example.com/slides.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: false,
+      detectedAt: Date.now(),
+    };
+    await store.addMediaItem(initial);
+
+    const mediasiteEnriched: MediaItem = {
+      ...initial,
+      id: 'ms_2',
+      source: 'mediasite',
+      groupId: 'pres_1',
+      trackLabel: 'Slides (stream 1, type 1)',
+      streamRole: 'slides',
+    };
+    await store.addMediaItem(mediasiteEnriched);
+
+    let items = await store.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.streamRole).toBe('slides');
+
+    // A later detection with 'unknown' or omitted role must not clobber 'slides'
+    const laterUnknown: MediaItem = {
+      ...initial,
+      id: 'ms_3',
+      streamRole: 'unknown',
+    };
+    await store.addMediaItem(laterUnknown);
+
+    items = await store.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.streamRole).toBe('slides');
+  });
 });

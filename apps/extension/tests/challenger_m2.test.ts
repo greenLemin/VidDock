@@ -997,6 +997,69 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       expect(trackUrls).toContain('https://example.com/slides3.m3u8');
       expect(trackUrls).toContain('https://example.com/cam1.m3u8');
     });
+
+    it('orders reverse-ordered two-stream Mediasite feeds by streamRole for both PiP and Side-by-Side and forwards track roles', async () => {
+      const mockClient = new MockNativeClient();
+      const coordinator = new TaskCoordinator(
+        mockClient as unknown as import('../src/background/native_client.ts').NativeClient,
+      );
+      await coordinator.init();
+
+      const groupId = 'group_reverse_roles';
+      // Reverse-ordered manifest: slides listed first, camera listed second
+      const slidesItem = createTestMediaItem({
+        id: `ms_${groupId}_0`,
+        tabId: 1,
+        url: 'https://example.com/slides_first.m3u8',
+        pageUrl: 'https://example.com/watch',
+        kind: 'hls',
+        title: 'Reverse Lecture - Slides (stream 1, type 1)',
+        source: 'mediasite',
+        groupId,
+        trackLabel: 'Slides (stream 1, type 1)',
+        streamRole: 'slides',
+        hasVideo: true,
+        hasAudio: false,
+      });
+
+      const cameraItem = createTestMediaItem({
+        id: `ms_${groupId}_1`,
+        tabId: 1,
+        url: 'https://example.com/camera_second.m3u8',
+        pageUrl: 'https://example.com/watch',
+        kind: 'hls',
+        title: 'Reverse Lecture - Secondary video (stream 2, type 0)',
+        source: 'mediasite',
+        groupId,
+        trackLabel: 'Secondary video (stream 2, type 0)',
+        streamRole: 'camera',
+        hasVideo: true,
+        hasAudio: true,
+      });
+
+      await mediaStore.addMediaItem(slidesItem);
+      await mediaStore.addMediaItem(cameraItem);
+
+      const pipTask = await coordinator.startDownload({
+        itemId: slidesItem.id,
+        layout: 'pip',
+      });
+      const pipReq = coordinator.getTask(pipTask.taskId)?.request;
+      expect(pipReq?.tracks[0]?.url).toBe('https://example.com/slides_first.m3u8');
+      expect(pipReq?.tracks[0]?.role).toBe('slides');
+      expect(pipReq?.tracks[1]?.url).toBe('https://example.com/camera_second.m3u8');
+      expect(pipReq?.tracks[1]?.role).toBe('camera');
+
+      const sbsTask = await coordinator.startDownload({
+        itemId: slidesItem.id,
+        layout: 'side-by-side',
+      });
+      const sbsReq = coordinator.getTask(sbsTask.taskId)?.request;
+      expect(sbsReq?.tracks[0]?.url).toBe('https://example.com/camera_second.m3u8');
+      expect(sbsReq?.tracks[0]?.role).toBe('camera');
+      expect(sbsReq?.tracks[1]?.url).toBe('https://example.com/slides_first.m3u8');
+      expect(sbsReq?.tracks[1]?.role).toBe('slides');
+    });
   });
 
   // =========================================================================
