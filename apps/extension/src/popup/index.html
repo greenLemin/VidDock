@@ -61,6 +61,13 @@
 
       <!-- Main Content -->
       <main class="popup-main">
+        <div id="companion-offline-banner" class="banner banner-warning hidden" role="alert">
+          <span class="banner-text"
+            >Native companion is offline. Direct MP4 downloads still work; HLS/DASH/Mediasite require setup.</span
+          >
+          <a href="#" id="link-setup-companion" class="banner-link">Setup</a>
+        </div>
+
         <div id="ffmpeg-warning-banner" class="banner banner-warning hidden" role="alert">
           <span class="banner-text">⚠️ FFmpeg not found. HLS/DASH/Mediasite streams require FFmpeg.</span>
           <a href="#" id="link-setup-ffmpeg" class="banner-link">Setup</a>
@@ -203,30 +210,62 @@
               Fast, private video downloading with lossless local remuxing.
             </p>
           </div>
-          <div class="onboarding-features">
-            <div class="feature-item">
-              <span class="feature-bullet">1</span>
-              <div class="feature-desc">
-                <strong>Auto-Detect Streams</strong>: Plays video on any page to detect HLS, DASH, direct MP4, and
-                Mediasite lectures.
+          <div id="onboarding-checklist" class="onboarding-checklist" role="status" aria-live="polite">
+            <div class="readiness-row">
+              <span class="readiness-label">Native Companion</span>
+              <span id="onboarding-status-host" class="readiness-badge readiness-pending">Checking…</span>
+            </div>
+            <div class="readiness-row">
+              <span class="readiness-label">FFmpeg</span>
+              <span id="onboarding-status-ffmpeg" class="readiness-badge readiness-pending">Checking…</span>
+            </div>
+            <div class="readiness-row">
+              <span class="readiness-label">ffprobe</span>
+              <span id="onboarding-status-ffprobe" class="readiness-badge readiness-pending">Checking…</span>
+            </div>
+          </div>
+
+          <div id="onboarding-offline-setup" class="onboarding-setup-box hidden">
+            <div class="onboarding-setup-field">
+              <span class="onboarding-setup-label">Extension ID</span>
+              <div class="onboarding-copy-row">
+                <code id="onboarding-extension-id" class="onboarding-code">--</code>
+                <button type="button" id="btn-onboarding-copy-id" class="btn-secondary btn-sm onboarding-copy-btn">
+                  Copy ID
+                </button>
               </div>
             </div>
-            <div class="feature-item">
-              <span class="feature-bullet">2</span>
-              <div class="feature-desc">
-                <strong>Native Companion</strong>: Runs locally on your machine for multi-part downloads and dual-stream
-                remuxing.
-              </div>
-            </div>
-            <div class="feature-item">
-              <span class="feature-bullet">3</span>
-              <div class="feature-desc">
-                <strong>Privacy First</strong>: No cloud servers or user tracking. Credentials stay on this computer and
-                are used only for the selected download.
+            <div class="onboarding-setup-field">
+              <span class="onboarding-setup-label">Run in Terminal (macOS)</span>
+              <div class="onboarding-copy-row">
+                <pre
+                  class="onboarding-cmd-pre"
+                ><code id="onboarding-install-cmd">./scripts/install-macos.sh &lt;EXTENSION_ID&gt;</code></pre>
+                <button type="button" id="btn-onboarding-copy-cmd" class="btn-secondary btn-sm onboarding-copy-btn">
+                  Copy
+                </button>
               </div>
             </div>
           </div>
-          <button id="btn-onboarding-dismiss" class="btn-primary onboarding-btn">Get Started</button>
+
+          <div id="onboarding-ffmpeg-warning" class="banner banner-warning onboarding-warning hidden" role="alert">
+            <span class="banner-text"
+              >Stream remuxing (HLS, DASH, Mediasite) requires FFmpeg and ffprobe to be installed.</span
+            >
+            <a href="#" id="link-onboarding-setup-ffmpeg" class="banner-link">Setup</a>
+          </div>
+
+          <p id="onboarding-test-feedback" class="onboarding-feedback hidden" role="alert"></p>
+
+          <div class="onboarding-actions">
+            <button type="button" id="btn-onboarding-test" class="btn-primary onboarding-btn hidden">
+              Test Connection
+            </button>
+            <button type="button" id="btn-onboarding-dismiss" class="btn-primary onboarding-btn">Get Started</button>
+            <button type="button" id="btn-onboarding-skip" class="btn-secondary onboarding-btn hidden">
+              Skip for Now
+            </button>
+          </div>
         </div>
       </div>
     </div>

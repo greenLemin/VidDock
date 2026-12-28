@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NativeStatus, PopupState } from '@viddock/shared';
 import { lifecycle } from '../src/background/lifecycle.ts';
 import { PopupController } from '../src/popup/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
@@ -160,5 +161,172 @@ describe('First-Run Onboarding Modal Workflow', () => {
 
     const modal = elements.get('onboarding-modal')!;
     expect(modal.classList.contains('hidden')).toBe(true);
+  });
+
+  it('displays Host Offline, Extension ID, copyable installer command, and Test Connection / Skip for Now when companion is offline', async () => {
+    await chrome.storage.local.set({ hasSeenOnboarding: false });
+    const extId = 'pknljchblnkgfmfcfdfkddedjofmjbkj';
+    (chrome.runtime as unknown as { id: string }).id = extId;
+
+    const extraIds = [
+      'onboarding-status-host',
+      'onboarding-status-ffmpeg',
+      'onboarding-status-ffprobe',
+      'onboarding-offline-setup',
+      'onboarding-ffmpeg-warning',
+      'onboarding-test-feedback',
+      'onboarding-extension-id',
+      'onboarding-install-cmd',
+      'btn-onboarding-copy-id',
+      'btn-onboarding-copy-cmd',
+      'btn-onboarding-test',
+      'btn-onboarding-skip',
+      'link-onboarding-setup-ffmpeg',
+      'companion-offline-banner',
+      'host-status-pill',
+      'host-status-text',
+    ];
+    for (const id of extraIds) {
+      elements.set(id, createMockElement(id));
+    }
+
+    const offlineState: PopupState = {
+      tabId: 1,
+      tabTitle: 'Test',
+      tabUrl: 'https://example.com',
+      items: [],
+      tasks: [],
+      settings: {} as PopupState['settings'],
+      native: { connected: false, error: 'Specified native messaging host not found.' },
+      scanning: false,
+    };
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: offlineState,
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: { writeText } },
+      configurable: true,
+    });
+
+    const controller = new PopupController();
+    await controller.checkOnboarding();
+
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'getState' });
+    expect(elements.get('onboarding-status-host')!.textContent).toBe('Host Offline');
+    expect(elements.get('onboarding-extension-id')!.textContent).toBe(extId);
+    expect(elements.get('onboarding-install-cmd')!.textContent).toBe(`./scripts/install-macos.sh ${extId}`);
+    expect(elements.get('onboarding-offline-setup')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('btn-onboarding-test')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('btn-onboarding-skip')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('btn-onboarding-dismiss')!.classList.contains('hidden')).toBe(true);
+
+    // Copy ID and Copy command buttons
+    elements.get('btn-onboarding-copy-id')!.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+    expect(writeText).toHaveBeenCalledWith(extId);
+
+    elements.get('btn-onboarding-copy-cmd')!.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+    expect(writeText).toHaveBeenCalledWith(`./scripts/install-macos.sh ${extId}`);
+
+    // Clicking Test Connection calls diagnostics and nativeStatus and transitions to ready
+    const readyStatus: NativeStatus = {
+      connected: true,
+      version: '1.1.0',
+      ffmpeg: '/opt/homebrew/bin/ffmpeg',
+      ffprobe: '/opt/homebrew/bin/ffprobe',
+      platform: 'darwin',
+    };
+    sendSpy
+      .mockResolvedValueOnce({ ok: true, data: { ok: true } })
+      .mockResolvedValueOnce({ ok: true, data: readyStatus });
+
+    elements.get('btn-onboarding-test')!.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => {
+      expect(elements.get('onboarding-status-host')!.textContent).toBe('Connected');
+    });
+
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'diagnostics' });
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'nativeStatus' });
+    expect(elements.get('onboarding-status-ffmpeg')!.textContent).toBe('Ready');
+    expect(elements.get('onboarding-status-ffprobe')!.textContent).toBe('Ready');
+    expect(elements.get('onboarding-offline-setup')!.classList.contains('hidden')).toBe(true);
+    expect(elements.get('btn-onboarding-dismiss')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('btn-onboarding-test')!.classList.contains('hidden')).toBe(true);
+    expect(elements.get('btn-onboarding-skip')!.classList.contains('hidden')).toBe(true);
+
+    controller.dispose();
+  });
+
+  it('shows FFmpeg warning inside onboarding when connected without FFmpeg and persists Skip for Now while keeping offline banner', async () => {
+    await chrome.storage.local.set({ hasSeenOnboarding: false });
+    const extraIds = [
+      'onboarding-status-host',
+      'onboarding-status-ffmpeg',
+      'onboarding-status-ffprobe',
+      'onboarding-offline-setup',
+      'onboarding-ffmpeg-warning',
+      'onboarding-test-feedback',
+      'onboarding-extension-id',
+      'onboarding-install-cmd',
+      'btn-onboarding-test',
+      'btn-onboarding-skip',
+      'link-onboarding-setup-ffmpeg',
+      'companion-offline-banner',
+      'host-status-pill',
+      'host-status-text',
+    ];
+    for (const id of extraIds) {
+      elements.set(id, createMockElement(id));
+    }
+
+    const missingFfmpegState: PopupState = {
+      tabId: 1,
+      tabTitle: 'Test',
+      tabUrl: 'https://example.com',
+      items: [],
+      tasks: [],
+      settings: {} as PopupState['settings'],
+      native: { connected: true, version: '1.1.0', ffmpeg: undefined, ffprobe: undefined },
+      scanning: false,
+    };
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: missingFfmpegState,
+    });
+    const tabSpy = vi.spyOn(chrome.tabs, 'create');
+
+    const controller = new PopupController();
+    await controller.checkOnboarding();
+
+    expect(elements.get('onboarding-status-host')!.textContent).toBe('Connected');
+    expect(elements.get('onboarding-status-ffmpeg')!.textContent).toBe('Not found');
+    expect(elements.get('onboarding-status-ffprobe')!.textContent).toBe('Not found');
+    expect(elements.get('onboarding-ffmpeg-warning')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('onboarding-offline-setup')!.classList.contains('hidden')).toBe(true);
+
+    elements.get('link-onboarding-setup-ffmpeg')!.dispatchEvent({ type: 'click', preventDefault: () => {} });
+    expect(tabSpy).toHaveBeenCalledWith({
+      url: expect.stringContaining('settings/index.html#companion'),
+    });
+
+    // Simulate offline banner visible, then Skip for Now
+    controller.renderHostStatus({ connected: false, error: 'Host offline' });
+    expect(elements.get('companion-offline-banner')!.classList.contains('hidden')).toBe(false);
+
+    elements.get('btn-onboarding-skip')!.dispatchEvent({ type: 'click' });
+    await vi.waitFor(async () => {
+      const stored = await chrome.storage.local.get('hasSeenOnboarding');
+      expect(stored.hasSeenOnboarding).toBe(true);
+    });
+    expect(elements.get('onboarding-modal')!.classList.contains('hidden')).toBe(true);
+    expect(elements.get('companion-offline-banner')!.classList.contains('hidden')).toBe(false);
+
+    controller.dispose();
   });
 });
