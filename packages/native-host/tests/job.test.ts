@@ -1319,7 +1319,7 @@ seg_init_0.ts
         );
 
         await job.run();
-        expect(job.state).toBe('completed');
+        expect(job.state, job.info.error).toBe('completed');
         expect(job.info.outputPath).toBeDefined();
         expect(job.info.outputPath!.endsWith('.webm')).toBe(true);
         expect(fs.existsSync(job.info.outputPath!)).toBe(true);
