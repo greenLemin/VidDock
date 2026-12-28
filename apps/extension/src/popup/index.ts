@@ -11,7 +11,10 @@ import type {
   StartDownloadParams,
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
+import { runWithConcurrency } from '../concurrency.ts';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+
+const DOWNLOAD_ALL_CONCURRENCY = 4;
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -2031,24 +2034,28 @@ export class PopupController {
         }
       }
 
-      let queuedCount = 0;
-      let failedCount = 0;
+      const downloadActions: Array<() => Promise<{ ok: boolean; error?: string }>> = [];
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
-          const result = await this.downloadMediasiteGroup(groupId, groupItems);
-          if (result.ok) queuedCount += 1;
-          else failedCount += 1;
+          downloadActions.push(() => this.downloadMediasiteGroup(groupId, groupItems));
         }
       }
 
       for (const item of otherItems) {
         if (targetIds.includes(item.id) && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
-          const result = await this.downloadMediaItem(item);
-          if (result.ok) queuedCount += 1;
-          else failedCount += 1;
+          downloadActions.push(() => this.downloadMediaItem(item));
         }
       }
+
+      let queuedCount = 0;
+      let failedCount = 0;
+
+      await runWithConcurrency(downloadActions, DOWNLOAD_ALL_CONCURRENCY, async (action) => {
+        const result = await action();
+        if (result.ok) queuedCount += 1;
+        else failedCount += 1;
+      });
 
       if (btnDownloadAll) {
         if (failedCount === 0 && queuedCount > 0) {

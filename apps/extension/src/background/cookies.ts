@@ -1,6 +1,7 @@
 /** Per-origin cookie collection for native companion requests. */
 import type { NativeDownloadRequest } from '@viddock/shared';
 import { isHttpUrl, isSafeHeaderValue } from '@viddock/shared';
+import { runWithConcurrency } from '../concurrency.ts';
 
 /** Keep in sync with packages/shared/src/protocol.ts (MAX_COOKIE_ORIGINS / MAX_COOKIE_HEADER). */
 const MAX_COOKIE_ORIGINS = 16;
@@ -18,6 +19,18 @@ const MAX_HLS_RESOURCE_URIS = 64;
 const HLS_MANIFEST_TIMEOUT_MS = 8000;
 const HLS_URI_TAG = /^#EXT-X-(?:KEY|MAP|MEDIA):/i;
 const URI_ATTRIBUTE = /(?:^|[,:])\s*URI\s*=\s*(?:"([^"]*)"|'([^']*)'|([^,]*))/i;
+
+/** Volatile in-memory cache of non-credential HLS resource URLs discovered during sniffing or collection. */
+export const HLS_RESOURCE_CACHE_MAX_ENTRIES = 128;
+export const HLS_RESOURCE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedHlsResources {
+  urls: string[];
+  expiresAt: number;
+}
+
+const hlsResourceCache = new Map<string, CachedHlsResources>();
+const inFlightManifestFetches = new Map<string, Promise<string[]>>();
 
 interface ManifestByteBudget {
   remainingBytes: number;
@@ -49,8 +62,71 @@ function resolveHttpUrl(raw: string, base: string): string | undefined {
   }
 }
 
-async function fetchManifestText(url: string, budget: ManifestByteBudget): Promise<string> {
-  if (budget.remainingBytes <= 0) return '';
+/** Extract normalized #EXT-X-KEY, #EXT-X-MAP, and #EXT-X-MEDIA resource URLs from an HLS playlist. */
+export function extractHlsResourceUrlsFromText(text: string, manifestUrl: string): string[] {
+  const resources = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (resources.size >= MAX_HLS_RESOURCE_URIS) break;
+    const line = rawLine.trim();
+    if (!HLS_URI_TAG.test(line)) continue;
+    const match = URI_ATTRIBUTE.exec(line);
+    const uri = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (!uri) continue;
+    const absolute = resolveHttpUrl(uri.trim(), manifestUrl);
+    if (absolute) resources.add(absolute);
+  }
+  return Array.from(resources);
+}
+
+function getCachedHlsResourceUrls(normalizedManifestUrl: string): string[] | undefined {
+  const entry = hlsResourceCache.get(normalizedManifestUrl);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    hlsResourceCache.delete(normalizedManifestUrl);
+    return undefined;
+  }
+  return entry.urls;
+}
+
+function setCachedHlsResourceUrls(normalizedManifestUrl: string, urls: string[]): void {
+  const now = Date.now();
+  hlsResourceCache.delete(normalizedManifestUrl);
+  if (hlsResourceCache.size >= HLS_RESOURCE_CACHE_MAX_ENTRIES) {
+    for (const [key, entry] of hlsResourceCache) {
+      if (now >= entry.expiresAt) {
+        hlsResourceCache.delete(key);
+      }
+    }
+  }
+  while (hlsResourceCache.size >= HLS_RESOURCE_CACHE_MAX_ENTRIES) {
+    const oldestKey = hlsResourceCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    hlsResourceCache.delete(oldestKey);
+  }
+  hlsResourceCache.set(normalizedManifestUrl, {
+    urls: urls.slice(0, MAX_HLS_RESOURCE_URIS),
+    expiresAt: now + HLS_RESOURCE_CACHE_TTL_MS,
+  });
+}
+
+/** Cache non-credential HLS resource URLs parsed from a manifest (e.g. during sniffer detection). */
+export function cacheHlsResourceUrlsFromManifest(manifestUrl: string, text: string): string[] {
+  const parsed = parseHttpUrl(manifestUrl);
+  if (!parsed) return [];
+  const normalized = parsed.toString();
+  const extracted = extractHlsResourceUrlsFromText(text, normalized);
+  setCachedHlsResourceUrls(normalized, extracted);
+  return extracted;
+}
+
+/** Clear volatile HLS resource URL cache and in-flight fetch tracking (intended for tests). */
+export function clearHlsResourceCache(): void {
+  hlsResourceCache.clear();
+  inFlightManifestFetches.clear();
+}
+
+async function fetchManifestText(url: string, budget: ManifestByteBudget): Promise<string | undefined> {
+  if (budget.remainingBytes <= 0) return undefined;
 
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -63,12 +139,12 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
 
   const read = (async () => {
     const response = await fetch(url, { credentials: 'include', signal: controller.signal, redirect: 'follow' });
-    if (response.ok === false) return '';
+    if (response.ok === false) return undefined;
 
     const declaredLength = Number(response.headers?.get?.('content-length') ?? 0);
     const cap = Math.min(MAX_HLS_MANIFEST_BYTES, budget.remainingBytes);
-    if (cap <= 0) return '';
-    if (Number.isFinite(declaredLength) && declaredLength > cap) return '';
+    if (cap <= 0) return undefined;
+    if (Number.isFinite(declaredLength) && declaredLength > cap) return undefined;
 
     // Reserve from the shared byte budget before reading the body. Reservations are released
     // (minus the actual text length) once the body arrives, so small manifests do not starve
@@ -77,7 +153,7 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
     budget.remainingBytes -= reservedBytes;
 
     const text = await response.text();
-    if (!text || text.length > reservedBytes) return '';
+    if (!text || text.length > reservedBytes) return undefined;
     budget.remainingBytes += reservedBytes - text.length;
     return text;
   })();
@@ -90,13 +166,40 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
   }
 }
 
+async function fetchHlsResourcesForManifest(manifestUrl: string, budget: ManifestByteBudget): Promise<string[]> {
+  const cached = getCachedHlsResourceUrls(manifestUrl);
+  if (cached !== undefined) return cached;
+
+  const existing = inFlightManifestFetches.get(manifestUrl);
+  if (existing) return existing;
+
+  if (budget.remainingBytes <= 0) return [];
+
+  const pending = (async (): Promise<string[]> => {
+    try {
+      const text = await fetchManifestText(manifestUrl, budget);
+      if (text === undefined) return [];
+      return extractHlsResourceUrlsFromText(text, manifestUrl);
+    } catch {
+      // Best-effort: a manifest that cannot be read contributes no origins.
+      return [];
+    } finally {
+      inFlightManifestFetches.delete(manifestUrl);
+    }
+  })();
+
+  inFlightManifestFetches.set(manifestUrl, pending);
+  return pending;
+}
+
 /**
  * Best-effort discovery of HLS resources that require their own cookies.
  *
  * The companion host cannot see the browser cookie jar, and key/init/rendition origins are not
- * known until the manifest is parsed. Fetch at most six manifests (2 MB / 8 s each, 6 MB total)
- * in bounded batches, return at most 64 absolute http(s) URLs, and never throw: failed manifests
- * simply contribute no URLs.
+ * known until the manifest is parsed. Check the bounded in-memory TTL cache first, deduplicate
+ * concurrent in-flight fetches for the same manifest, fetch at most six manifests (2 MB / 8 s each,
+ * 6 MB total) with bounded concurrency, return at most 64 absolute http(s) URLs, and never throw:
+ * failed manifests simply contribute no URLs.
  */
 export async function collectHlsResourceUrls(manifestUrls: string[]): Promise<string[]> {
   const manifests: string[] = [];
@@ -108,31 +211,33 @@ export async function collectHlsResourceUrls(manifestUrls: string[]): Promise<st
     if (manifests.length >= MAX_HLS_MANIFESTS) break;
   }
 
-  const resources = new Set<string>();
-  const budget: ManifestByteBudget = { remainingBytes: MAX_HLS_TOTAL_MANIFEST_BYTES };
+  const perManifestUrls = new Array<string[] | undefined>(manifests.length);
+  const uncachedIndices: number[] = [];
 
-  const collectFromManifest = async (manifestUrl: string) => {
-    if (resources.size >= MAX_HLS_RESOURCE_URIS) return;
-    try {
-      const text = await fetchManifestText(manifestUrl, budget);
-      for (const rawLine of text.split(/\r?\n/)) {
-        if (resources.size >= MAX_HLS_RESOURCE_URIS) break;
-        const line = rawLine.trim();
-        if (!HLS_URI_TAG.test(line)) continue;
-        const match = URI_ATTRIBUTE.exec(line);
-        const uri = match?.[1] ?? match?.[2] ?? match?.[3];
-        if (!uri) continue;
-        const absolute = resolveHttpUrl(uri.trim(), manifestUrl);
-        if (absolute) resources.add(absolute);
-      }
-    } catch {
-      // Best-effort: a manifest that cannot be read contributes no origins.
+  for (let index = 0; index < manifests.length; index++) {
+    const cached = getCachedHlsResourceUrls(manifests[index]!);
+    if (cached !== undefined) {
+      perManifestUrls[index] = cached;
+    } else {
+      uncachedIndices.push(index);
     }
-  };
+  }
 
-  for (let index = 0; index < manifests.length; index += MAX_HLS_CONCURRENT_MANIFEST_FETCHES) {
-    const batch = manifests.slice(index, index + MAX_HLS_CONCURRENT_MANIFEST_FETCHES);
-    await Promise.all(batch.map(collectFromManifest));
+  if (uncachedIndices.length > 0) {
+    const budget: ManifestByteBudget = { remainingBytes: MAX_HLS_TOTAL_MANIFEST_BYTES };
+    await runWithConcurrency(uncachedIndices, MAX_HLS_CONCURRENT_MANIFEST_FETCHES, async (index) => {
+      perManifestUrls[index] = await fetchHlsResourcesForManifest(manifests[index]!, budget);
+    });
+  }
+
+  const resources = new Set<string>();
+  for (const urls of perManifestUrls) {
+    if (!urls) continue;
+    for (const url of urls) {
+      if (resources.size >= MAX_HLS_RESOURCE_URIS) break;
+      resources.add(url);
+    }
+    if (resources.size >= MAX_HLS_RESOURCE_URIS) break;
   }
 
   return Array.from(resources);
@@ -283,18 +388,30 @@ export async function collectCookiesForRequest(
     totalUrls++;
   }
 
+  const originEntries = Array.from(urlsByOrigin.entries()).map(([origin, originUrls]) => ({
+    origin,
+    urls: Array.from(originUrls),
+  }));
+
+  const perOriginResults = await Promise.all(
+    originEntries.map(async ({ origin, urls: originUrls }) => {
+      const cookieLists = await Promise.all(
+        originUrls.map(async (url) => {
+          try {
+            return await chrome.cookies.getAll({ url });
+          } catch {
+            // Ignore unreadable origins; cookies are best-effort.
+            return [];
+          }
+        }),
+      );
+      const header = buildCookieHeader(cookieLists.flat(), originUrls);
+      return { origin, header };
+    }),
+  );
+
   const result: Record<string, string> = {};
-  for (const [origin, originUrls] of urlsByOrigin) {
-    const cookies: chrome.cookies.Cookie[] = [];
-    for (const url of originUrls) {
-      try {
-        const found = await chrome.cookies.getAll({ url });
-        cookies.push(...found);
-      } catch {
-        // Ignore unreadable origins; cookies are best-effort.
-      }
-    }
-    const header = buildCookieHeader(cookies, Array.from(originUrls));
+  for (const { origin, header } of perOriginResults) {
     if (header) result[origin] = header;
   }
   return result;

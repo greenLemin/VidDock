@@ -21,6 +21,7 @@ import {
   sanitizeFilename,
   sanitizeThumbnailUrl,
 } from '@viddock/shared';
+import { cacheHlsResourceUrlsFromManifest } from './cookies.ts';
 import { deriveMediaId, isSafeMediaId, mediaStore, tabScopedMediaId, type StoredMediaItem } from './media_store.ts';
 import { taskCoordinator } from './task_coordinator.ts';
 
@@ -422,6 +423,7 @@ export class MediaSniffer {
               const playlist = parseHls(text, targetUrl);
               isHlsMaster = playlist.type === 'master';
               described = describeHls(text, targetUrl);
+              cacheHlsResourceUrlsFromManifest(targetUrl, text);
 
               if (playlist.type === 'media') {
                 const targetKey = dedupeKey(targetUrl);
