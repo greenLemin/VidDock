@@ -151,6 +151,21 @@ jobs:
           node-version: 22
           cache: 'npm'
 
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $chocoBin = Join-Path ($env:ChocolateyInstall ?? "C:\ProgramData\chocolatey") "bin"
+          if (Test-Path $chocoBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
+          }
+
+      - name: Verify FFmpeg
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
       - name: Install dependencies
         run: npm ci
 
@@ -163,11 +178,11 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npm run test:unit
-
       - name: Build extension & host
         run: npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
 
       - name: Build release packages
         run: npm run package
