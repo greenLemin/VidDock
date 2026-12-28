@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { backoffDelay, isRetryableStatus, parseRetryAfter } from '@viddock/shared';
+import { backoffDelay, isPrivateOrLocalHostname, isRetryableStatus, parseRetryAfter } from '@viddock/shared';
 import type { DownloadOptions, RequestHeaders } from '@viddock/shared';
 
 export class HttpError extends Error {
@@ -32,6 +33,26 @@ export interface FetchTarget {
   range?: RangeSpec;
 }
 
+export interface HttpClientOptions {
+  /** Origin that may receive the deprecated `headers.cookie` value (normally the primary track). */
+  legacyCookieOrigin?: string;
+  /**
+   * The job's primary manifest URL. Its origin decides whether private/loopback targets are allowed:
+   * self-hosted media (primary URL already local) keeps working, while a public manifest cannot make
+   * the host fetch a private child or redirect into the LAN (`PRIVATE_ADDRESS_BLOCKED`).
+   * When omitted, private targets are allowed for backwards compatibility with direct client use.
+   */
+  primaryUrl?: string;
+  /** Per-attempt timeout for manifests, keys and buffers. A hung socket must not wedge a job. */
+  requestTimeoutMs?: number;
+  /** Idle threshold for streaming media downloads: a download is only aborted when no bytes arrive for this long. */
+  downloadTimeoutMs?: number;
+}
+
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+/** Large direct downloads may legitimately take hours; only a stalled connection is aborted. */
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
+
 export const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal.aborted) return reject(new AbortedError(String(signal.reason ?? 'aborted')));
@@ -46,49 +67,311 @@ export const sleep = (ms: number, signal: AbortSignal) =>
     signal.addEventListener('abort', onAbort, { once: true });
   });
 
+function normalizeOrigin(url: string): string | undefined {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function safeHostname(url: string): string | undefined {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+interface RequestContext {
+  signal: AbortSignal;
+  jobSignal: AbortSignal;
+  timedOut: () => boolean;
+  timeoutMs: number;
+  /** True when `timeoutMs` is an inactivity threshold rather than an absolute deadline. */
+  idle: boolean;
+  /** Reset the inactivity timer (no-op for absolute request deadlines). */
+  touch: () => void;
+  /** Remove timers/listeners once the attempt finishes, however it finishes. */
+  dispose: () => void;
+}
+
+interface FileMeta {
+  /** Final size of a completed file. */
+  size?: number;
+  /** Original request URL, so a stale cache entry cannot be reused for different media. */
+  url?: string;
+  /** Total size of the full resource for a resumable partial file. */
+  totalBytes?: number;
+  /** Partial-file size when the sidecar was written. */
+  sizeAtStart?: number;
+  transform?: boolean;
+  etag?: string;
+  lastModified?: string;
+}
+
+export interface ContentRange {
+  start: number;
+  end: number;
+  total?: number;
+}
+
+export function parseContentRange(value: string | null | undefined): ContentRange | undefined {
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec((value ?? '').trim());
+  if (!m) return undefined;
+  return {
+    start: Number(m[1]),
+    end: Number(m[2]),
+    total: m[3] === '*' ? undefined : Number(m[3]),
+  };
+}
+
+function readMeta(file: string): FileMeta | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as FileMeta;
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeMeta(file: string, meta: FileMeta): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(meta), { mode: 0o600 });
+  } catch {
+    /* best-effort integrity sidecar; cache entries without one are re-downloaded */
+  }
+}
+
+function removeFiles(...files: string[]): void {
+  for (const file of files) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Return the size of a completed cached download only when its sidecar proves the file is intact
+ * for this URL. Anything unverifiable is removed so callers re-download instead of trusting it.
+ */
+export function verifiedDownloadedSize(dest: string, url: string): number | undefined {
+  if (!fs.existsSync(dest)) return undefined;
+  let size: number;
+  try {
+    size = fs.statSync(dest).size;
+  } catch {
+    return undefined;
+  }
+  const meta = readMeta(`${dest}.meta`);
+  if (size <= 0 || !meta || meta.size !== size || meta.url !== url) {
+    removeFiles(dest, `${dest}.meta`);
+    return undefined;
+  }
+  return size;
+}
+
+function resumablePart(part: string, metaFile: string, url: string): { offset: number; meta?: FileMeta } {
+  if (!fs.existsSync(part)) {
+    removeFiles(metaFile);
+    return { offset: 0 };
+  }
+  let size: number;
+  try {
+    size = fs.statSync(part).size;
+  } catch {
+    removeFiles(part, metaFile);
+    return { offset: 0 };
+  }
+  const meta = readMeta(metaFile);
+  const valid =
+    size > 0 &&
+    !!meta &&
+    meta.url === url &&
+    meta.transform !== true &&
+    (meta.totalBytes === undefined || (Number.isFinite(meta.totalBytes) && size <= meta.totalBytes)) &&
+    (meta.sizeAtStart === undefined || size >= meta.sizeAtStart);
+  if (!valid) {
+    removeFiles(part, metaFile);
+    return { offset: 0 };
+  }
+  return { offset: size, meta };
+}
+
 /**
  * HTTP client that applies the request context (cookies, referer, user agent) safely:
- * the Cookie header is only ever sent to origins the user's request explicitly referenced,
- * and is dropped on cross-origin redirects.
+ * a Cookie header is only ever sent to an exact origin the extension explicitly supplied, and is
+ * re-evaluated on every redirect hop.
  */
 export class HttpClient {
-  private readonly cookieOrigins: Set<string>;
+  private readonly cookiesByOrigin = new Map<string, string>();
+  private readonly requestTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
+  private readonly privateAddressesAllowed: boolean;
+
   constructor(
     private readonly headers: RequestHeaders,
-    cookieOriginUrls: string[],
     readonly options: DownloadOptions,
+    clientOptions: HttpClientOptions = {},
   ) {
-    this.cookieOrigins = new Set(cookieOriginUrls.map((u) => new URL(u).origin));
+    this.requestTimeoutMs = Math.max(1, Math.floor(clientOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+    this.downloadTimeoutMs = Math.max(1, Math.floor(clientOptions.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS));
+    const primaryHost = clientOptions.primaryUrl ? safeHostname(clientOptions.primaryUrl) : undefined;
+    // No primary URL supplied -> legacy/direct client behavior (private targets allowed). The job
+    // pipeline always supplies one, which is where the SSRF/CSRF-safety property matters.
+    this.privateAddressesAllowed =
+      clientOptions.primaryUrl === undefined
+        ? true
+        : primaryHost !== undefined && isPrivateOrLocalHostname(primaryHost);
+    // Legacy single-cookie requests are scoped to the primary track origin only.
+    if (headers.cookie && clientOptions.legacyCookieOrigin) {
+      const origin = normalizeOrigin(clientOptions.legacyCookieOrigin);
+      if (origin) this.cookiesByOrigin.set(origin, headers.cookie);
+    }
+    // Explicit per-origin cookies win over the legacy value.
+    for (const [origin, cookie] of Object.entries(headers.cookies ?? {})) {
+      const key = normalizeOrigin(origin);
+      if (key && cookie) this.cookiesByOrigin.set(key, cookie);
+    }
   }
 
-  private buildHeaders(url: string, range?: RangeSpec, rangeFrom?: number): Record<string, string> {
+  /** SEC-D2: a public-manifest job must not be turned into a LAN/loopback request engine. */
+  private assertAddressAllowed(url: string): void {
+    if (this.privateAddressesAllowed) return;
+    const host = safeHostname(url);
+    if (host && isPrivateOrLocalHostname(host)) {
+      throw new HttpError(
+        `Blocked request to a private/loopback address (${host}); the manifest origin is public`,
+        undefined,
+        'PRIVATE_ADDRESS_BLOCKED',
+        false,
+      );
+    }
+  }
+
+  private buildHeaders(url: string, range?: RangeSpec, rangeFrom?: number, ifRange?: string): Record<string, string> {
     const h: Record<string, string> = { accept: '*/*', 'accept-encoding': 'identity' };
     if (this.headers.userAgent) h['user-agent'] = this.headers.userAgent;
     if (this.headers.referer) h.referer = this.headers.referer;
-    if (this.headers.cookie && this.cookieOrigins.has(new URL(url).origin)) h.cookie = this.headers.cookie;
+    const origin = normalizeOrigin(url);
+    const cookie = origin ? this.cookiesByOrigin.get(origin) : undefined;
+    if (cookie) h.cookie = cookie;
     if (range) h.range = `bytes=${range.offset}-${range.offset + range.length - 1}`;
     else if (rangeFrom && rangeFrom > 0) h.range = `bytes=${rangeFrom}-`;
+    if (ifRange && rangeFrom && rangeFrom > 0) h['if-range'] = ifRange;
     return h;
+  }
+
+  private requestContext(jobSignal: AbortSignal, timeoutMs = this.requestTimeoutMs): RequestContext {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return {
+      signal: AbortSignal.any([jobSignal, timeout]),
+      jobSignal,
+      timedOut: () => timeout.aborted && !jobSignal.aborted,
+      timeoutMs,
+      idle: false,
+      touch: () => {},
+      dispose: () => {},
+    };
+  }
+
+  /**
+   * Streaming context: `downloadTimeoutMs` is an inactivity threshold, reset on every received
+   * chunk, so a slow-but-progressing multi-hour download is never killed by an absolute deadline.
+   */
+  private downloadContext(jobSignal: AbortSignal): RequestContext {
+    const controller = new AbortController();
+    let idleTimedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const onJobAbort = () => {
+      if (!controller.signal.aborted) controller.abort(jobSignal.reason ?? 'aborted');
+    };
+    if (jobSignal.aborted) onJobAbort();
+    else jobSignal.addEventListener('abort', onJobAbort, { once: true });
+
+    const clear = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const arm = () => {
+      clear();
+      if (jobSignal.aborted || controller.signal.aborted) return;
+      timer = setTimeout(() => {
+        idleTimedOut = true;
+        controller.abort('idle timeout');
+      }, this.downloadTimeoutMs);
+      timer.unref?.();
+    };
+    const touch = () => {
+      if (!idleTimedOut && !controller.signal.aborted) arm();
+    };
+    const dispose = () => {
+      clear();
+      jobSignal.removeEventListener('abort', onJobAbort);
+    };
+    arm();
+
+    return {
+      signal: controller.signal,
+      jobSignal,
+      timedOut: () => idleTimedOut && !jobSignal.aborted,
+      timeoutMs: this.downloadTimeoutMs,
+      idle: true,
+      touch,
+      dispose,
+    };
+  }
+
+  private transferFailure(e: unknown, ctx: RequestContext): Error {
+    if (ctx.jobSignal.aborted) return new AbortedError(String(ctx.jobSignal.reason ?? 'aborted'));
+    if (e instanceof HttpError) return e;
+    if (e instanceof AbortedError) return e;
+    if (ctx.timedOut())
+      return new HttpError(
+        `${ctx.idle ? 'Network idle timeout' : 'Network timeout'} after ${ctx.timeoutMs}ms`,
+        undefined,
+        'NETWORK',
+        true,
+      );
+    const code = (e as { code?: string }).code;
+    if (code === 'ENOSPC') return new HttpError('Disk is full', undefined, 'DISK_FULL', false);
+    const cause = (e as { cause?: { code?: string } }).cause;
+    return new HttpError(`Network error: ${code ?? cause?.code ?? (e as Error).message}`, undefined, 'NETWORK', true);
   }
 
   /** One request with manual, credential-safe redirect handling. */
   private async request(
     target: FetchTarget,
-    signal: AbortSignal,
+    ctx: RequestContext,
     rangeFrom?: number,
+    ifRange?: string,
   ): Promise<{ res: Response; finalUrl: string }> {
     let url = target.url;
     for (let hop = 0; hop < 6; hop++) {
+      // Checked for the initial request and for every redirect hop before any bytes are fetched.
+      this.assertAddressAllowed(url);
       let res: Response;
       try {
         res = await fetch(url, {
           method: 'GET',
-          headers: this.buildHeaders(url, target.range, rangeFrom),
+          headers: this.buildHeaders(url, target.range, rangeFrom, ifRange),
           redirect: 'manual',
-          signal,
+          signal: ctx.signal,
         });
       } catch (e) {
-        if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
+        if (ctx.jobSignal.aborted) throw new AbortedError(String(ctx.jobSignal.reason ?? 'aborted'));
+        if (ctx.timedOut())
+          throw new HttpError(
+            `${ctx.idle ? 'Network idle timeout' : 'Network timeout'} after ${ctx.timeoutMs}ms`,
+            undefined,
+            'NETWORK',
+            true,
+          );
         const cause = (e as { cause?: { code?: string } }).cause;
         throw new HttpError(`Network error: ${cause?.code ?? (e as Error).message}`, undefined, 'NETWORK', true);
       }
@@ -144,39 +427,75 @@ export class HttpClient {
     );
   }
 
+  /** Read a small response body without buffering past `maxBytes`. */
+  private async readCapped(res: Response, ctx: RequestContext, maxBytes: number, what: string): Promise<Buffer> {
+    if (!res.body) return Buffer.alloc(0);
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body.cancel().catch(() => {});
+      throw new HttpError(`${what} too large`, undefined, 'TOO_LARGE', false);
+    }
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        total += value.length;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(`${what} too large`, undefined, 'TOO_LARGE', false);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw this.transferFailure(e, ctx);
+    }
+    return Buffer.concat(chunks, total);
+  }
+
   async getText(
     url: string,
     signal: AbortSignal,
     maxBytes = 20 * 1024 * 1024,
   ): Promise<{ text: string; finalUrl: string }> {
     return this.withRetry(signal, async () => {
-      const { res, finalUrl } = await this.request({ url }, signal);
+      const ctx = this.requestContext(signal);
+      const { res, finalUrl } = await this.request({ url }, ctx);
       if (!res.ok) {
         await res.body?.cancel();
         throw this.statusError(res, 'Manifest request failed');
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > maxBytes) throw new HttpError('Manifest too large', undefined, 'TOO_LARGE', false);
+      const buf = await this.readCapped(res, ctx, maxBytes, 'Manifest');
       return { text: buf.toString('utf8'), finalUrl };
     });
   }
 
-  async getBuffer(target: FetchTarget, signal: AbortSignal, onBytes?: (n: number) => void): Promise<Buffer> {
+  async getBuffer(
+    target: FetchTarget,
+    signal: AbortSignal,
+    onBytes?: (n: number) => void,
+    maxBytes = 20 * 1024 * 1024,
+  ): Promise<Buffer> {
     return this.withRetry(signal, async () => {
-      const { res } = await this.request(target, signal);
+      const ctx = this.requestContext(signal);
+      const { res } = await this.request(target, ctx);
       if (!res.ok) {
         await res.body?.cancel();
         throw this.statusError(res, 'Request failed');
       }
-      const buf = Buffer.from(await res.arrayBuffer());
+      const buf = await this.readCapped(res, ctx, maxBytes, 'Response');
       onBytes?.(buf.length);
       return buf;
     });
   }
 
   /**
-   * Stream a resource into `dest` (atomically, via dest + ".part"). Resumes a partial file with
-   * Range when `resume` is set and the server honors it.
+   * Stream a resource into `dest` (atomically, via dest + ".part"). A pre-existing `.part` is only
+   * resumed when its sidecar validates the URL and size; a corrupt/stale part is discarded.
    */
   async downloadToFile(
     target: FetchTarget,
@@ -189,70 +508,213 @@ export class HttpClient {
       transform?: (b: Buffer) => Buffer;
     } = {},
   ): Promise<number> {
-    if (fs.existsSync(dest)) return fs.statSync(dest).size;
+    const cached = verifiedDownloadedSize(dest, target.url);
+    if (cached !== undefined) return cached;
+
     const part = `${dest}.part`;
+    const partMeta = `${part}.meta`;
+    const destMeta = `${dest}.meta`;
     let counted = 0;
     const add = (n: number) => {
       counted += n;
       opts.onBytes?.(n);
     };
+
     return this.withRetry(signal, async () => {
       if (counted !== 0) add(-counted); // roll back what the failed attempt reported
-      let offset = 0;
-      if (opts.resume && !target.range && fs.existsSync(part)) offset = fs.statSync(part).size;
-      const { res } = await this.request(target, signal, offset);
-      if (!res.ok) {
-        await res.body?.cancel();
-        if (res.status === 416 && offset > 0) {
-          // Range not satisfiable: partial file is complete or stale; restart from scratch.
-          fs.rmSync(part, { force: true });
-          throw new HttpError('Resume rejected; restarting', 416, 'HTTP_416', true, 0);
+      // A changed remote object (ETag/total size) invalidates the partial file; retry from byte 0
+      // within this attempt so correctness never depends on the caller's retry budget.
+      for (let restart = 0; ; restart++) {
+        let offset = 0;
+        let resumeMeta: FileMeta | undefined;
+        if (opts.resume && !target.range && !opts.transform) {
+          const resumed = resumablePart(part, partMeta, target.url);
+          offset = resumed.offset;
+          resumeMeta = resumed.meta;
+        } else {
+          removeFiles(part, partMeta);
         }
-        if (res.status === 404) {
-          const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
-          throw new HttpError('Download failed: HTTP 404', 404, 'HTTP_404', true, retryAfter);
+        if (fs.existsSync(dest)) removeFiles(dest, destMeta);
+
+        const ctx = this.downloadContext(signal);
+        try {
+          const ifRange = offset > 0 ? (resumeMeta?.etag ?? resumeMeta?.lastModified) : undefined;
+          const { res } = await this.request(target, ctx, offset, ifRange);
+          if (!res.ok) {
+            await res.body?.cancel();
+            if (res.status === 416 && offset > 0) {
+              // Range not satisfiable: the partial file is stale or already complete.
+              removeFiles(part, partMeta);
+              if (restart < 2) continue;
+              throw new HttpError('Resume rejected; restarting', 416, 'HTTP_416', true, 0);
+            }
+            if (res.status === 404) {
+              const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
+              throw new HttpError('Download failed: HTTP 404', 404, 'HTTP_404', true, retryAfter);
+            }
+            throw this.statusError(res, 'Download failed');
+          }
+
+          const contentRange = parseContentRange(res.headers.get('content-range'));
+          const responseEtag = res.headers.get('etag') ?? undefined;
+          const responseLastModified = res.headers.get('last-modified') ?? undefined;
+          if (target.range) {
+            if (res.status !== 206 || !contentRange) {
+              await res.body?.cancel();
+              throw new HttpError('Server did not honor the requested byte range', res.status, 'BAD_RANGE', false);
+            }
+            if (
+              contentRange.start !== target.range.offset ||
+              contentRange.end - contentRange.start + 1 !== target.range.length
+            ) {
+              await res.body?.cancel();
+              throw new HttpError(
+                `Server returned an unexpected byte range (${contentRange.start}-${contentRange.end})`,
+                res.status,
+                'BAD_RANGE',
+                false,
+              );
+            }
+          }
+
+          let append = false;
+          if (offset > 0) {
+            if (res.status === 206) {
+              if (!contentRange) {
+                await res.body?.cancel();
+                removeFiles(part, partMeta);
+                throw new HttpError('Resume response has no Content-Range', res.status, 'BAD_RANGE', false);
+              }
+              if (contentRange.start !== offset) {
+                await res.body?.cancel();
+                removeFiles(part, partMeta);
+                throw new HttpError(
+                  `Resume range mismatch (server returned ${contentRange.start}, expected ${offset})`,
+                  res.status,
+                  'BAD_RANGE',
+                  true,
+                  0,
+                );
+              }
+              const changedTotal = resumeMeta?.totalBytes !== undefined && contentRange.total !== resumeMeta.totalBytes;
+              const changedEtag = !!resumeMeta?.etag && !!responseEtag && resumeMeta.etag !== responseEtag;
+              const changedLastModified =
+                !resumeMeta?.etag &&
+                !!resumeMeta?.lastModified &&
+                !!responseLastModified &&
+                resumeMeta.lastModified !== responseLastModified;
+              if (changedTotal || changedEtag || changedLastModified) {
+                await res.body?.cancel();
+                removeFiles(part, partMeta);
+                if (restart < 2) continue;
+                throw new HttpError(
+                  'Remote content changed while resuming; restarting',
+                  res.status,
+                  'CONTENT_CHANGED',
+                  true,
+                  0,
+                );
+              }
+              append = true;
+            } else if (res.status === 200) {
+              offset = 0; // server ignored Range (or If-Range failed): rewrite from scratch
+              resumeMeta = undefined;
+              removeFiles(partMeta);
+            } else {
+              await res.body?.cancel();
+              removeFiles(part, partMeta);
+              throw new HttpError(`Unexpected resume status ${res.status}`, res.status, 'BAD_RANGE', true, 0);
+            }
+          } else if (res.status === 206) {
+            if (!contentRange) {
+              await res.body?.cancel();
+              throw new HttpError('Partial response has no Content-Range', res.status, 'BAD_RANGE', false);
+            }
+            const complete =
+              contentRange.start === 0 &&
+              contentRange.total !== undefined &&
+              contentRange.end + 1 === contentRange.total;
+            if (!complete) {
+              await res.body?.cancel();
+              throw new HttpError(
+                'Server returned a partial response for a full download',
+                res.status,
+                'BAD_RANGE',
+                true,
+              );
+            }
+          }
+
+          const lenHeader = res.headers.get('content-length');
+          const len = lenHeader === null ? NaN : Number(lenHeader);
+          let expected: number | undefined;
+          if (target.range && contentRange) {
+            expected = contentRange.end - contentRange.start + 1;
+          } else if (append) {
+            expected = contentRange?.total ?? (Number.isFinite(len) ? len + offset : undefined);
+          } else {
+            expected = Number.isFinite(len) ? len : contentRange?.total;
+          }
+          if (expected !== undefined) opts.onTotal?.(expected);
+          if (append) add(offset);
+          if (!res.body) throw new HttpError('Empty response body', res.status, 'EMPTY', true);
+          if (append && expected !== undefined && offset > expected) {
+            await res.body.cancel();
+            removeFiles(part, partMeta);
+            throw new HttpError('Resume offset exceeds the resource size', res.status, 'TRUNCATED', true, 0);
+          }
+
+          writeMeta(partMeta, {
+            url: target.url,
+            transform: opts.transform !== undefined,
+            sizeAtStart: offset,
+            totalBytes:
+              append || !target.range
+                ? (contentRange?.total ?? (Number.isFinite(len) ? len + offset : undefined))
+                : undefined,
+            etag: responseEtag,
+            lastModified: responseLastModified,
+          });
+
+          const counter = new Transform({
+            transform(chunk: Buffer, _enc, cb) {
+              ctx.touch();
+              add(chunk.length);
+              cb(null, chunk);
+            },
+          });
+          const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
+          try {
+            await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal: ctx.signal });
+          } catch (e) {
+            const failure = this.transferFailure(e, ctx);
+            if (failure instanceof HttpError && failure.code === 'DISK_FULL') removeFiles(part, partMeta);
+            throw failure;
+          }
+
+          const size = fs.statSync(part).size;
+          if (expected !== undefined && size !== expected) {
+            if (!append) removeFiles(part, partMeta);
+            throw new HttpError(`Incomplete response (${size}/${expected} bytes)`, undefined, 'TRUNCATED', true);
+          }
+          if (opts.transform) {
+            const transformed = opts.transform(await fs.promises.readFile(part));
+            await fs.promises.writeFile(part, transformed);
+          }
+          removeFiles(partMeta);
+          fs.renameSync(part, dest);
+          const finalSize = fs.statSync(dest).size;
+          writeMeta(destMeta, {
+            size: finalSize,
+            url: target.url,
+            etag: responseEtag,
+            lastModified: responseLastModified,
+          });
+          return finalSize;
+        } finally {
+          ctx.dispose();
         }
-        throw this.statusError(res, 'Download failed');
       }
-      let append = false;
-      if (offset > 0) {
-        if (res.status === 206) append = true;
-        else {
-          offset = 0; // server ignored Range
-        }
-      }
-      const len = Number(res.headers.get('content-length') ?? NaN);
-      if (Number.isFinite(len)) opts.onTotal?.(len + (append ? offset : 0));
-      if (append) add(offset);
-      if (!res.body) throw new HttpError('Empty response body', res.status, 'EMPTY', true);
-      const counter = new Transform({
-        transform(chunk: Buffer, _enc, cb) {
-          add(chunk.length);
-          cb(null, chunk);
-        },
-      });
-      const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
-      try {
-        await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal });
-      } catch (e) {
-        if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
-        if ((e as { code?: string }).code === 'ENOSPC')
-          throw new HttpError('Disk is full', undefined, 'DISK_FULL', false);
-        const cause = (e as { cause?: { code?: string } }).cause;
-        throw new HttpError(`Transfer interrupted: ${cause?.code ?? (e as Error).message}`, undefined, 'NETWORK', true);
-      }
-      const size = fs.statSync(part).size;
-      const expected = Number.isFinite(len) ? len + (append ? offset : 0) : undefined;
-      if (expected !== undefined && size !== expected) {
-        if (!append) fs.rmSync(part, { force: true });
-        throw new HttpError(`Incomplete response (${size}/${expected} bytes)`, undefined, 'TRUNCATED', true);
-      }
-      if (opts.transform) {
-        const transformed = opts.transform(await fs.promises.readFile(part));
-        await fs.promises.writeFile(part, transformed);
-      }
-      fs.renameSync(part, dest);
-      return fs.statSync(dest).size;
     });
   }
 }

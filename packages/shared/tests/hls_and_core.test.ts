@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseAttributes, isMasterPlaylist, parseHls } from '../src/hls.ts';
 import { describeHls, describeDash } from '../src/describe.ts';
-import { parseMpd } from '../src/dash.ts';
+import { DASH_LIMITS, parseMpd } from '../src/dash.ts';
 import { qualityLabel, sortQualities, dedupeQualities, pickQuality } from '../src/quality.ts';
 import {
   isRetryableStatus,
@@ -21,8 +21,10 @@ import {
   classifyUrl,
   extFromMime,
   dedupeKey,
+  routeKey,
   redactUrl,
   isSafeHeaderValue,
+  isPrivateOrLocalHostname,
 } from '../src/url.ts';
 
 describe('HLS parser (packages/shared/src/hls.ts)', () => {
@@ -435,10 +437,102 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
   });
 
   it('dedupeKey strips volatile authentication and caching parameters', () => {
-    const u1 = 'https://example.com/video.mp4?token=abc&expire=123&keep=1';
-    const u2 = 'https://example.com/video.mp4?keep=1&token=xyz&expire=999';
+    const tokenA = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const tokenB = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
+    const u1 = `https://example.com/video.mp4?token=${tokenA}&expire=9999999999&keep=1`;
+    const u2 = `https://example.com/video.mp4?keep=1&token=${tokenB}&expire=1999999999`;
     expect(dedupeKey(u1)).toBe(dedupeKey(u2));
     expect(dedupeKey(u1)).toBe('https://example.com/video.mp4?keep=1');
+  });
+
+  it('dedupeKey preserves short semantic values (t/e/episode ids)', () => {
+    expect(dedupeKey('https://example.com/video.mp4?t=120')).not.toBe(dedupeKey('https://example.com/video.mp4?t=240'));
+    expect(dedupeKey('https://example.com/video.mp4?e=1')).not.toBe(dedupeKey('https://example.com/video.mp4?e=2'));
+    expect(dedupeKey('https://example.com/video.mp4?episode=42')).toContain('episode=42');
+  });
+
+  it('dedupeKey always strips short signed-URL expiry/signature values', () => {
+    const u1 = 'https://cdn.example.com/lecture/master.m3u8?Expires=1999999999&Signature=abcdef';
+    const u2 = 'https://cdn.example.com/lecture/master.m3u8?Expires=2000000500&Signature=xyz987';
+    expect(dedupeKey(u1)).toBe(dedupeKey(u2));
+    expect(dedupeKey(u1)).toBe('https://cdn.example.com/lecture/master.m3u8');
+  });
+
+  it('dedupeKey keeps ambiguous short params distinct and normalizes query order', () => {
+    expect(dedupeKey('https://example.com/v.mp4?t=120&Expires=1&Signature=a')).not.toBe(
+      dedupeKey('https://example.com/v.mp4?t=240&Expires=2&Signature=b'),
+    );
+    expect(dedupeKey('https://example.com/v.mp4?e=1&Signature=a')).not.toBe(
+      dedupeKey('https://example.com/v.mp4?e=2&Signature=b'),
+    );
+    expect(dedupeKey('https://example.com/v.mp4?b=2&Expires=1999999999&Signature=abcdef&a=1')).toBe(
+      dedupeKey('https://example.com/v.mp4?a=1&Signature=xyz987&b=2&Expires=2000000500'),
+    );
+  });
+
+  it('dedupeKey collapses rotating 64-char tokens and new volatile auth names', () => {
+    const token = '0123456789abcdef'.repeat(4);
+    const rotated = 'fedcba9876543210'.repeat(4);
+    expect(dedupeKey(`https://example.com/v.m3u8?access_token=${token}`)).toBe(
+      dedupeKey(`https://example.com/v.m3u8?access_token=${rotated}`),
+    );
+    expect(dedupeKey(`https://example.com/v.m3u8?auth_key=${token}`)).toBe(
+      dedupeKey(`https://example.com/v.m3u8?auth_key=${rotated}`),
+    );
+    expect(dedupeKey(`https://example.com/v.m3u8?jwt=${token}.${token}.${token}`)).toBe(
+      dedupeKey(`https://example.com/v.m3u8?jwt=${rotated}.${rotated}.${rotated}`),
+    );
+    expect(dedupeKey(`https://example.com/v.m3u8?md5=${token}`)).toBe(
+      dedupeKey(`https://example.com/v.m3u8?md5=${rotated}`),
+    );
+    expect(dedupeKey(`https://example.com/v.m3u8?hash=${token}`)).toBe(
+      dedupeKey(`https://example.com/v.m3u8?hash=${rotated}`),
+    );
+  });
+
+  it('dedupeKey strips hdnts and X-Amz-* signed-URL parameters', () => {
+    const u1 =
+      'https://cdn.example.com/lecture/master.m3u8?hdnts=exp=1999999999~acl=%2F*~hmac=0123456789abcdef' +
+      '&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20260101%2Fus-east-1%2Fs3%2Faws4_request' +
+      '&X-Amz-Date=20260101T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=abcdef0123456789' +
+      '&keep=1';
+    const u2 =
+      'https://cdn.example.com/lecture/master.m3u8?X-Amz-Signature=fedcba9876543210&X-Amz-Expires=600' +
+      '&X-Amz-Date=20260202T000000Z&X-Amz-SignedHeaders=host&X-Amz-Credential=other' +
+      '&X-Amz-Algorithm=AWS4-HMAC-SHA256&hdnts=exp=1888888888~acl=%2Fother~hmac=fedcba9876543210&keep=1';
+    expect(dedupeKey(u1)).toBe(dedupeKey(u2));
+    expect(dedupeKey(u1)).toBe('https://cdn.example.com/lecture/master.m3u8?keep=1');
+  });
+
+  it('dedupeKey always ignores tracking params and orders duplicate keys deterministically', () => {
+    expect(dedupeKey('https://example.com/video.mp4?utm_source=a&fbclid=xyz&gclid=123&id=7')).toBe(
+      'https://example.com/video.mp4?id=7',
+    );
+    expect(dedupeKey('https://example.com/video.mp4?b=2&a=2&a=1')).toBe(
+      dedupeKey('https://example.com/video.mp4?a=1&b=2&a=2'),
+    );
+    expect(dedupeKey('https://example.com/video.mp4?b=2&a=2&a=1')).toBe('https://example.com/video.mp4?a=1&a=2&b=2');
+  });
+
+  it('routeKey normalizes query-only SPA mutations and ignores tracking params', () => {
+    expect(routeKey('https://portal.edu/watch/video-new?t=10')).toBe(
+      routeKey('https://portal.edu/watch/video-new?t=30'),
+    );
+    expect(routeKey('https://portal.edu/watch?utm_source=newsletter&id=7')).toBe(
+      routeKey('https://portal.edu/watch?id=7&utm_medium=email'),
+    );
+    expect(routeKey('https://portal.edu/watch?b=2&a=1')).toBe(routeKey('https://portal.edu/watch?a=1&b=2'));
+  });
+
+  it('routeKey preserves meaningful query params and distinguishes hash-routed SPA pages', () => {
+    expect(routeKey('https://portal.edu/watch?video=A')).not.toBe(routeKey('https://portal.edu/watch?video=B'));
+    // Anchor/timestamp navigation inside the same document is not a route change (RECON-B-4).
+    expect(routeKey('https://portal.edu/watch#chapter-1')).toBe(routeKey('https://portal.edu/watch#chapter-2'));
+    expect(routeKey('https://portal.edu/watch#t=90')).toBe(routeKey('https://portal.edu/watch'));
+    // Hash-routed SPAs do change the document route: stale media must be pruned.
+    expect(routeKey('https://portal.edu/#/watch/video-1')).not.toBe(routeKey('https://portal.edu/#/watch/video-2'));
+    expect(routeKey('https://portal.edu/#!/watch/video-1')).not.toBe(routeKey('https://portal.edu/#!/watch/video-2'));
+    expect(routeKey('https://portal.edu/#/watch/video-1')).toBe(routeKey('https://portal.edu/#/watch/video-1'));
   });
 
   it('redactUrl hides credentials and queries safely', () => {
@@ -450,6 +544,23 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
     expect(isSafeHeaderValue('Bearer token123')).toBe(true);
     expect(isSafeHeaderValue('Bearer bad\r\nHeader: value')).toBe(false);
     expect(isSafeHeaderValue('x'.repeat(20000))).toBe(false);
+  });
+
+  it('isPrivateOrLocalHostname catches private hosts incl. IPv4-mapped IPv6 forms', () => {
+    expect(isPrivateOrLocalHostname('localhost')).toBe(true);
+    expect(isPrivateOrLocalHostname('127.0.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('10.1.2.3')).toBe(true);
+    expect(isPrivateOrLocalHostname('192.168.1.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('169.254.10.10')).toBe(true);
+    expect(isPrivateOrLocalHostname('[::1]')).toBe(true);
+    expect(isPrivateOrLocalHostname('fe80::1')).toBe(true);
+    // WHATWG URL canonicalises [::ffff:127.0.0.1] to hex form; both must be rejected.
+    expect(isPrivateOrLocalHostname('::ffff:7f00:1')).toBe(true);
+    expect(isPrivateOrLocalHostname('::ffff:127.0.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('64:ff9b::192.168.1.5')).toBe(true);
+    expect(isPrivateOrLocalHostname('example.com')).toBe(false);
+    expect(isPrivateOrLocalHostname('8.8.8.8')).toBe(false);
+    expect(isPrivateOrLocalHostname('2001:4860:4860::8888')).toBe(false);
   });
 });
 
@@ -531,5 +642,152 @@ describe('DASH MPD parser (packages/shared/src/dash.ts)', () => {
     expect(baseRep).toBeDefined();
     expect(baseRep!.initRange).toBe('100-500');
     expect(baseRep!.singleFile).toBe('https://example.com/dash/single-file.mp4');
+  });
+});
+
+describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () => {
+  function timelineMpd(options: {
+    periodAttrs?: string;
+    mpdAttrs?: string;
+    timescale?: number;
+    timeline: string;
+    media?: string;
+  }): string {
+    const {
+      periodAttrs = 'duration="PT30S"',
+      mpdAttrs = 'type="static" mediaPresentationDuration="PT30S"',
+      timescale = 1000,
+      timeline,
+      media = 'seg-$Number$-$Time$.m4s',
+    } = options;
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" ${mpdAttrs}>
+  <Period id="1" ${periodAttrs}>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="v1" bandwidth="1000000">
+        <SegmentTemplate timescale="${timescale}" media="${media}" startNumber="1">
+          <SegmentTimeline>${timeline}</SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+  }
+
+  it('keeps valid SegmentTimeline expansion byte-for-byte unchanged', () => {
+    const parsed = parseMpd(
+      timelineMpd({ timeline: '<S t="0" d="2000" r="2"/><S d="4000"/>' }),
+      'https://example.com/dash/manifest.mpd',
+    );
+    const rep = parsed.periods[0]!.adaptations[0]!.representations[0]!;
+    expect(rep.segments.map((segment) => segment.url)).toEqual([
+      'https://example.com/dash/seg-1-0.m4s',
+      'https://example.com/dash/seg-2-2000.m4s',
+      'https://example.com/dash/seg-3-4000.m4s',
+      'https://example.com/dash/seg-4-6000.m4s',
+    ]);
+    expect(rep.segments.map((segment) => segment.duration)).toEqual([2, 2, 2, 4]);
+    expect(rep.timelineStartSec).toBe(0);
+    expect(rep.timelineDurationSec).toBe(10);
+  });
+
+  it('rejects SegmentTimeline @d=0 instead of producing an infinite loop', () => {
+    expect(() =>
+      parseMpd(timelineMpd({ timeline: '<S t="0" d="0" r="-1"/>' }), 'https://example.com/dash/manifest.mpd'),
+    ).toThrow(/@d must be a positive finite number/);
+  });
+
+  it('rejects open-ended SegmentTimeline when the period duration is unknown', () => {
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          mpdAttrs: 'type="dynamic"',
+          periodAttrs: '',
+          timeline: '<S t="0" d="2000" r="-1"/>',
+        }),
+        'https://example.com/live/manifest.mpd',
+      ),
+    ).toThrow(/requires a determinable period duration/);
+  });
+
+  it('rejects huge @r values before expanding repeats', () => {
+    expect(() =>
+      parseMpd(timelineMpd({ timeline: '<S t="0" d="2000" r="999999999"/>' }), 'https://example.com/dash/manifest.mpd'),
+    ).toThrow(new RegExp(`exceeds the ${DASH_LIMITS.maxRepeat} repeat limit`));
+
+    expect(() =>
+      parseMpd(
+        timelineMpd({ timeline: `<S t="0" d="2000" r="${DASH_LIMITS.maxRepeat + 1}"/>` }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/repeat limit/);
+  });
+
+  it('rejects a tiny @d whose open-ended repeat would expand millions of segments', () => {
+    expect(() =>
+      parseMpd(
+        timelineMpd({ timescale: 1_000_000_000, timeline: '<S t="0" d="1" r="-1"/>' }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/would expand to 30000000000 segments/);
+  });
+
+  it('rejects huge template padding widths before allocating the padded value', () => {
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          timeline: '<S t="0" d="2000"/>',
+          media: 'seg-$Number%1000000000d$.m4s',
+        }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/padding width/);
+  });
+
+  it('caps template-duration expansion', () => {
+    const mpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT30S">
+  <Period id="1" duration="PT30S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000">
+        <SegmentTemplate timescale="1000000000" media="seg-$Number$.m4s" duration="1"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(() => parseMpd(mpd, 'https://example.com/dash/manifest.mpd')).toThrow(/@duration would expand/);
+  });
+
+  it('caps periods, adaptations per period, representations per adaptation, and total segments', () => {
+    const period = (index: number): string =>
+      `<Period id="${index}"><AdaptationSet mimeType="video/mp4"><Representation id="v${index}" bandwidth="1"><BaseURL>v${index}.mp4</BaseURL></Representation></AdaptationSet></Period>`;
+    const tooManyPeriods = `<MPD>${Array.from({ length: DASH_LIMITS.maxPeriods + 1 }, (_v, i) => period(i)).join('')}</MPD>`;
+    expect(() => parseMpd(tooManyPeriods, 'https://example.com/manifest.mpd')).toThrow(/too many periods/);
+
+    const adaptation = (index: number): string =>
+      `<AdaptationSet mimeType="video/mp4"><Representation id="v${index}" bandwidth="1"><BaseURL>v${index}.mp4</BaseURL></Representation></AdaptationSet>`;
+    const tooManyAdaptations = `<MPD><Period>${Array.from(
+      { length: DASH_LIMITS.maxAdaptationsPerPeriod + 1 },
+      (_v, i) => adaptation(i),
+    ).join('')}</Period></MPD>`;
+    expect(() => parseMpd(tooManyAdaptations, 'https://example.com/manifest.mpd')).toThrow(/too many adaptation sets/);
+
+    const representation = (index: number): string =>
+      `<Representation id="v${index}" bandwidth="1"><BaseURL>v${index}.mp4</BaseURL></Representation>`;
+    const tooManyRepresentations = `<MPD><Period><AdaptationSet mimeType="video/mp4">${Array.from(
+      { length: DASH_LIMITS.maxRepresentationsPerAdaptation + 1 },
+      (_v, i) => representation(i),
+    ).join('')}</AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(tooManyRepresentations, 'https://example.com/manifest.mpd')).toThrow(
+      /too many representations/,
+    );
+
+    const chunkRep = (index: number): string =>
+      `<Representation id="r${index}" bandwidth="1"><SegmentTemplate timescale="1000" media="s-$Number$.m4s" startNumber="1"><SegmentTimeline><S d="1000" r="9999"/></SegmentTimeline></SegmentTemplate></Representation>`;
+    const tooManySegments = `<MPD><Period duration="PT10000S"><AdaptationSet mimeType="video/mp4">${Array.from(
+      { length: 11 },
+      (_v, i) => chunkRep(i),
+    ).join('')}</AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(tooManySegments, 'https://example.com/manifest.mpd')).toThrow(/total segments/);
   });
 });

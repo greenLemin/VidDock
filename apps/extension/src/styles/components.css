@@ -36,7 +36,7 @@
   gap: 6px;
   background: var(--bg-surface-secondary);
   color: var(--text-primary);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 7px 12px;
   font-size: var(--text-xs);
@@ -63,7 +63,7 @@
   gap: 6px;
   background: var(--status-red-bg);
   color: var(--status-red);
-  border: 1px solid rgba(255, 59, 48, 0.25);
+  border: 1px solid rgba(153, 27, 27, 0.25);
   border-radius: var(--radius-sm);
   padding: 6px 12px;
   font-size: var(--text-xs);
@@ -73,13 +73,47 @@
 }
 
 .btn-danger:hover {
-  background: var(--status-red);
+  background: var(--danger-hover-bg);
+  border-color: var(--danger-hover-bg);
   color: #ffffff;
 }
 
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.btn-danger:disabled,
+.icon-button:disabled,
+.segment-btn:disabled,
+.select-apple:disabled,
+.glass-input:disabled,
+.range-slider:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.btn-primary:disabled:hover,
+.btn-secondary:disabled:hover,
+.btn-danger:disabled:hover,
+.icon-button:disabled:hover {
+  background: var(--bg-surface-secondary);
+  color: var(--text-primary);
+}
+
+.btn-primary:disabled:hover {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.btn-danger:disabled:hover {
+  background: var(--status-red-bg);
+  color: var(--status-red);
+}
+
 .btn-sm {
-  padding: 4px 8px;
+  min-height: 24px;
+  padding: 4px 10px;
   font-size: var(--text-2xs);
+  box-sizing: border-box;
 }
 
 .icon-button {
@@ -105,7 +139,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  min-height: 24px;
+  padding: 4px 10px;
   border-radius: var(--radius-full);
   font-size: var(--text-2xs);
   font-weight: var(--weight-semibold);
@@ -113,6 +148,7 @@
   cursor: pointer;
   transition: all 0.2s ease;
   background: var(--bg-surface-secondary);
+  box-sizing: border-box;
 }
 
 .status-dot {
@@ -124,7 +160,7 @@
 .status-connected {
   color: var(--status-green);
   background: var(--status-green-bg);
-  border-color: rgba(52, 199, 89, 0.25);
+  border-color: rgba(22, 101, 52, 0.25);
 }
 .status-connected .status-dot {
   background: var(--status-green);
@@ -134,7 +170,7 @@
 .status-warning {
   color: var(--status-orange);
   background: var(--status-orange-bg);
-  border-color: rgba(255, 149, 0, 0.25);
+  border-color: rgba(154, 52, 18, 0.25);
 }
 .status-warning .status-dot {
   background: var(--status-orange);
@@ -144,7 +180,7 @@
 .status-connecting {
   color: var(--status-orange);
   background: var(--status-orange-bg);
-  border-color: rgba(255, 149, 0, 0.25);
+  border-color: rgba(154, 52, 18, 0.25);
 }
 .status-connecting .status-dot {
   background: var(--status-orange);
@@ -153,7 +189,7 @@
 .status-disconnected {
   color: var(--status-red);
   background: var(--status-red-bg);
-  border-color: rgba(255, 59, 48, 0.25);
+  border-color: rgba(153, 27, 27, 0.25);
 }
 .status-disconnected .status-dot {
   background: var(--status-red);
@@ -174,15 +210,19 @@
 
 .badge-hls {
   background: var(--badge-hls);
+  color: #ffffff;
 }
 .badge-dash {
   background: var(--badge-dash);
+  color: #0f172a;
 }
 .badge-direct {
   background: var(--badge-direct);
+  color: #ffffff;
 }
 .badge-mediasite {
   background: var(--badge-mediasite);
+  color: #0f172a;
 }
 
 .badge-count {
@@ -247,7 +287,7 @@
   width: 100%;
   appearance: none;
   background: var(--bg-surface-secondary);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 6px 24px 6px 10px;
   font-size: var(--text-xs);
@@ -259,6 +299,11 @@
   transition:
     border-color 0.15s ease,
     box-shadow 0.15s ease;
+}
+
+::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
 }
 
 .select-apple:focus {
@@ -328,6 +373,30 @@
   background: var(--status-red);
 }
 
+/* Indeterminate progress (live/unknown-total captures). The track keeps the
+   progressbar role but hides aria-valuenow; the fill is an animated stripe. */
+.progress-track.indeterminate .progress-fill {
+  width: 100%;
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: progress-indeterminate 1.4s infinite linear;
+}
+
+@keyframes progress-indeterminate {
+  0% {
+    background-position: -100% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
 /* Pulse animation */
 .pulse-indicator {
   width: 6px;
@@ -349,6 +418,17 @@
   100% {
     transform: scale(0.9);
     opacity: 0.8;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-indicator {
+    animation: none;
+  }
+
+  .progress-track.indeterminate .progress-fill {
+    animation: none;
+    background-image: none;
   }
 }
 
@@ -383,6 +463,57 @@
   max-width: 280px;
 }
 
+/* Loading, reconnect, and inline error status */
+.loading-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--border-medium);
+  border-top-color: var(--text-accent);
+  border-radius: 50%;
+  flex: 0 0 auto;
+  animation: spinner-rotate 0.8s linear infinite;
+}
+
+@keyframes spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+
+.reconnect-status {
+  padding: 4px 14px;
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-medium);
+  color: var(--status-orange);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Banners */
 .banner {
   display: flex;
@@ -401,13 +532,56 @@
   border: 1px solid rgba(255, 149, 0, 0.3);
 }
 
+.banner-error {
+  background: var(--status-red-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--status-red);
+}
+
+.btn-banner-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  min-width: 24px;
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-banner-action:hover {
+  background: var(--bg-surface-secondary);
+}
+
 .banner-link {
-  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  color: var(--text-accent);
   text-decoration: underline;
   font-weight: var(--weight-semibold);
   margin-left: auto;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.banner-link:hover {
+  background: var(--accent-subtle);
+}
+
+.banner-warning .banner-link {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 /* Accessibility: Focus visible rings */
@@ -439,6 +613,11 @@ a:focus-visible {
 
 /* Forced Colors High-Contrast Fallback */
 @media (forced-colors: active) {
+  .badge-stream,
+  .status-pill {
+    border: 1px solid ButtonText;
+  }
+
   .btn-primary:focus-visible,
   .btn-secondary:focus-visible,
   .btn-danger:focus-visible,

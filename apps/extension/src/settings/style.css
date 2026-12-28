@@ -24,6 +24,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 20px;
   padding: 16px 20px;
   background: var(--bg-surface);
   backdrop-filter: var(--backdrop-blur);
@@ -54,7 +56,9 @@ body {
 .header-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 12px;
 }
 
 /* Save Toast Badge */
@@ -71,7 +75,9 @@ body {
   background: var(--status-green-bg);
   border: 1px solid rgba(52, 199, 89, 0.25);
   box-shadow: 0 0 6px rgba(52, 199, 89, 0.2);
-  transition: opacity 0.25s ease, transform 0.25s ease;
+  transition:
+    opacity 0.25s ease,
+    transform 0.25s ease;
 }
 
 .save-toast.hidden,
@@ -79,6 +85,25 @@ body {
   opacity: 0;
   transform: translateY(-2px);
   pointer-events: none;
+}
+
+/* Save failure badge: visible and announced when the background rejects a write. */
+.save-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 320px;
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  color: var(--status-red);
+  background: var(--status-red-bg);
+  border: 1px solid var(--status-red);
+}
+
+.save-error.hidden {
+  display: none;
 }
 
 .settings-main {
@@ -113,6 +138,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   padding: 8px 0;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -161,8 +187,8 @@ body {
   left: 0;
   right: 0;
   bottom: 0;
-  background-color: var(--bg-surface-secondary);
-  border: 1px solid var(--border-medium);
+  background-color: var(--switch-off);
+  border: 1px solid var(--switch-off);
   transition: 0.2s;
   border-radius: 24px;
 }
@@ -181,18 +207,100 @@ body {
 }
 
 input:checked + .slider {
-  background-color: var(--status-green);
-  border-color: var(--status-green);
+  background-color: var(--switch-on);
+  border-color: var(--switch-on);
 }
 
 input:checked + .slider:before {
   transform: translateX(20px);
 }
 
+.switch input:focus-visible + .slider {
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+@media (forced-colors: active) {
+  .switch input:focus-visible + .slider {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
 /* Range Slider */
 .range-slider {
   width: 100%;
+  min-height: 24px;
   accent-color: var(--accent);
+}
+
+/* Numeric & text settings */
+.setting-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-end;
+  width: 200px;
+  flex-shrink: 0;
+}
+
+.setting-control .range-slider {
+  width: 100%;
+}
+
+.setting-number {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: var(--text-xs);
+  box-sizing: border-box;
+}
+
+.setting-number-with-unit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.setting-number-with-unit .setting-number {
+  flex: 1;
+  min-width: 0;
+}
+
+.setting-unit {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.setting-text {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: var(--text-xs);
+  box-sizing: border-box;
+}
+
+.setting-select {
+  width: 240px;
+  flex-shrink: 0;
+}
+
+.field-error {
+  margin: 0;
+  max-width: 220px;
+  font-size: var(--text-2xs);
+  line-height: 1.35;
+  color: var(--status-red);
+  text-align: right;
+}
+
+.field-error:empty {
+  display: none;
+}
+
+.glass-input[aria-invalid='true'] {
+  border-color: var(--status-red);
+  box-shadow: 0 0 0 2px var(--status-red-bg);
 }
 
 /* Token Chips */
@@ -207,17 +315,28 @@ input:checked + .slider:before {
   background: var(--bg-surface-secondary);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
-  padding: 3px 8px;
+  min-height: 24px;
+  padding: 4px 10px;
   font-size: var(--text-xs);
   font-family: var(--font-mono);
-  color: var(--accent);
+  color: var(--text-accent);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  user-select: text;
   transition: all 0.15s ease;
 }
 
 .token-chip:hover {
   background: var(--accent-subtle);
   border-color: var(--accent);
+}
+
+.token-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 /* Preview Box */
@@ -284,6 +403,11 @@ input:checked + .slider:before {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+/* The companion badge is a status indicator here, not an interactive control. */
+#companion-badge {
+  cursor: default;
 }
 
 .companion-subtext {
@@ -371,4 +495,52 @@ input:checked + .slider:before {
   vertical-align: middle;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+/* Narrow windows: stack setting rows and diagnostics without clipping. */
+@media (max-width: 640px) {
+  .settings-header,
+  .header-right,
+  .section-header-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .segmented-control {
+    flex-wrap: wrap;
+  }
+
+  .segment-btn {
+    flex: 1 1 auto;
+  }
+
+  .setting-info {
+    max-width: none;
+  }
+
+  .setting-control,
+  .setting-select {
+    width: 100%;
+    align-items: flex-start;
+  }
+
+  .field-error {
+    max-width: none;
+    text-align: left;
+  }
+
+  .diagnostic-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .diag-item-id,
+  .diag-item-cache {
+    grid-column: span 1;
+  }
 }

@@ -28,7 +28,7 @@ describe('NativeClient Protocol & Reconnect Tests', () => {
       id: helloReq?.id || '',
       ok: true,
       data: {
-        protocol: 1,
+        protocol: 3,
         version: '1.0.0',
         platform: 'darwin',
         ffmpeg: '/opt/homebrew/bin/ffmpeg',
@@ -54,7 +54,7 @@ describe('NativeClient Protocol & Reconnect Tests', () => {
       type: 'reply',
       id: port.messagesSent[0]?.id || '',
       ok: true,
-      data: { version: '1.0.0' },
+      data: { protocol: 3, version: '1.0.0' },
     });
     await Promise.resolve();
 

@@ -15,22 +15,44 @@ export function encodeMessage(msg: unknown): Buffer {
   return Buffer.concat([header, body]);
 }
 
-/** Incremental decoder: push chunks, receive complete messages via callback. */
+/** Raised for framing states that cannot be recovered from without desynchronising the stream. */
+export class FatalProtocolError extends Error {
+  readonly fatal = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'FatalProtocolError';
+  }
+}
+
+/**
+ * Incremental decoder: push chunks, receive complete messages via callback.
+ *
+ * A malformed frame length leaves the remaining bytes indistinguishable from a new length prefix
+ * (stream desync), so oversized headers are terminal: `isFatal()` turns true, the buffer is dropped
+ * and all later pushes are ignored. The owner must stop reading and exit non-zero.
+ */
 export class MessageDecoder {
   private buf: Buffer = Buffer.alloc(0);
+  private fatal = false;
+  private failure?: Error;
   constructor(
     private readonly onMessage: (msg: unknown) => void,
     private readonly onError: (err: Error) => void,
   ) {}
 
   push(chunk: Buffer): void {
+    if (this.fatal) return;
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
     for (;;) {
       if (this.buf.length < 4) return;
       const len = os.endianness() === 'LE' ? this.buf.readUInt32LE(0) : this.buf.readUInt32BE(0);
       if (len > MAX_INCOMING) {
-        this.onError(new Error(`Incoming message too large (${len} bytes)`));
+        this.fatal = true;
+        this.failure = new FatalProtocolError(
+          `Incoming frame length ${len} exceeds the ${MAX_INCOMING}-byte limit; protocol state is unrecoverable`,
+        );
         this.buf = Buffer.alloc(0);
+        this.onError(this.failure);
         return;
       }
       if (this.buf.length < 4 + len) return;
@@ -42,6 +64,19 @@ export class MessageDecoder {
         this.onError(e as Error);
       }
     }
+  }
+
+  isFatal(): boolean {
+    return this.fatal;
+  }
+
+  fatalError(): Error | undefined {
+    return this.failure;
+  }
+
+  /** True when the stream ended in the middle of a declared frame (truncated/desynced input). */
+  hasPartialFrame(): boolean {
+    return this.buf.length > 0;
   }
 }
 

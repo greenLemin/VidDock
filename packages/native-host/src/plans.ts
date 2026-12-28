@@ -2,7 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { areCodecsCompatible, isAudioUrlOrMime, parseHls, parseMpd, pickQuality, sortQualities } from '@viddock/shared';
-import type { DashRepresentation, HlsMedia, NativeTrack } from '@viddock/shared';
+import type {
+  DashPeriod,
+  DashRepresentation,
+  HlsKey,
+  HlsMaster,
+  HlsMedia,
+  HlsVariant,
+  NativeTrack,
+} from '@viddock/shared';
 import { HttpClient, HttpError } from './http.ts';
 import type { RangeSpec } from './http.ts';
 
@@ -40,6 +48,8 @@ export interface StreamPlan {
   targetDuration?: number;
   type?: 'hls' | 'dash';
   dashRepId?: string;
+  /** Last HLS `EXT-X-MAP` identity seen while planning; lets the live poller detect map rotation. */
+  lastMapKey?: string;
 }
 
 export interface TrackPlan {
@@ -78,6 +88,25 @@ function mediaTypeExt(url: string, fallback: string): string {
   return m ? (m[1] as string).toLowerCase() : fallback;
 }
 
+/**
+ * Build the decryption context for an encrypted HLS `EXT-X-MAP` initialization section.
+ *
+ * RFC 8216 §4.3.2.4: when the Media Initialization Section is encrypted with AES-128, the
+ * EXT-X-KEY tag that applies MUST carry an explicit `IV` attribute (there is no media sequence
+ * number to derive a default IV from for a standalone init section). Guessing one would decrypt to
+ * garbage, so fail with a clear playlist error instead of silently corrupting the output.
+ */
+export function initPartKey(initKey: (HlsKey & { url?: string }) | undefined, seq: number): Part['key'] | undefined {
+  if (!initKey || initKey.method !== 'AES-128' || !initKey.url) return undefined;
+  if (!initKey.iv) {
+    throw new UserFacingError(
+      'AES-128 encrypted HLS initialization section (#EXT-X-MAP) requires an explicit EXT-X-KEY IV attribute',
+      'BAD_PLAYLIST',
+    );
+  }
+  return { url: initKey.url, iv: hexIv(initKey.iv), seq };
+}
+
 async function planHlsMedia(url: string, kind: StreamPlan['kind'], id: string, ctx: PlanContext): Promise<StreamPlan> {
   const { text, finalUrl } = await ctx.client.getText(url, ctx.signal);
   const pl = parseHls(text, finalUrl);
@@ -96,11 +125,17 @@ async function planHlsMedia(url: string, kind: StreamPlan['kind'], id: string, c
       const mk = `${seg.map.url}|${seg.map.byteRange?.offset ?? ''}`;
       if (mk !== lastMap) {
         lastMap = mk;
+        // RFC 8216 §4.3.2.4: an EXT-X-KEY applies to an EXT-X-MAP initialization section only when
+        // the key was active when the MAP was declared. Do NOT fall back to a later segment key: a
+        // MAP that appears before the first EXT-X-KEY is unencrypted, and decrypting it would corrupt
+        // the output.
+        const initKey = seg.map.key;
         parts.push({
           url: seg.map.url,
           range: seg.map.byteRange,
           dest: path.join(dir, `${pad(idx++)}.seg`),
           isInit: true,
+          key: initPartKey(initKey, seg.seq),
         });
       }
     }
@@ -124,6 +159,7 @@ async function planHlsMedia(url: string, kind: StreamPlan['kind'], id: string, c
     pollUrl: url,
     targetDuration: pl.targetDuration || 2,
     type: 'hls',
+    lastMapKey: lastMap || undefined,
   };
 }
 
@@ -132,57 +168,93 @@ export function assertDownloadableHls(pl: HlsMedia): void {
   if (pl.segments.length === 0) throw new UserFacingError('Playlist contains no segments', 'BAD_PLAYLIST');
 }
 
+function pickAudioRendition(pl: HlsMaster, variant?: HlsVariant): string | undefined {
+  const withUri = pl.audio.filter((a) => a.uri);
+  if (variant?.audioGroup) {
+    const group = withUri.filter((a) => a.groupId === variant.audioGroup);
+    const preferred = group.find((a) => a.isDefault) ?? group.find((a) => a.autoselect) ?? group[0];
+    if (preferred?.uri) return preferred.uri;
+  }
+  return (withUri.find((a) => a.isDefault) ?? withUri.find((a) => a.autoselect) ?? withUri[0])?.uri;
+}
+
+/** Same URL means "auto-select"; only a genuinely different URL identifies a literal variant. */
+function distinctUrl(candidate: string | undefined, base: string): string | undefined {
+  return candidate && candidate !== base ? candidate : undefined;
+}
+
 async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanContext): Promise<TrackPlan> {
   const { text, finalUrl } = await ctx.client.getText(track.url, ctx.signal);
   const pl = parseHls(text, finalUrl);
   if (pl.type === 'media') {
-    const isAudio = /audio|mic|sound/i.test(track.label || '') || isAudioUrlOrMime(undefined, track.url);
+    const isAudio =
+      track.audioOnly === true || /audio|mic|sound/i.test(track.label || '') || isAudioUrlOrMime(undefined, track.url);
     const s = await planHlsMedia(track.url, isAudio ? 'audio' : 'muxed', isAudio ? 'audio' : 'main', ctx);
     s.label = track.label;
     return { label: track.label, streams: [s], durationSec: s.durationSec };
   }
   if (pl.drm) throw new UserFacingError(`${pl.drm}. VidDock does not bypass DRM.`, 'DRM');
-  let variant = pl.variants.find((v) => v.url === track.variantUrl);
+
+  const variantUrl = distinctUrl(track.variantUrl, track.url);
+  const audioUrl = distinctUrl(track.audioUrl, track.url);
+  const requestedVariant = variantUrl ? pl.variants.find((v) => v.url === variantUrl) : undefined;
+
+  if (track.audioOnly === true) {
+    const renditionUrl = audioUrl ?? pickAudioRendition(pl, requestedVariant);
+    if (renditionUrl) {
+      const audioPlan = await planHlsMedia(renditionUrl, 'audio', 'audio', ctx);
+      audioPlan.label = track.label || 'Audio';
+      return { label: track.label, streams: [audioPlan], durationSec: audioPlan.durationSec };
+    }
+    // A master listing only audio renditions (no separate EXT-X-MEDIA audio) is still audio-only.
+    const audioOnlyVariants = pl.variants.length > 0 && pl.variants.every((v) => !v.width && !v.height);
+    if (audioOnlyVariants) {
+      const variant =
+        requestedVariant ??
+        pickQuality(
+          pl.variants.map((v) => ({ ...v })),
+          'best',
+        );
+      if (!variant) throw new UserFacingError('Master playlist has no variants', 'BAD_PLAYLIST');
+      const audioPlan = await planHlsMedia(variant.url, 'audio', 'audio', ctx);
+      audioPlan.label = track.label || 'Audio';
+      return { label: track.label, streams: [audioPlan], durationSec: audioPlan.durationSec };
+    }
+    throw new UserFacingError(
+      'Audio-only download was requested, but this HLS master playlist has no separate audio rendition',
+      'NO_AUDIO_RENDITION',
+    );
+  }
+
+  let variant = requestedVariant;
   if (!variant) {
-    if (track.variantUrl) {
+    if (variantUrl) {
       // Variant URL not listed (e.g. token changed): trust it but derive nothing.
-      const s = await planHlsMedia(track.variantUrl, 'muxed', 'main', ctx);
+      const s = await planHlsMedia(variantUrl, 'muxed', 'main', ctx);
       s.label = track.label;
       const streams = [s];
-      let audioUrl = track.audioUrl;
-      if (!audioUrl && pl.audio && pl.audio.length > 0) {
-        const withUri = pl.audio.filter((a) => a.uri);
-        audioUrl = (withUri.find((a) => a.isDefault) ?? withUri.find((a) => a.autoselect) ?? withUri[0])?.uri;
-      }
-      if (audioUrl) {
-        const audioPlan = await planHlsMedia(audioUrl, 'audio', 'audio', ctx);
+      const fallbackAudioUrl = audioUrl ?? pickAudioRendition(pl);
+      if (fallbackAudioUrl) {
+        const audioPlan = await planHlsMedia(fallbackAudioUrl, 'audio', 'audio', ctx);
         audioPlan.label = 'Audio';
         streams.push(audioPlan);
       }
-      streams[0]!.kind = audioUrl ? 'video' : 'muxed';
+      streams[0]!.kind = fallbackAudioUrl ? 'video' : 'muxed';
       return { label: track.label, streams, durationSec: s.durationSec };
     }
-    const best = pickQuality(
+    variant = pickQuality(
       pl.variants.map((v) => ({ ...v })),
       'best',
     );
-    variant = best;
   }
   if (!variant) throw new UserFacingError('Master playlist has no variants', 'BAD_PLAYLIST');
-  let audioUrl = track.audioUrl;
-  if (!audioUrl && variant.audioGroup) {
-    const group = pl.audio.filter((a) => a.groupId === variant?.audioGroup && a.uri);
-    audioUrl = (group.find((a) => a.isDefault) ?? group.find((a) => a.autoselect) ?? group[0])?.uri;
-  }
-  if (!audioUrl && pl.audio && pl.audio.length > 0) {
-    const withUri = pl.audio.filter((a) => a.uri);
-    audioUrl = (withUri.find((a) => a.isDefault) ?? withUri.find((a) => a.autoselect) ?? withUri[0])?.uri;
-  }
-  const video = await planHlsMedia(variant.url, audioUrl ? 'video' : 'muxed', 'main', ctx);
+
+  const selectedAudioUrl = audioUrl ?? pickAudioRendition(pl, variant);
+  const video = await planHlsMedia(variant.url, selectedAudioUrl ? 'video' : 'muxed', 'main', ctx);
   video.label = track.label;
   const streams: StreamPlan[] = [video];
-  if (audioUrl) {
-    const audioPlan = await planHlsMedia(audioUrl, 'audio', 'audio', ctx);
+  if (selectedAudioUrl) {
+    const audioPlan = await planHlsMedia(selectedAudioUrl, 'audio', 'audio', ctx);
     audioPlan.label = 'Audio';
     streams.push(audioPlan);
   }
@@ -194,6 +266,83 @@ export function parseRange(r: string | undefined): RangeSpec | undefined {
   if (!m) return undefined;
   const a = Number(m[1]);
   return { offset: a, length: Number(m[2]) - a + 1 };
+}
+
+const UNSUPPORTED_MULTIPERIOD = 'UNSUPPORTED_MULTIPERIOD';
+
+function unsupportedMultiPeriod(message: string): never {
+  throw new UserFacingError(message, UNSUPPORTED_MULTIPERIOD);
+}
+
+function initKey(rep: DashRepresentation): string | undefined {
+  return rep.init ? `${rep.init}|${rep.initRange ?? ''}` : undefined;
+}
+
+function mimeFamily(mime: string | undefined): string | undefined {
+  return mime?.split(';')[0]?.trim().toLowerCase();
+}
+
+/**
+ * Raw concatenation of DASH periods is only safe when every period shares the same initialization
+ * segment, codecs, container family and a contiguous presentation timeline. Anything else is
+ * rejected instead of emitting a corrupt file.
+ */
+export function assertMultiPeriodJoinable(
+  periods: DashPeriod[],
+  reps: DashRepresentation[],
+  kind: 'video' | 'audio',
+): void {
+  if (periods.length <= 1) return;
+  if (reps.length !== periods.length) {
+    unsupportedMultiPeriod(`Cannot join ${kind} periods: period coverage is incomplete`);
+  }
+  const firstInit = initKey(reps[0]!);
+  if (!firstInit) {
+    unsupportedMultiPeriod(`Multi-period ${kind} has no initialization segment; the periods cannot be joined safely`);
+  }
+  for (let i = 0; i < reps.length; i++) {
+    const rep = reps[i]!;
+    if (rep.singleFile) {
+      unsupportedMultiPeriod(
+        `Period ${i + 1} ${kind} is a separate whole-file representation; multi-period files cannot be joined safely`,
+      );
+    }
+    if (initKey(rep) !== firstInit) {
+      unsupportedMultiPeriod(
+        `Period ${i + 1} ${kind} uses a different initialization segment than Period 1; joining would corrupt the output`,
+      );
+    }
+  }
+  for (let i = 1; i < reps.length; i++) {
+    const prev = reps[i - 1]!;
+    const cur = reps[i]!;
+    if (!areCodecsCompatible(prev.codecs, cur.codecs)) {
+      unsupportedMultiPeriod(
+        `Period ${i + 1} ${kind} codec (${cur.codecs ?? 'unknown'}) is incompatible with Period ${i} (${prev.codecs ?? 'unknown'}); joining would corrupt the output`,
+      );
+    }
+    const prevMime = mimeFamily(prev.mimeType);
+    const curMime = mimeFamily(cur.mimeType);
+    if (prevMime && curMime && prevMime !== curMime) {
+      unsupportedMultiPeriod(
+        `Period ${i + 1} ${kind} container (${curMime}) is incompatible with Period ${i} (${prevMime}); joining would corrupt the output`,
+      );
+    }
+
+    const prevPeriod = periods[i - 1]!;
+    const curPeriod = periods[i]!;
+    const prevDuration = prevPeriod.durationSec || prev.timelineDurationSec || 0;
+    const prevEnd = (prevPeriod.startSec ?? 0) + prevDuration;
+    const curStart = curPeriod.startSec ?? prevEnd;
+    const candidates =
+      cur.timelineStartSec !== undefined ? [curStart + cur.timelineStartSec, cur.timelineStartSec] : [curStart];
+    const tolerance = Math.max(0.5, Math.min(2, Math.max(prevDuration, 1) * 0.02));
+    if (!candidates.some((c) => Number.isFinite(c) && Math.abs(c - prevEnd) <= tolerance)) {
+      unsupportedMultiPeriod(
+        `Period ${i + 1} ${kind} starts at ${candidates[0]!.toFixed(2)}s but Period ${i} ends at ${prevEnd.toFixed(2)}s; the timeline is not contiguous and cannot be joined safely`,
+      );
+    }
+  }
 }
 
 function dashStream(
@@ -263,10 +412,7 @@ function dashStream(
   };
 }
 
-async function planDash(
-  track: Extract<NativeTrack, { type: 'dash' }> & { kind?: string },
-  ctx: PlanContext,
-): Promise<TrackPlan> {
+async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: PlanContext): Promise<TrackPlan> {
   const { text, finalUrl } = await ctx.client.getText(track.url, ctx.signal);
   let mpd;
   try {
@@ -282,12 +428,12 @@ async function planDash(
   const p0AudioReps = p0Adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations);
 
   let p0Video: DashRepresentation | undefined;
-  if (p0VideoReps.length > 0) {
+  if (!track.audioOnly && p0VideoReps.length > 0) {
     if (track.videoRepId) {
       p0Video = p0VideoReps.find((r) => r.id === track.videoRepId);
       if (!p0Video)
         throw new UserFacingError(`Video representation "${track.videoRepId}" not found in manifest`, 'BAD_MANIFEST');
-    } else if (track.kind !== 'audio') {
+    } else {
       p0Video = sortQualities(p0VideoReps)[0];
     }
   }
@@ -326,9 +472,8 @@ async function planDash(
       }
       if (!matched) throw new UserFacingError(`Period ${i + 1} has no compatible video representation`, 'BAD_MANIFEST');
       if (!areCodecsCompatible(p0Video.codecs, matched.codecs)) {
-        throw new UserFacingError(
-          `Period ${i + 1} video codec (${matched.codecs}) incompatible with Period 1 (${p0Video.codecs})`,
-          'UNSUPPORTED',
+        unsupportedMultiPeriod(
+          `Period ${i + 1} video codec (${matched.codecs ?? 'unknown'}) is incompatible with Period 1 (${p0Video.codecs ?? 'unknown'}); joining would corrupt the output`,
         );
       }
       videoRepsToChain.push(matched);
@@ -354,13 +499,17 @@ async function planDash(
       }
       if (!matched) throw new UserFacingError(`Period ${i + 1} has no compatible audio representation`, 'BAD_MANIFEST');
       if (!areCodecsCompatible(p0Audio.codecs, matched.codecs)) {
-        throw new UserFacingError(
-          `Period ${i + 1} audio codec (${matched.codecs}) incompatible with Period 1 (${p0Audio.codecs})`,
-          'UNSUPPORTED',
+        unsupportedMultiPeriod(
+          `Period ${i + 1} audio codec (${matched.codecs ?? 'unknown'}) is incompatible with Period 1 (${p0Audio.codecs ?? 'unknown'}); joining would corrupt the output`,
         );
       }
       audioRepsToChain.push(matched);
     }
+  }
+
+  if (mpd.periods.length > 1) {
+    if (videoRepsToChain.length > 0) assertMultiPeriodJoinable(mpd.periods, videoRepsToChain, 'video');
+    if (audioRepsToChain.length > 0) assertMultiPeriodJoinable(mpd.periods, audioRepsToChain, 'audio');
   }
 
   const liveOpts = { isLive: mpd.isLive, pollUrl: track.url, targetDuration: 2 };
@@ -378,7 +527,7 @@ function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanCo
   const ext = mediaTypeExt(track.url, 'mp4');
   const safeExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : 'mp4';
   const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
-  const isAudio = isAudioExt || /audio|mic|sound/i.test(track.label || '');
+  const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `direct.${safeExt}`);
@@ -398,7 +547,7 @@ function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanCo
   };
 }
 
-export async function planTrack(track: NativeTrack & { kind?: string }, ctx: PlanContext): Promise<TrackPlan> {
+export async function planTrack(track: NativeTrack, ctx: PlanContext): Promise<TrackPlan> {
   switch (track.type) {
     case 'hls':
       return planHls(track, ctx);

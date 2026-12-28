@@ -141,6 +141,8 @@ export interface TaskProgress {
 
 export interface TaskInfo {
   id: string;
+  /** Host-side run generation. Updates from an older run must be ignored after retry/restart. */
+  runId?: string;
   title: string;
   state: TaskState;
   progress: TaskProgress;
@@ -162,6 +164,8 @@ export interface DownloadTask extends TaskInfo {
   sourceUrl: string;
   pageUrl: string;
   qualityLabel?: string;
+  /** Poster/thumbnail URL copied from the detected item (already validated at the detection boundary). */
+  thumbnail?: string;
   /** Chrome download id, when engine === 'chrome'. */
   chromeDownloadId?: number;
   /** Request stored for resume/retry (never includes credentials). */
@@ -173,7 +177,14 @@ export interface DownloadTask extends TaskInfo {
 export type Container = 'auto' | 'mp4' | 'mkv' | 'webm';
 
 export interface RequestHeaders {
+  /**
+   * Legacy single-origin cookie header. Only applied to the primary track origin by the host.
+   * New callers must use `cookies` so credentials are scoped per origin.
+   * @deprecated
+   */
   cookie?: string;
+  /** Per-origin Cookie header values. Keys are http(s) origins, e.g. `https://media.example.com`. */
+  cookies?: Record<string, string>;
   referer?: string;
   userAgent?: string;
 }
@@ -197,6 +208,8 @@ export type NativeTrack =
       /** Selected separate audio playlist URL. */
       audioUrl?: string;
       label?: string;
+      /** When true, only the audio rendition is downloaded (audio-only request). */
+      audioOnly?: boolean;
     }
   | {
       type: 'dash';
@@ -204,8 +217,10 @@ export type NativeTrack =
       videoRepId?: string;
       audioRepId?: string;
       label?: string;
+      /** When true, only the selected audio representation is downloaded. */
+      audioOnly?: boolean;
     }
-  | { type: 'direct'; url: string; label?: string };
+  | { type: 'direct'; url: string; label?: string; audioOnly?: boolean };
 
 export interface NativeSubtitle {
   url: string;
@@ -215,6 +230,8 @@ export interface NativeSubtitle {
 
 export interface NativeDownloadRequest {
   taskId: string;
+  /** Unique per start/retry attempt. The host echoes it on every TaskInfo update. */
+  runId?: string;
   title: string;
   /** Base file name without extension. Sanitized again by the host. */
   fileName: string;

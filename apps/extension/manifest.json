@@ -1,9 +1,16 @@
 {
   "manifest_version": 3,
   "name": "VidDock - Video Stream & Lecture Downloader",
-  "version": "1.0.0",
-  "description": "Free, privacy-first video downloader for HLS, DASH, direct streams, and Mediasite lectures with native macOS companion.",
-  "minimum_chrome_version": "116",
+  "version": "1.1.0",
+  "description": "Free, privacy-first downloader for HLS, DASH, direct streams, and Mediasite lectures, with a local companion for lossless saving.",
+  "minimum_chrome_version": "123",
+  "options_ui": {
+    "page": "settings/index.html",
+    "open_in_tab": true
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; base-uri 'none';"
+  },
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
@@ -34,8 +41,7 @@
   "permissions": [
     "storage",
     "webRequest",
-    "activeTab",
-    "tabs",
+    "cookies",
     "scripting",
     "nativeMessaging",
     "downloads",
@@ -57,10 +63,5 @@
       "all_frames": true
     }
   ],
-  "web_accessible_resources": [
-    {
-      "resources": ["icons/*"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  "incognito": "not_allowed"
 }

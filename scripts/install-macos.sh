@@ -288,6 +288,11 @@ if [ -n "$FFPROBE_BIN" ]; then
   echo "      [✓] FFprobe: $FFPROBE_BIN ($FFPROBE_VER)"
 fi
 
+if [ "$DRY_RUN" = false ]; then
+  "$NODE_BIN" -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({node:process.argv[2],ffmpeg:process.argv[3]||null,ffprobe:process.argv[4]||null}, null, 2)+"\n")' \
+    "$INSTALL_HOST_DIR/host.json" "$NODE_BIN" "$FFMPEG_BIN" "$FFPROBE_BIN"
+fi
+
 # Live handshake probe test
 if [ -n "$NODE_BIN" ] && [ -f "$LAUNCHER_PATH" ]; then
   PROBE_RESULT=$("$NODE_BIN" -e '

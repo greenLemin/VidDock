@@ -259,8 +259,57 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
     });
   });
 
+  describe('Dashboard Queued Task Actions', () => {
+    const queuedTask: DownloadTask = {
+      id: 'task_queued_1',
+      title: 'Queued Lecture',
+      state: 'queued',
+      engine: 'native',
+      kind: 'hls',
+      sourceUrl: 'https://example.com/master.m3u8',
+      pageUrl: 'https://example.com/watch',
+      progress: {
+        bytesDownloaded: 0,
+        bytesPerSec: 0,
+        segmentsDone: 0,
+        segmentsTotal: 10,
+        percent: 0,
+        elapsedMs: 0,
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    it('renders "Start Now" as a secondary action for ordinary queued tasks', () => {
+      const dashboard = new DashboardController();
+      const card = (dashboard as unknown as { createTaskCard: (task: DownloadTask) => MockElement }).createTaskCard(
+        queuedTask,
+      );
+
+      const btn = card.querySelector('.btn-start');
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe('Start Now');
+      expect(btn?.classList.contains('btn-secondary')).toBe(true);
+      expect(btn?.classList.contains('btn-primary')).toBe(false);
+    });
+
+    it('keeps "Start Now" primary for interrupted queued task recovery', () => {
+      const dashboard = new DashboardController();
+      const card = (dashboard as unknown as { createTaskCard: (task: DownloadTask) => MockElement }).createTaskCard({
+        ...queuedTask,
+        interrupted: true,
+      });
+
+      const btn = card.querySelector('.btn-start');
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe('Start Now');
+      expect(btn?.classList.contains('btn-primary')).toBe(true);
+      expect(btn?.getAttribute('aria-label')).toContain('Resume interrupted download');
+    });
+  });
+
   describe('Popup Tasks Dock Visibility for Queued and Failed Tasks', () => {
-    it('remains visible with failed status badge when only failed tasks exist', () => {
+    it('remains visible with the real failed percent instead of a false 100%', () => {
       const controller = new PopupController();
       const mockState: Partial<PopupState> = {
         tasks: [
@@ -277,7 +326,7 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
               bytesPerSec: 0,
               segmentsDone: 0,
               segmentsTotal: 10,
-              percent: 0,
+              percent: 42,
               elapsedMs: 5000,
             },
             createdAt: Date.now(),
@@ -287,18 +336,23 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       };
 
       (controller as unknown as { state: PopupState }).state = mockState as PopupState;
+      const dock = elements.get('tasks-summary-dock')!;
+      const track = createMockElement('', 'div');
+      track.className = 'progress-track';
+      dock.appendChild(track);
       (controller as unknown as { renderTasksDock: () => void }).renderTasksDock();
 
-      const dock = elements.get('tasks-summary-dock')!;
       const countEl = elements.get('dock-task-count')!;
       const speedEl = elements.get('dock-task-speed')!;
       const fillEl = elements.get('dock-progress-fill')!;
 
       expect(dock.classList.contains('hidden')).toBe(false);
       expect(countEl.textContent).toContain('1 Failed Download');
-      expect(speedEl.textContent).toBe('Action Required');
+      expect(speedEl.textContent).toBe('Action Required • 42%');
       expect(fillEl.classList.contains('failed')).toBe(true);
-      expect(fillEl.style.width).toBe('100%');
+      expect(fillEl.style.width).toBe('42%');
+      expect(track.getAttribute('aria-valuenow')).toBe('42');
+      expect(track.getAttribute('aria-valuetext')).toBe('Failed at 42%');
     });
 
     it('remains visible with queued status badge when only queued tasks exist', () => {

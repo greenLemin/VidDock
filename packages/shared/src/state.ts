@@ -6,7 +6,7 @@ const TRANSITIONS: Record<TaskState, readonly TaskState[]> = {
   preparing: ['downloading', 'processing', 'paused', 'cancelled', 'failed', 'queued'],
   downloading: ['processing', 'completed', 'paused', 'cancelled', 'failed', 'queued', 'preparing'],
   processing: ['verifying', 'completed', 'paused', 'cancelled', 'failed', 'queued'],
-  verifying: ['completed', 'failed', 'cancelled', 'queued'],
+  verifying: ['completed', 'failed', 'cancelled', 'queued', 'paused'],
   completed: [],
   paused: ['queued', 'preparing', 'downloading', 'cancelled', 'failed'],
   failed: ['queued'],

@@ -41,33 +41,49 @@
   --border-subtle: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.12));
   --border-medium: light-dark(rgba(0, 0, 0, 0.15), rgba(255, 255, 255, 0.22));
   --border-focus: light-dark(#0071e3, #0a84ff);
+  /* Form-control boundary. WCAG 1.4.11 needs >=3:1 against the adjacent
+     surface; --border-subtle composites to only 1.2-1.42:1. These heavier
+     alphas composite to >=3.0:1 in both themes (see contrast test). */
+  --border-control: light-dark(rgba(0, 0, 0, 0.45), rgba(255, 255, 255, 0.38));
 
   /* Typography Colors */
   --text-primary: light-dark(#1d1d1f, #f5f5f7);
   --text-secondary: light-dark(#6e6e73, #a1a1a6);
   --text-tertiary: light-dark(#59595e, #8e8e93);
+  --text-accent: light-dark(#0055b3, #4da3ff);
   --text-on-accent: #ffffff;
+  /* Chromium's default placeholder (#757575 on #f2f2f7 = 4.13:1) misses AA. */
+  --text-placeholder: light-dark(#5f5f63, #999999);
 
   /* Apple System Blue Accent */
-  --accent: light-dark(#0071e3, #0a84ff);
-  --accent-hover: light-dark(#0077ed, #409cff);
-  --accent-subtle: light-dark(rgba(0, 113, 227, 0.12), rgba(10, 132, 255, 0.2));
-  --accent-ring: light-dark(rgba(0, 113, 227, 0.35), rgba(10, 132, 255, 0.45));
+  --accent: light-dark(#0071e3, #0066cc);
+  /* Hover must keep white text >=4.5:1: #0077ed was 4.32:1, #005bb5 is 6.64:1. */
+  --accent-hover: light-dark(#005bb5, #005bb5);
+  --accent-subtle: light-dark(rgba(0, 113, 227, 0.12), rgba(0, 102, 204, 0.2));
+  --accent-ring: light-dark(rgba(0, 113, 227, 0.8), rgba(77, 163, 255, 0.75));
 
   /* Status Colors */
-  --status-green: light-dark(#34c759, #30d158);
-  --status-green-bg: light-dark(rgba(52, 199, 89, 0.14), rgba(48, 209, 88, 0.22));
-  --status-orange: light-dark(#ff9500, #ff9f0a);
-  --status-orange-bg: light-dark(rgba(255, 149, 0, 0.14), rgba(255, 159, 10, 0.22));
-  --status-red: light-dark(#ff3b30, #ff453a);
-  --status-red-bg: light-dark(rgba(255, 59, 48, 0.14), rgba(255, 69, 58, 0.22));
-  --status-indigo: light-dark(#5856d6, #5e5ce6);
-  --status-indigo-bg: light-dark(rgba(88, 86, 214, 0.14), rgba(94, 92, 230, 0.22));
+  --status-green: light-dark(#166534, #30d158);
+  --status-green-bg: light-dark(rgba(22, 101, 52, 0.14), rgba(48, 209, 88, 0.22));
+  /* Switch track in the on state: dark green keeps the white knob at >=3:1. */
+  --switch-on: light-dark(#166534, #248a3d);
+  /* Off-state track/border: mid gray keeps >=3:1 against both light and dark
+     surfaces (and the white knob) without losing the iOS-style switch look. */
+  --switch-off: light-dark(#86868b, #86868b);
+  --status-orange: light-dark(#9a3412, #ff9f0a);
+  --status-orange-bg: light-dark(rgba(154, 52, 18, 0.14), rgba(255, 159, 10, 0.22));
+  --status-red: light-dark(#991b1b, #ff6961);
+  /* Danger button hover background: white text is 8.31:1 on #991b1b and
+     6.47:1 on #b91c1c. The raw --status-red dark value (#ff6961) gave 2.82:1. */
+  --danger-hover-bg: light-dark(#991b1b, #b91c1c);
+  --status-red-bg: light-dark(rgba(153, 27, 27, 0.14), rgba(255, 69, 58, 0.16));
+  --status-indigo: light-dark(#3730a3, #5e5ce6);
+  --status-indigo-bg: light-dark(rgba(55, 48, 163, 0.14), rgba(94, 92, 230, 0.22));
 
   /* Stream Badges */
-  --badge-hls: linear-gradient(135deg, #7928ca 0%, #ff0080 100%);
-  --badge-dash: linear-gradient(135deg, #0070f3 0%, #00dfd8 100%);
-  --badge-direct: linear-gradient(135deg, #00b4db 0%, #0083b0 100%);
+  --badge-hls: linear-gradient(135deg, #7928ca 0%, #d9006c 100%);
+  --badge-dash: linear-gradient(135deg, #38bdf8 0%, #00dfd8 100%);
+  --badge-direct: linear-gradient(135deg, #075985 0%, #0369a1 100%);
   --badge-mediasite: linear-gradient(135deg, #ff8008 0%, #ffc837 100%);
 
   /* Shadows */

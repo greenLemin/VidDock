@@ -3,6 +3,8 @@ import type { DownloadTask, DualStreamLayout, LiveMode, MediaItem, Settings } fr
 
 export interface NativeStatus {
   connected: boolean;
+  /** Native protocol version reported by the companion host handshake. */
+  protocol?: number;
   version?: string;
   ffmpeg?: string;
   ffprobe?: string;
@@ -25,6 +27,9 @@ export interface StartDownloadParams {
   liveDurationSeconds?: number;
 }
 
+/** Terminal task states that history-clear requests may target individually. */
+export type ClearableTaskScope = 'completed' | 'failed' | 'cancelled';
+
 export type BgRequest =
   | { type: 'getState'; tabId?: number }
   | { type: 'refresh'; tabId: number }
@@ -35,12 +40,22 @@ export type BgRequest =
       action: 'pause' | 'resume' | 'cancel' | 'stop' | 'retry' | 'remove' | 'open' | 'reveal' | 'start' | 'force-start';
     }
   | { type: 'clearCompleted' }
+  /** Remove only the requested terminal task scopes; returns `{ removed }`. */
+  | { type: 'clearFinished'; scopes: ClearableTaskScope[] }
+  /** Re-submit a terminal task's stored request as a brand-new task (history is left untouched). */
+  | { type: 'redownload'; taskId: string }
   | { type: 'getSettings' }
   | { type: 'setSettings'; settings: Partial<Settings> }
   | { type: 'nativeStatus' }
   | { type: 'diagnostics' }
   | { type: 'cacheInfo' }
   | { type: 'cacheClear' };
+
+/** Health of `chrome.storage.local` writes, surfaced to the UI so silent data-loss stops. */
+export interface StorageStatus {
+  healthy: boolean;
+  warning?: string;
+}
 
 export interface PopupState {
   tabId: number;
@@ -51,16 +66,55 @@ export interface PopupState {
   settings: Settings;
   native: NativeStatus;
   scanning: boolean;
+  /** Present when the background reports storage-write health (may be omitted by older callers). */
+  storage?: StorageStatus;
 }
 
 export type BgResponse<T = unknown> = { ok: true; data: T } | { ok: false; error: string };
+
+export interface DomMediaItem {
+  url: string;
+  kind: 'video' | 'audio';
+  title?: string;
+  duration?: number;
+  poster?: string;
+  blob?: boolean;
+  width?: number;
+  height?: number;
+  drmDetected?: boolean;
+  unsupportedReason?: string;
+}
 
 export interface DomMediaReport {
   type: 'domMedia';
   pageTitle: string;
   pageUrl: string;
-  media: { url: string; kind: 'video' | 'audio'; title?: string; duration?: number; poster?: string; blob?: boolean }[];
+  media: DomMediaItem[];
   ogTitle?: string;
+  isIframe?: boolean;
+}
+
+export interface DetectedMediaItem {
+  id?: string;
+  url: string;
+  title: string;
+  source: 'video_tag' | 'network_sniff' | 'mediasite' | 'iframe';
+  protocol: 'direct' | 'hls' | 'dash' | 'mediasite';
+  quality?: string;
+  posterUrl?: string;
+  duration?: number;
+  drmDetected: boolean;
+  unsupportedReason?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface MediaDetectedReport {
+  type: 'MEDIA_DETECTED';
+  media: DetectedMediaItem;
+  pageUrl?: string;
+  pageTitle?: string;
+  isIframe?: boolean;
 }
 
 export interface MediasiteReport {
@@ -69,4 +123,4 @@ export interface MediasiteReport {
   payload: unknown;
 }
 
-export type ContentReport = DomMediaReport | MediasiteReport;
+export type ContentReport = DomMediaReport | MediasiteReport | MediaDetectedReport;

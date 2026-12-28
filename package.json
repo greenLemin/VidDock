@@ -1,12 +1,12 @@
 {
   "name": "viddock",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "VidDock - free, privacy-first Chrome video downloader (HLS, DASH, direct media).",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18.0"
   },
   "workspaces": [
     "packages/*",
@@ -17,6 +17,7 @@
     "build": "npm run build:host && npm run build:extension",
     "build:extension": "node scripts/build-extension.mjs",
     "build:host": "node scripts/build-host.mjs",
+    "build:prod": "node scripts/build-extension.mjs --minify",
     "host:install": "bash scripts/install-macos.sh",
     "host:uninstall": "bash scripts/uninstall-macos.sh",
     "icons": "node scripts/generate-icons.mjs",
@@ -26,12 +27,16 @@
     "test:integration": "vitest run --project integration",
     "test:coverage": "vitest run --project unit --coverage",
     "test:e2e": "node tests/e2e/run.mjs",
+    "test:extension": "node scripts/verify_extension_e2e.mjs",
+    "test:ui": "node scripts/verify_ui.mjs",
+    "test:empirical": "node scripts/test_m2_empirical_browser.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "package": "bash scripts/build-release.sh",
-    "verify": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build"
+    "package": "node scripts/package-release.mjs",
+    "verify:version": "node scripts/verify_release_version.mjs",
+    "verify": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build && npm run test:e2e && npm run test:extension && npm run test:ui && npm run test:empirical && npm run verify:version"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
@@ -47,7 +52,7 @@
     "vitest": "^3.2.7"
   },
   "overrides": {
-    "tinypool": "^2.2.0",
+    "tinypool": "^1.1.1",
     "vite": "^6.4.5",
     "esbuild": "^0.25.0"
   }

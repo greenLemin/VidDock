@@ -44,8 +44,8 @@ Before installing VidDock, ensure your system meets the following requirements:
 
 Download the latest release zip archives from [greenLemin/VidDock Releases](https://github.com/greenLemin/VidDock/releases):
 
-- `VidDock-v1.0.0-chrome.zip`: Chrome extension distribution.
-- `VidDock-v1.0.0-macos-installer.zip`: Native companion host bundle.
+- `VidDock-v1.1.0-chrome.zip`: Chrome extension distribution.
+- `VidDock-v1.1.0-macos-installer.zip`: Native companion host bundle.
 - `SHA256SUMS.txt`: Checksum file for verification.
 
 Verify the integrity of downloaded files:
@@ -57,8 +57,8 @@ shasum -a 256 -c SHA256SUMS.txt
 Extract the archives:
 
 ```bash
-unzip VidDock-v1.0.0-chrome.zip -d VidDock-chrome
-unzip VidDock-v1.0.0-macos-installer.zip -d VidDock-installer
+unzip VidDock-v1.1.0-chrome.zip -d VidDock-chrome
+unzip VidDock-v1.1.0-macos-installer.zip -d VidDock-installer
 ```
 
 ### Step 2: Load Extension in Google Chrome

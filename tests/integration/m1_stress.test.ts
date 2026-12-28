@@ -530,11 +530,23 @@ describe('M1 Stress Tests: Live FFmpeg Edge Cases', () => {
 });
 
 describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
-  const scriptPath = path.resolve(import.meta.dirname, '../../scripts/install-macos.sh');
+  const bashBin = (() => {
+    if (process.platform === 'win32') {
+      const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
+      if (fs.existsSync(gitBash)) return gitBash;
+      const gitBashX86 = 'C:\\Program Files (x86)\\Git\\bin\\bash.exe';
+      if (fs.existsSync(gitBashX86)) return gitBashX86;
+      const localGitBash = path.join(process.env.LOCALAPPDATA || '', 'Programs\\Git\\bin\\bash.exe');
+      if (fs.existsSync(localGitBash)) return localGitBash;
+    }
+    return 'bash';
+  })();
+  const rawScriptPath = path.resolve(import.meta.dirname, '../../scripts/install-macos.sh');
+  const scriptPath = rawScriptPath.replace(/\\/g, '/');
 
   it('fails with unbound variable when --extension-id flag is given without argument', async () => {
     try {
-      await execFileP('bash', [scriptPath, '--extension-id']);
+      await execFileP(bashBin, [scriptPath, '--extension-id']);
       expect.unreachable('Should have failed');
     } catch (err: unknown) {
       const e = err as { code?: number; stderr?: string };
@@ -545,7 +557,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
 
   it('fails with unbound variable when --launcher flag is given without argument', async () => {
     try {
-      await execFileP('bash', [scriptPath, '--launcher']);
+      await execFileP(bashBin, [scriptPath, '--launcher']);
       expect.unreachable('Should have failed');
     } catch (err: unknown) {
       const e = err as { code?: number; stderr?: string };
@@ -556,7 +568,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
 
   it('exits with error when specified --launcher path does not exist', async () => {
     try {
-      await execFileP('bash', [scriptPath, '--launcher', '/path/to/nonexistent/launcher.sh']);
+      await execFileP(bashBin, [scriptPath, '--launcher', '/path/to/nonexistent/launcher.sh']);
       expect.unreachable('Should have failed');
     } catch (err: unknown) {
       const e = err as { code?: number; stderr?: string };
@@ -566,7 +578,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
   });
 
   it('validates --dry-run does not write manifest files to disk', async () => {
-    const res = await execFileP('bash', [scriptPath, '--dry-run']);
+    const res = await execFileP(bashBin, [scriptPath, '--dry-run']);
     expect(res.stdout).toContain('[DRY-RUN]');
     expect(res.stdout).toContain('Dry-run complete. No files were modified.');
   });
@@ -574,7 +586,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
   it('rejects origin injection payload with exit code 1', async () => {
     const injectionId = 'malicious", "chrome-extension://attacker/';
     try {
-      await execFileP('bash', [scriptPath, '--dry-run', injectionId]);
+      await execFileP(bashBin, [scriptPath, '--dry-run', injectionId]);
       expect.unreachable('Should have rejected injection payload');
     } catch (err: unknown) {
       const e = err as { code?: number; stderr?: string };
@@ -592,8 +604,8 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
       fs.mkdirSync(chromeHostDir, { recursive: true });
 
       try {
-        await execFileP('bash', [scriptPath, corruptId], {
-          env: { ...process.env, HOME: fakeHome },
+        await execFileP(bashBin, [scriptPath, corruptId], {
+          env: { ...process.env, HOME: fakeHome.replace(/\\/g, '/') },
         });
         expect.unreachable('Should have rejected corrupt ID');
       } catch (err: unknown) {
@@ -622,7 +634,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
 
     for (const badId of invalidIds) {
       try {
-        await execFileP('bash', [scriptPath, '--dry-run', badId]);
+        await execFileP(bashBin, [scriptPath, '--dry-run', badId]);
         expect.unreachable(`Should have rejected '${badId}'`);
       } catch (err: unknown) {
         const e = err as { code?: number; stderr?: string };
@@ -640,8 +652,8 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
       fs.mkdirSync(chromeHostDir, { recursive: true });
 
       // Test positional argument
-      const res = await execFileP('bash', [scriptPath, validId], {
-        env: { ...process.env, HOME: fakeHome },
+      const res = await execFileP(bashBin, [scriptPath, validId], {
+        env: { ...process.env, HOME: fakeHome.replace(/\\/g, '/') },
       });
       expect(res.stdout).toContain(`Using specified Extension ID: ${validId}`);
 
@@ -654,7 +666,7 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
       expect(parsed.allowed_origins).toEqual([`chrome-extension://${validId}/`]);
 
       // Test --extension-id flag with dry-run
-      const flagRes = await execFileP('bash', [scriptPath, '--dry-run', '--extension-id', validId]);
+      const flagRes = await execFileP(bashBin, [scriptPath, '--dry-run', '--extension-id', validId]);
       expect(flagRes.stdout).toContain(`Using specified Extension ID: ${validId}`);
       expect(flagRes.stdout).toContain('[DRY-RUN]');
     } finally {

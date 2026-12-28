@@ -27,7 +27,7 @@
 
 .glass-input {
   background: var(--bg-surface-secondary);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -35,6 +35,11 @@
   transition:
     border-color 0.15s ease,
     box-shadow 0.15s ease;
+}
+
+.glass-input::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
 }
 
 .glass-input:focus,

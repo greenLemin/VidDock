@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadTask, NativeDownloadRequest } from '@viddock/shared';
+import { PROTOCOL_VERSION } from '@viddock/shared';
 import { lifecycle } from '../src/background/lifecycle.ts';
 import { NativeClient, nativeClient } from '../src/background/native_client.ts';
 import { TaskCoordinator } from '../src/background/task_coordinator.ts';
@@ -93,8 +94,9 @@ describe('TASK-P1-03: Session Resilience & Orphan Task Recovery', () => {
       type: 'reply',
       id: port.messagesSent[0]?.id || '',
       ok: true,
-      data: { version: '1.0.0' },
+      data: { protocol: PROTOCOL_VERSION, version: '1.0.0' },
     });
+    await vi.advanceTimersByTimeAsync(0);
     await Promise.resolve();
     await Promise.resolve();
 
@@ -146,9 +148,9 @@ describe('TASK-P1-03: Session Resilience & Orphan Task Recovery', () => {
       type: 'reply',
       id: port.messagesSent[0]?.id || '',
       ok: true,
-      data: { version: '1.0.0' },
+      data: { protocol: PROTOCOL_VERSION, version: '1.0.0' },
     });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
 
     // Host updates task to downloading
     coordinator.handleNativeTaskUpdate({
@@ -179,6 +181,26 @@ describe('TASK-P1-03: Session Resilience & Orphan Task Recovery', () => {
     expect(interruptedTask?.interrupted).toBe(true);
 
     client.disconnect();
+  });
+
+  it('watchdog alarm reconnects even without pending tasks so an incompatible-host latch recovers', async () => {
+    nativeClient.disconnect();
+    const statusSpy = vi
+      .spyOn(nativeClient, 'getStatus')
+      .mockReturnValue({ connected: false, error: 'protocol incompatible' });
+    const reconnectSpy = vi.spyOn(nativeClient, 'reconnectNow').mockImplementation(() => {});
+
+    await lifecycle.onAlarm({
+      name: 'viddock-watchdog',
+      scheduledTime: Date.now(),
+      periodInMinutes: 1,
+    });
+
+    expect(reconnectSpy).toHaveBeenCalledTimes(1);
+
+    reconnectSpy.mockRestore();
+    statusSpy.mockRestore();
+    nativeClient.disconnect();
   });
 
   it('watchdog alarm triggers nativeClient.connect() when interrupted tasks exist', async () => {

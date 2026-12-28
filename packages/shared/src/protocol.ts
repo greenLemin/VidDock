@@ -13,7 +13,11 @@ import type {
 import { isHttpUrl, isSafeHeaderValue } from './url.ts';
 
 export const NATIVE_HOST_NAME = 'com.viddock.host';
-export const PROTOCOL_VERSION = 1;
+/** v3: per-origin `headers.cookies`, validated `audioOnly`, and per-run generation ids. */
+export const PROTOCOL_VERSION = 3;
+
+const MAX_COOKIE_ORIGINS = 16;
+const MAX_COOKIE_HEADER = 8192;
 
 export type HostRequest =
   | { type: 'hello'; id: string }
@@ -49,6 +53,7 @@ export interface HelloData {
   protocol: number;
   version: string;
   platform: string;
+  node?: string;
   ffmpeg?: string;
   ffprobe?: string;
   defaultOutputDir: string;
@@ -79,6 +84,38 @@ function int(v: unknown, name: string, min: number, max: number): number {
   return v;
 }
 
+function originKey(value: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return fail(`${name} must be an http(s) origin`);
+  }
+  if (!isHttpUrl(value)) fail(`${name} must be an http(s) origin`);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    fail(`${name} must not include credentials, query, or fragment`);
+  }
+  if (parsed.pathname !== '/' && parsed.pathname !== '') {
+    fail(`${name} must be an origin only`);
+  }
+  return parsed.origin;
+}
+
+function validateCookies(v: unknown): Record<string, string> | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) fail('headers.cookies must be an object');
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > MAX_COOKIE_ORIGINS) fail('headers.cookies has too many origins');
+  const out: Record<string, string> = {};
+  for (const [rawOrigin, rawCookie] of entries) {
+    const origin = originKey(rawOrigin, 'headers.cookies key');
+    const cookie = str(rawCookie, `headers.cookies[${origin}]`, MAX_COOKIE_HEADER);
+    if (!isSafeHeaderValue(cookie)) fail(`headers.cookies[${origin}] contains illegal characters`);
+    out[origin] = cookie;
+  }
+  return out;
+}
+
 function validateHeaders(h: unknown): RequestHeaders {
   if (h === undefined || h === null) return {};
   if (typeof h !== 'object') fail('headers must be an object');
@@ -91,7 +128,15 @@ function validateHeaders(h: unknown): RequestHeaders {
     if (!isSafeHeaderValue(s)) fail(`headers.${key} contains illegal characters`);
     out[key] = s;
   }
+  const cookies = validateCookies(o.cookies);
+  if (cookies) out.cookies = cookies;
   return out;
+}
+
+function bool(v: unknown, name: string): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'boolean') fail(`${name} must be a boolean`);
+  return v;
 }
 
 function validateTrack(t: unknown, i: number): NativeTrack {
@@ -106,6 +151,7 @@ function validateTrack(t: unknown, i: number): NativeTrack {
         variantUrl: o.variantUrl === undefined ? undefined : url(o.variantUrl, 'track.variantUrl'),
         audioUrl: o.audioUrl === undefined ? undefined : url(o.audioUrl, 'track.audioUrl'),
         label,
+        audioOnly: bool(o.audioOnly, 'track.audioOnly'),
       };
     case 'dash':
       return {
@@ -114,9 +160,10 @@ function validateTrack(t: unknown, i: number): NativeTrack {
         videoRepId: o.videoRepId === undefined ? undefined : str(o.videoRepId, 'videoRepId', 200),
         audioRepId: o.audioRepId === undefined ? undefined : str(o.audioRepId, 'audioRepId', 200),
         label,
+        audioOnly: bool(o.audioOnly, 'track.audioOnly'),
       };
     case 'direct':
-      return { type: 'direct', url: url(o.url, 'track.url'), label };
+      return { type: 'direct', url: url(o.url, 'track.url'), label, audioOnly: bool(o.audioOnly, 'track.audioOnly') };
     default:
       return fail(`tracks[${i}].type unsupported`);
   }
@@ -187,8 +234,14 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
     }
     layout = r.layout as DualStreamLayout;
   }
+  let runId: string | undefined;
+  if (r.runId !== undefined) {
+    runId = str(r.runId, 'runId', 64);
+    if (!TASK_ID.test(runId)) fail('runId has illegal characters');
+  }
   return {
     taskId,
+    runId,
     title: str(r.title ?? '', 'title', 500),
     fileName: str(r.fileName, 'fileName', 500),
     outputDir: r.outputDir === undefined || r.outputDir === '' ? undefined : str(r.outputDir, 'outputDir', 1024),

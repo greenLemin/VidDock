@@ -266,7 +266,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         id: port.messagesSent[0]?.id || '',
         ok: true,
         data: {
-          protocol: 1,
+          protocol: 3,
           version: '1.0.0',
           platform: 'darwin',
           ffmpeg: '/usr/local/bin/ffmpeg',
@@ -293,7 +293,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         type: 'reply',
         id: port.messagesSent[0]?.id || '',
         ok: true,
-        data: { version: '1.0.0' },
+        data: { protocol: 3, version: '1.0.0' },
       });
       await Promise.resolve();
 
@@ -322,7 +322,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         type: 'reply',
         id: port.messagesSent[0]?.id || '',
         ok: true,
-        data: { version: '1.0.0' },
+        data: { protocol: 3, version: '1.0.0' },
       });
       await Promise.resolve();
       expect(client.getStatus().connected).toBe(true);
@@ -349,7 +349,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         type: 'reply',
         id: newPort.messagesSent[0]?.id || '',
         ok: true,
-        data: { version: '1.0.0' },
+        data: { protocol: 3, version: '1.0.0' },
       });
       await Promise.resolve();
       await Promise.resolve();
@@ -365,7 +365,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         type: 'reply',
         id: port.messagesSent[0]?.id || '',
         ok: true,
-        data: { version: '1.0.0' },
+        data: { protocol: 3, version: '1.0.0' },
       });
       await Promise.resolve();
       await Promise.resolve();
@@ -415,7 +415,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
         type: 'reply',
         id: port.messagesSent[0]?.id || '',
         ok: true,
-        data: { version: '1.0.0' },
+        data: { protocol: 3, version: '1.0.0' },
       });
       await Promise.resolve();
       await Promise.resolve();
@@ -442,10 +442,13 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       const content = fs.readFileSync(manifestPath, 'utf8');
       const manifest = JSON.parse(content);
 
+      // Version is single-sourced from the root package.json at build time (see docs/DEVELOPMENT.md).
+      const pkgVersion = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'))
+        .version as string;
       expect(manifest.manifest_version).toBe(3);
       expect(manifest.name).toBe('VidDock - Video Stream & Lecture Downloader');
-      expect(manifest.version).toBe('1.0.0');
-      expect(manifest.minimum_chrome_version).toBe('116');
+      expect(manifest.version).toBe(pkgVersion);
+      expect(manifest.minimum_chrome_version).toBe('123');
 
       // Background module worker
       expect(manifest.background?.service_worker).toBe('background.js');

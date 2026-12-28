@@ -138,8 +138,8 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     const server = new HostServer(stdin, stdout, { home: tempRoot });
     void server.start();
 
-    // Populate a test file in server's workRoot
-    const testTaskDir = path.join(tempRoot, 'work', 'test_rpc_task');
+    // Populate a test file in server's (versioned) workRoot
+    const testTaskDir = path.join(tempRoot, 'work-v2', 'test_rpc_task');
     fs.mkdirSync(testTaskDir, { recursive: true });
     fs.writeFileSync(path.join(testTaskDir, 'test.chunk'), Buffer.alloc(4096));
 
@@ -177,5 +177,106 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     expect(clearReply.data.freedBytes).toBe(4096);
 
     stdin.end();
+  });
+
+  it('handles edge cases in cache directory calculation and pruning', () => {
+    // Non-existent directory
+    const missingRoot = path.join(tempRoot, 'missing-dir-1234');
+    expect(getWorkDirCacheInfo(missingRoot)).toEqual({ bytes: 0, dirCount: 0 });
+    expect(clearInactiveWorkDirs(missingRoot, new Set())).toEqual({ removed: 0, freedBytes: 0 });
+    expect(pruneWorkDirs(missingRoot, new Set())).toBe(0);
+
+    // Loose file in workRoot
+    fs.writeFileSync(path.join(workRoot, 'loose_file.tmp'), Buffer.alloc(1024));
+    const info = getWorkDirCacheInfo(workRoot);
+    expect(info.bytes).toBe(1024);
+    expect(info.dirCount).toBe(0);
+
+    const clearRes = clearInactiveWorkDirs(workRoot, new Set());
+    expect(clearRes.removed).toBe(1);
+    expect(clearRes.freedBytes).toBe(1024);
+  });
+
+  it('TaskManager shutdowns gracefully with queued jobs', async () => {
+    const mgr = new TaskManager({
+      ffmpeg: 'ffmpeg',
+      workRoot,
+      onUpdate: () => {},
+    });
+
+    // Submit a dummy task (it will be queued)
+    mgr.submit({
+      taskId: 'task_shutdown_test',
+      title: 'Shutdown Test',
+      fileName: 'video.mp4',
+      container: 'mp4',
+      outputDir: tempRoot,
+      tracks: [{ type: 'hls', url: 'https://example.com/stream.m3u8' }],
+      subtitles: [],
+      subtitleMode: 'none',
+      headers: {},
+      options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+    });
+
+    await mgr.shutdown();
+    const tasks = mgr.list();
+    expect(tasks.length).toBe(1);
+    expect(tasks[0]?.state).toBe('paused');
+  });
+
+  it('TaskManager handles re-submit, pause queued, resume paused, and cancel queued', () => {
+    const mgr = new TaskManager({
+      ffmpeg: 'ffmpeg',
+      workRoot,
+      onUpdate: () => {},
+    });
+    mgr.setMaxSimultaneous(0);
+
+    // 1. Submit task 1 (it starts running)
+    mgr.submit({
+      taskId: 'task_running_1',
+      title: 'Running 1',
+      fileName: 'video1.mp4',
+      container: 'mp4',
+      outputDir: tempRoot,
+      tracks: [{ type: 'hls', url: 'https://example.com/stream1.m3u8' }],
+      subtitles: [],
+      subtitleMode: 'none',
+      headers: {},
+      options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+    });
+
+    const reqQueued = {
+      taskId: 'task_queued_2',
+      title: 'Queued 2',
+      fileName: 'video2.mp4',
+      container: 'mp4' as const,
+      outputDir: tempRoot,
+      tracks: [{ type: 'hls' as const, url: 'https://example.com/stream2.m3u8' }],
+      subtitles: [],
+      subtitleMode: 'none' as const,
+      headers: {},
+      options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+    };
+
+    // 2. Submit task 2 (queued because maxSimultaneous is 1)
+    const info1 = mgr.submit(reqQueued);
+    expect(info1.state).toBe('queued');
+
+    // 3. Re-submit returns existing queued task
+    const info2 = mgr.submit(reqQueued);
+    expect(info2.state).toBe('queued');
+
+    // 4. Pause queued task
+    const paused = mgr.pause('task_queued_2');
+    expect(paused.state).toBe('paused');
+
+    // 5. Resume paused task
+    const resumed = mgr.resume('task_queued_2');
+    expect(resumed.state).toBe('queued');
+
+    // 6. Cancel queued task
+    const cancelled = mgr.cancel('task_queued_2');
+    expect(cancelled.state).toBe('cancelled');
   });
 });

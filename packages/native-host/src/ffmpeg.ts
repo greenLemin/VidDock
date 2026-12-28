@@ -1,4 +1,4 @@
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,11 +8,51 @@ const execFileP = promisify(execFile);
 
 export function getCandidateDirs(): string[] {
   const dirs: string[] = [];
-  if (process.env.PATH) {
+  dirs.push(path.join(os.homedir(), 'Library', 'Application Support', 'VidDock', 'bin'));
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      dirs.push(path.join(process.env.LOCALAPPDATA, 'VidDock', 'bin'));
+      dirs.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'));
+      const wingetPackages = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+      if (fs.existsSync(wingetPackages)) {
+        for (const entry of fs.readdirSync(wingetPackages, { withFileTypes: true })) {
+          if (entry.isDirectory() && /ffmpeg/i.test(entry.name)) {
+            collectBinaryDirs(path.join(wingetPackages, entry.name), dirs);
+          }
+        }
+      }
+    }
+    if (process.env.PATH) dirs.push(...process.env.PATH.split(path.delimiter));
+    dirs.push(
+      path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'chocolatey', 'bin'),
+      path.join(process.env.USERPROFILE ?? os.homedir(), 'scoop', 'shims'),
+    );
+    if (process.env.PROGRAMFILES) {
+      dirs.push(
+        path.join(process.env.PROGRAMFILES, 'ffmpeg', 'bin'),
+        path.join(process.env.PROGRAMFILES, 'VidDock', 'bin'),
+      );
+    }
+    if (process.env['PROGRAMFILES(X86)']) {
+      dirs.push(path.join(process.env['PROGRAMFILES(X86)'], 'ffmpeg', 'bin'));
+    }
+    // GUI-launched processes may not inherit the user's current PATH.
+    for (const key of ['HKCU\\Environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']) {
+      try {
+        const output = execFileSync('reg.exe', ['query', key, '/v', 'Path'], {
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const value = output.match(/Path\s+REG_\w+\s+(.+)/i)?.[1];
+        if (value) dirs.push(...value.split(path.delimiter));
+      } catch {
+        /* registry is an optional last resort */
+      }
+    }
+  } else if (process.env.PATH) {
     dirs.push(...process.env.PATH.split(path.delimiter));
   }
-  // VidDock Application Support location per Decision 2
-  dirs.push(path.join(os.homedir(), 'Library', 'Application Support', 'VidDock', 'bin'));
   dirs.push(
     '/opt/homebrew/bin',
     '/opt/homebrew/sbin',
@@ -23,23 +63,99 @@ export function getCandidateDirs(): string[] {
     '/opt/local/bin',
     '/snap/bin',
   );
-  return dirs;
+  return [...new Set(dirs.filter(Boolean))];
+}
+
+function collectBinaryDirs(root: string, dirs: string[]): void {
+  if (!fs.existsSync(root)) return;
+  const stack = [root];
+  while (stack.length) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (/^bin$/i.test(path.basename(current))) dirs.push(current);
+    }
+  }
+}
+
+interface HostConfig {
+  node?: string;
+  ffmpeg?: string;
+  ffprobe?: string;
+}
+
+export function readHostConfig(): HostConfig {
+  const configPath = process.env.VIDDOCK_HOST_CONFIG;
+  if (!configPath) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as HostConfig;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * `.cmd`/`.bat` files can only run through a shell, which would re-introduce command injection.
+ * Batch launchers are rejected on every platform (they are never a safe ffmpeg executable).
+ */
+export function isWindowsBatchBinary(bin: string): boolean {
+  return /\.(cmd|bat)$/i.test(bin);
+}
+
+function warnUnsupportedOverride(envKey: string, value: string): void {
+  process.stderr.write(
+    `[viddock-host] Ignoring ${envKey}=${value}: .cmd/.bat launchers require a shell and are unsupported; ` +
+      'point the variable at a real ffmpeg/ffprobe executable instead.\n',
+  );
+}
+
+function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function findBinary(name: 'ffmpeg' | 'ffprobe'): string | undefined {
   const envKey = name === 'ffmpeg' ? 'VIDDOCK_FFMPEG' : 'VIDDOCK_FFPROBE';
   const fromEnv = process.env[envKey];
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  if (fromEnv) {
+    if (isWindowsBatchBinary(fromEnv)) {
+      warnUnsupportedOverride(envKey, fromEnv);
+      return undefined;
+    }
+    if (isFile(fromEnv)) return fromEnv;
+  }
+  const fromConfig = readHostConfig()[name];
+  if (fromConfig && !isWindowsBatchBinary(fromConfig) && isFile(fromConfig)) return fromConfig;
+  // Windows only accepts real executables (or an exact, non-batch file name).
+  const exes = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
   const dirs = getCandidateDirs();
   for (const d of dirs) {
     if (!d) continue;
-    const p = path.join(d, exe);
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
-    } catch {
-      /* keep looking */
+    for (const exe of exes) {
+      if (isWindowsBatchBinary(exe)) continue;
+      const p = path.join(d, exe);
+      try {
+        if (!isFile(p)) continue;
+        if (process.platform === 'win32') {
+          fs.accessSync(p, fs.constants.R_OK);
+        } else {
+          fs.accessSync(p, fs.constants.X_OK);
+        }
+        return p;
+      } catch {
+        /* keep looking */
+      }
     }
   }
   return undefined;
@@ -47,8 +163,10 @@ export function findBinary(name: 'ffmpeg' | 'ffprobe'): string | undefined {
 
 export async function binaryVersion(bin: string | undefined): Promise<string | undefined> {
   if (!bin) return undefined;
+  if (isWindowsBatchBinary(bin)) return undefined;
   try {
-    const { stdout } = await execFileP(bin, ['-version'], { timeout: 10_000 });
+    // argv array only: never route through cmd.exe/PowerShell.
+    const { stdout } = await execFileP(bin, ['-version'], { timeout: 10_000, windowsHide: true });
     return stdout.split('\n')[0]?.trim();
   } catch {
     return undefined;
@@ -63,12 +181,29 @@ export interface FfmpegResult {
 /** Run ffmpeg with an argv array (never through a shell). */
 export function runFfmpeg(bin: string, args: string[], signal: AbortSignal): Promise<FfmpegResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], shell: false });
+    if (signal.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    if (isWindowsBatchBinary(bin)) {
+      reject(
+        new Error(`Unsupported binary "${path.basename(bin)}": .cmd/.bat launchers require a shell and are rejected`),
+      );
+      return;
+    }
+    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (d: Buffer) => {
       stderr = (stderr + d.toString()).slice(-8000);
     });
-    const onAbort = () => child.kill('SIGKILL');
+    const onAbort = () => {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          execFileSync('taskkill', ['/pid', child.pid.toString(), '/f', '/t'], { stdio: 'ignore' });
+        } catch {}
+      }
+      child.kill('SIGKILL');
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     child.on('error', (e) => {
       signal.removeEventListener('abort', onAbort);
@@ -98,10 +233,15 @@ export interface ProbeResult {
 }
 
 export async function probe(ffprobe: string, file: string, signal?: AbortSignal): Promise<ProbeResult> {
+  if (isWindowsBatchBinary(ffprobe)) {
+    throw new Error(
+      `Unsupported binary "${path.basename(ffprobe)}": .cmd/.bat launchers require a shell and are rejected`,
+    );
+  }
   const { stdout } = await execFileP(
     ffprobe,
     ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file],
-    { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, signal },
+    { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, signal, windowsHide: true },
   );
   return JSON.parse(stdout) as ProbeResult;
 }

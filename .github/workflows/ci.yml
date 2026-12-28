@@ -37,6 +37,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
       - name: Code formatting check
         run: npm run format:check
 
@@ -55,6 +58,15 @@ jobs:
       - name: E2E test suite
         run: npm run test:e2e
 
+      - name: Real unpacked-extension Chromium checks
+        run: npm run test:extension
+
+      - name: Rendered UI audit (light/dark)
+        run: npm run test:ui
+
+      - name: Empirical Chromium accessibility/stress checks
+        run: npm run test:empirical
+
       - name: Build release packages
         run: npm run package
 
@@ -67,6 +79,17 @@ jobs:
           test -f "release/VidDock-${TAG}-source.zip"
           test -f release/SHA256SUMS.txt
           cat release/SHA256SUMS.txt
+
+      - name: Verify store package is production-built
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          unzip -l "release/VidDock-v${VERSION}-chrome.zip"
+          if unzip -l "release/VidDock-v${VERSION}-chrome.zip" | grep -q '\.map$'; then
+            echo "Source maps must not ship in the store package" >&2
+            exit 1
+          fi
+          test -f "apps/extension/dist/background.js"
+          node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('apps/extension/dist/manifest.json'));const p=require('./package.json');if(m.version!==p.version){throw new Error('manifest version mismatch')}console.log('store build version:',m.version)"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -114,3 +137,52 @@ jobs:
 
       - name: Verify installation
         run: bash scripts/verify-installation.sh
+
+  windows:
+    name: Build & Package (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Code formatting check
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Build extension & host
+        run: npm run build
+
+      - name: Build release packages
+        run: npm run package
+
+      - name: Verify production package has no source maps
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $zip = "release/VidDock-v$version-chrome.zip"
+          if (!(Test-Path $zip)) { throw "Missing $zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          $maps = @($archive.Entries | Where-Object { $_.FullName -like '*.map' })
+          $count = $archive.Entries.Count
+          $archive.Dispose()
+          if ($maps.Count -gt 0) { throw "Source maps found in store package" }
+          Write-Host "Store package OK: $count entries, 0 source maps"
+          Get-Content release/SHA256SUMS.txt

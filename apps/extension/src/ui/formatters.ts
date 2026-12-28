@@ -60,3 +60,14 @@ export function formatDate(timestamp: number): string {
     minute: '2-digit',
   });
 }
+
+/**
+ * Exponential backoff for reconnect attempts. Attempt 0 returns the base
+ * delay; each subsequent attempt doubles until `maxMs` is reached.
+ */
+export function computeReconnectDelay(attempt: number, baseMs = 500, maxMs = 5000): number {
+  const safeAttempt = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
+  const safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 500;
+  const safeMax = Number.isFinite(maxMs) && maxMs >= safeBase ? maxMs : Math.max(safeBase, 5000);
+  return Math.min(safeMax, safeBase * 2 ** safeAttempt);
+}

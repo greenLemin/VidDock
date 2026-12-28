@@ -916,7 +916,7 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
     }
   });
 
-  it('preserves partial capture on cancellation (job.abort("cancel")) per Mandatory Decision 3 (segmentConcurrency: 2)', async () => {
+  it('cancels a live recording without publishing a partial file (segmentConcurrency: 2)', async () => {
     if (!ffmpeg || !ffprobe) return;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-live-cancel-c2-'));
     const liveDir = path.join(fixtureDir, 'live-cancel-c2');
@@ -974,12 +974,11 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
 
       await runPromise;
       if (timer) clearTimeout(timer);
-      expect(job.state).toBe('completed');
-      expect(fs.existsSync(job.info.outputPath!)).toBe(true);
-      expect(job.info.warnings?.some((w) => w.includes('Recording stopped; partial capture preserved'))).toBe(true);
-
-      const pr = await probe(ffprobe, job.info.outputPath!);
-      expect(pr.streams.some((s) => s.codec_type === 'video')).toBe(true);
+      // Cancel is not Stop & Save: it must not publish a partial recording.
+      expect(job.state).toBe('cancelled');
+      expect(job.info.outputPath).toBeUndefined();
+      const published = fs.readdirSync(tmpDir).filter((name) => /\.(mp4|mkv|webm)$/i.test(name));
+      expect(published).toEqual([]);
     } finally {
       if (timer) clearTimeout(timer);
       fs.rmSync(liveDir, { recursive: true, force: true });

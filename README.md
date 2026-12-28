@@ -4,10 +4,10 @@
 
 **Your videos. Your device. No limits.**
 
-_A 100% free, privacy-first, open-source Chrome extension and macOS companion host for high-fidelity media capture, lecture recording archiving, and lossless stream remuxing._
+_A 100% free, privacy-first, open-source Chrome extension and cross-platform companion host for high-fidelity media capture, lecture recording archiving, and lossless stream remuxing._
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: macOS](https://img.shields.io/badge/Platform-macOS-lightgrey.svg)](#requirements)
+[![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-success.svg)](apps/extension/manifest.json)
 [![Node.js: >=20](https://img.shields.io/badge/Node.js-%3E%3D20-green.svg)](package.json)
 [![FFmpeg: Required](https://img.shields.io/badge/FFmpeg-Lossless%20Remuxing-orange.svg)](https://ffmpeg.org)
@@ -32,7 +32,7 @@ Commercial downloader extensions often inject adware, cap download speeds, charg
 - **100% Free & Open Source:** Licensed under the MIT License with zero paywalls, tiers, or artificial limits.
 - **Privacy-First:** Zero telemetry, zero analytics, zero external dependencies at runtime, and zero accounts. All network traffic originates directly from your browser or native companion host to the media CDN.
 - **Dual-Stream Mediasite Archiving:** Purpose-built engine for university lectures recorded via Mediasite, automatically capturing both the presenter camera feed and high-resolution presentation slides into synchronized Side-by-Side or Picture-in-Picture compositions.
-- **Lossless Native Remuxing:** Powered by a local macOS native messaging host (`com.viddock.host`) driving local FFmpeg/ffprobe to assemble HLS transport streams and DASH segments without generational quality loss.
+- **Lossless Native Remuxing:** Powered by a local native messaging host (`com.viddock.host`, macOS/Windows/Linux) driving local FFmpeg/ffprobe to assemble HLS transport streams and DASH segments without generational quality loss.
 
 ---
 
@@ -47,7 +47,7 @@ Commercial downloader extensions often inject adware, cap download speeds, charg
 | **HLS (RFC 8216) & DASH** |  **Master & media manifests**   |       Often behind paywall       |  Supported with file size limits  |
 | **Lossless Remuxing**     |     **FFmpeg stream copy**      |    Re-encoding (quality loss)    |      Server-side transcoding      |
 | **Manifest V3 Compliant** |   **Yes (declarative & SW)**    |   Struggling legacy extensions   |           N/A (Web UI)            |
-| **Local File Management** |   **Reveal in macOS Finder**    |     Default Chrome Downloads     |      Manual browser download      |
+| **Local File Management** | **Reveal in Finder / Explorer** |     Default Chrome Downloads     |      Manual browser download      |
 
 ---
 
@@ -66,7 +66,7 @@ graph TD
         UI -->|Message Protocol| SW
     end
 
-    subgraph NativeCompanion ["macOS Native Host (com.viddock.host)"]
+    subgraph NativeCompanion ["Native Host (macOS / Windows / Linux)"]
         Framing["Stdio Framing Engine<br/>(32-bit LE JSON Protocol)"]
         TM["Task Manager & HTTP Client<br/>(Multi-chunk Resumable Engine)"]
         Mux["FFmpeg Lossless Muxer<br/>(Remux / hstack / overlay)"]
@@ -77,9 +77,9 @@ graph TD
         Mux --> Verifier
     end
 
-    subgraph OS ["macOS Local Environment"]
+    subgraph OS ["Local Environment"]
         FS["User Downloads Directory<br/>(Path Traversal Sanitized)"]
-        Finder["macOS Finder<br/>(reveal / open)"]
+        Finder["Finder / Explorer<br/>(reveal / open)"]
     end
 
     SW <==>|"Native Messaging (stdio)"| Framing
@@ -88,7 +88,7 @@ graph TD
 ```
 
 1. **Chrome Extension (Manifest V3):** Sniffs network requests via declarative and runtime listeners, parses HLS (`.m3u8`) and DASH (`.mpd`) manifests in memory, extracts Mediasite metadata via internal JSON APIs, and coordinates downloads through a glassmorphism popup and dashboard.
-2. **Native Companion Host (`com.viddock.host`):** A lightweight Node.js native messaging host registered with macOS Chromium browsers. Communicates over standard input/output using length-prefixed 32-bit JSON framing, streams chunks directly to disk, and delegates lossless packaging to local FFmpeg.
+2. **Native Companion Host (`com.viddock.host`):** A lightweight Node.js native messaging host registered with Chromium browsers on macOS, Windows, and Linux. Communicates over standard input/output using length-prefixed 32-bit JSON framing, streams chunks directly to disk, and delegates lossless packaging to local FFmpeg.
 
 ---
 
@@ -144,17 +144,17 @@ VidDock automatically detects dual-feed Mediasite presentations and provides thr
 
 ### Prerequisites
 
-- **macOS:** Tested on macOS 12 (Monterey), 13 (Ventura), 14 (Sonoma), and 15 (Sequoia) on Apple Silicon (M1/M2/M3/M4) and Intel.
+- **macOS 12+ / Windows 10+ / Linux:** macOS is tested on Apple Silicon and Intel; Windows uses the native `.cmd` launcher and Registry registration (`node scripts/install-host.mjs`); Linux uses the POSIX launcher and manifest.
 - **Google Chrome** (or Chromium, Brave, Microsoft Edge).
-- **Node.js >= 20.0.0** (Install via [Homebrew](https://brew.sh): `brew install node`).
-- **FFmpeg & ffprobe** (Install via [Homebrew](https://brew.sh): `brew install ffmpeg`).
+- **Node.js >= 20.0.0 to run the native companion** (macOS: `brew install node`; Windows: [nodejs.org](https://nodejs.org); Linux: your package manager). **Building and testing from source requires Node.js >= 22.18.0** (see `package.json` `engines`).
+- **FFmpeg & ffprobe** (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg` or place binaries in `%LOCALAPPDATA%\\VidDock\\bin`; Linux: your package manager).
 
 ### 1. Download Release Bundle
 
 Download the latest release zip archives from [greenLemin/VidDock Releases](https://github.com/greenLemin/VidDock/releases):
 
-- `VidDock-v1.0.0-chrome.zip`: Chrome extension bundle.
-- `VidDock-v1.0.0-macos-installer.zip`: Native companion installer bundle.
+- `VidDock-v1.1.0-chrome.zip`: Chrome extension bundle (minified production build, no source maps).
+- `VidDock-v1.1.0-macos-installer.zip`: Native companion installer bundle.
 
 Or build from source:
 
@@ -170,22 +170,25 @@ npm run build
 1. Open Google Chrome and navigate to `chrome://extensions/`.
 2. Enable the **Developer mode** toggle in the top-right corner.
 3. Click **Load unpacked**.
-4. Select the `VidDock/apps/extension/dist` directory (or unzipped `VidDock-v1.0.0-chrome` folder).
+4. Select the `VidDock/apps/extension/dist` directory (or unzipped `VidDock-v1.1.0-chrome` folder).
 5. Note the 32-letter **Extension ID** generated by Chrome (e.g., `pknljchblnkgfmfcfdfkddedjofmjbkj`).
 
 ### 3. Register the Native Companion Host
 
-Run the macOS installer script:
+macOS/Linux:
 
 ```bash
-./scripts/install-macos.sh
+bash scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
 ```
 
-_Tip: If installing for a specific extension ID or multiple browsers (Brave, Edge, Canary):_
+Windows (Registry + manifest, no shell launcher):
 
-```bash
-./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID> --all-browsers
+```powershell
+node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
+
+_Tip: add `--all-browsers` on macOS for Brave/Edge/Canary, or use `--dry-run` on Windows to validate
+Node, FFmpeg, and the live stdio handshake without writing anything._
 
 ### 4. Verify Your Setup
 
@@ -201,12 +204,12 @@ A complete verification displays green checkmarks for Node.js, FFmpeg, ffprobe, 
 
 ## User Interface Overview
 
-VidDock features a clean, macOS-native glassmorphism user interface:
+VidDock features a clean, native-feeling glassmorphism user interface:
 
 - **Browser Action Badge:** Displays the number of active video streams detected on the current tab. Turns vibrant violet/indigo when Mediasite dual-stream lectures are active.
 - **Quick Popup (`popup/index.html`):** Lists detected video streams with resolution badges (e.g. `1080p`, `720p`), estimated file size, audio bitrates, and a single-click download trigger. For Mediasite, displays the stream layout selector.
-- **Download Dashboard (`dashboard/index.html`):** Real-time monitoring of all active, queued, and completed downloads. Shows instant download speeds, percentage completion, byte counters, ETA, pause/resume/cancel controls, and a **"Reveal in Finder"** button.
-- **Preferences (`settings/index.html`):** Configures default download folder, concurrent download limits (1–8), preferred media container (Auto / MP4 / MKV), and custom filename naming templates (`{title} - {quality} ({date})`).
+- **Download Dashboard (`dashboard/index.html`):** Real-time monitoring of all active, queued, and completed downloads. Shows instant download speeds, percentage completion, byte counters, ETA, pause/resume/cancel controls, **Stop & Save** for live recordings, and **Reveal in Finder / Explorer**.
+- **Preferences (`settings/index.html`):** Configures default download folder, concurrent download limits (1–10), preferred media container (Auto / MP4 / MKV), and custom filename naming templates (`{title} - {quality} ({date})`).
 
 ---
 
@@ -236,6 +239,8 @@ VidDock is designed according to strict privacy and local-first computing princi
 4. **Command Injection Immunity:** All external processes (`ffmpeg`, `ffprobe`, `open`) are spawned using Node.js `execFile` with explicit argument vectors. Shell invocation (`child_process.exec` or `sh -c`) is strictly forbidden throughout the codebase.
 5. **DRM Compliance:** VidDock does not crack, decrypt, or bypass DRM systems (Google Widevine, Apple FairPlay, Microsoft PlayReady, ClearKey). Encrypted streams are flagged and skipped.
 
+See [PRIVACY.md](PRIVACY.md) for the complete local-data inventory, cookie usage, and retention rules, and [CHROMEWEBSTORE.md](CHROMEWEBSTORE.md) for store permission justifications.
+
 ---
 
 ## Contributing
@@ -259,7 +264,7 @@ npm run verify
 Release artifacts are cryptographically hashed and published in `SHA256SUMS.txt`:
 
 ```bash
-# Verify download integrity
+# Verify download integrity (POSIX; on Windows use Get-FileHash)
 shasum -a 256 -c release/SHA256SUMS.txt
 ```
 

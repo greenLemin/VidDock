@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { NativeStatus } from '@viddock/shared';
-import { SettingsController } from '../src/settings/index.ts';
+import type { NativeStatus, Settings } from '@viddock/shared';
+import { DEFAULT_SETTINGS } from '@viddock/shared';
+import { SettingsController, parseBoundedNumber } from '../src/settings/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -27,6 +28,7 @@ interface MockElement {
   };
   getAttribute: (name: string) => string | null;
   setAttribute: (name: string, value: string) => void;
+  removeAttribute: (name: string) => void;
   hasAttribute: (name: string) => boolean;
   addEventListener: (event: string, fn: (e?: unknown) => void) => void;
   dispatchEvent: (event: { type: string }) => void;
@@ -75,6 +77,9 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
     },
     getAttribute: (name: string) => attributes.get(name) ?? null,
     setAttribute: (name: string, value: string) => attributes.set(name, value),
+    removeAttribute: (name: string) => {
+      attributes.delete(name);
+    },
     hasAttribute: (name: string) => attributes.has(name),
     addEventListener: (event: string, fn: (e?: unknown) => void) => {
       const list = listeners.get(event) || [];
@@ -101,6 +106,15 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const ids = [
       'companion-badge',
       'companion-status-text',
+      'companion-test-error',
+      'companion-test-error-text',
+      'settings-loading',
+      'settings-error-banner',
+      'settings-error-text',
+      'settings-save-toast',
+      'settings-save-error',
+      'settings-save-error-text',
+      'btn-settings-retry',
       'diag-host-version',
       'diag-output-dir',
       'diag-ffmpeg',
@@ -117,6 +131,16 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'pref-container',
       'pref-concurrency',
       'concurrency-val',
+      'pref-max-simultaneous',
+      'error-pref-max-simultaneous',
+      'pref-max-retries',
+      'error-pref-max-retries',
+      'pref-tolerance',
+      'error-pref-tolerance',
+      'pref-min-direct-bytes',
+      'error-pref-min-direct-bytes',
+      'pref-subtitle-mode',
+      'pref-output-dir',
       'pref-direct-chrome',
       'pref-notifications',
       'filename-template-input',
@@ -127,7 +151,16 @@ describe('Settings Controller & Diagnostics Tests', () => {
     ];
 
     for (const id of ids) {
-      elements.set(id, createMockElement(id));
+      const el = createMockElement(id);
+      if (
+        id === 'settings-error-banner' ||
+        id === 'settings-save-toast' ||
+        id === 'settings-save-error' ||
+        id === 'companion-test-error'
+      ) {
+        el.classList.add('hidden');
+      }
+      elements.set(id, el);
     }
 
     const mockDocument = {
@@ -263,6 +296,193 @@ describe('Settings Controller & Diagnostics Tests', () => {
     expect(htmlContent).toContain('btn-clear-cache');
   });
 
+  it('exposes and persists every supported download setting in the settings page', () => {
+    const htmlPath = path.resolve(__dirname, '../src/settings/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+
+    const requiredIds = [
+      'pref-quality',
+      'pref-container',
+      'filename-template-input',
+      'pref-max-simultaneous',
+      'pref-concurrency',
+      'pref-max-retries',
+      'pref-notifications',
+      'theme-segmented',
+      'pref-subtitle-mode',
+      'pref-output-dir',
+      'pref-direct-chrome',
+      'pref-min-direct-bytes',
+      'mediasite-layout-segmented',
+      'pref-tolerance',
+    ];
+    for (const id of requiredIds) {
+      expect(htmlContent).toContain(`id="${id}"`);
+    }
+
+    // Inline validation is announced through a live region per numeric field.
+    expect(htmlContent).toContain('id="error-pref-max-simultaneous"');
+    expect(htmlContent).toContain('id="error-pref-max-retries"');
+    expect(htmlContent).toContain('id="error-pref-tolerance"');
+    expect(htmlContent).toContain('id="error-pref-min-direct-bytes"');
+    expect(htmlContent).toMatch(/id="error-pref-max-simultaneous"[^>]*aria-live="polite"/);
+  });
+
+  it('parses bounded numeric settings and rejects out-of-range values', () => {
+    expect(parseBoundedNumber('3', 1, 10, true)).toBe(3);
+    expect(parseBoundedNumber(' 1 ', 1, 10, true)).toBe(1);
+    expect(parseBoundedNumber('10', 1, 10, true)).toBe(10);
+    expect(parseBoundedNumber('0', 1, 10, true)).toBeNull();
+    expect(parseBoundedNumber('11', 1, 10, true)).toBeNull();
+    expect(parseBoundedNumber('2.5', 1, 10, true)).toBeNull();
+    expect(parseBoundedNumber('2.5', 0, 10, false)).toBe(2.5);
+    expect(parseBoundedNumber('', 0, 10, false)).toBeNull();
+    expect(parseBoundedNumber('nope', 0, 10, false)).toBeNull();
+  });
+
+  it('populates every expanded setting control from the persisted settings snapshot', () => {
+    const controller = new SettingsController();
+    (controller as unknown as { settings: typeof DEFAULT_SETTINGS }).settings = {
+      ...DEFAULT_SETTINGS,
+      preferredQuality: 1080,
+      container: 'mkv',
+      maxSimultaneous: 7,
+      segmentConcurrency: 9,
+      maxRetries: 11,
+      notifications: false,
+      theme: 'dark',
+      subtitleMode: 'embed',
+      outputDir: '/Users/alex/Videos',
+      directViaChrome: false,
+      minDirectBytes: 1048576,
+      dualStreamLayout: 'pip',
+      segmentToleranceRate: 0.05,
+    };
+    (controller as unknown as { populateForm: () => void })['populateForm']();
+
+    expect(elements.get('pref-quality')!.value).toBe('1080');
+    expect(elements.get('pref-container')!.value).toBe('mkv');
+    expect(elements.get('pref-max-simultaneous')!.value).toBe('7');
+    expect(elements.get('pref-concurrency')!.value).toBe('9');
+    expect(elements.get('pref-max-retries')!.value).toBe('11');
+    expect(elements.get('pref-notifications')!.checked).toBe(false);
+    expect(elements.get('pref-subtitle-mode')!.value).toBe('embed');
+    expect(elements.get('pref-output-dir')!.value).toBe('/Users/alex/Videos');
+    expect(elements.get('pref-direct-chrome')!.checked).toBe(false);
+    expect(elements.get('pref-min-direct-bytes')!.value).toBe('1024');
+    expect(elements.get('pref-tolerance')!.value).toBe('5');
+  });
+
+  it('shows an accessible inline error and skips persistence for invalid numeric input', () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void })['bindEvents']();
+
+    const input = elements.get('pref-max-simultaneous')!;
+    const error = elements.get('error-pref-max-simultaneous')!;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+
+    input.value = '0';
+    input.dispatchEvent({ type: 'change' });
+
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(error.textContent).toContain('between 1 and 10');
+    expect(sendSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'setSettings', settings: { maxSimultaneous: 0 } }),
+    );
+
+    input.value = '5';
+    input.dispatchEvent({ type: 'change' });
+
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    expect(error.textContent).toBe('');
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'setSettings',
+      settings: { maxSimultaneous: 5 },
+    });
+  });
+
+  it('reverts the control and shows an accessible error when setSettings returns ok:false', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { settings: Settings }).settings = {
+      ...DEFAULT_SETTINGS,
+      notifications: true,
+    };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = {
+      ...DEFAULT_SETTINGS,
+      notifications: true,
+    };
+
+    const checkbox = elements.get('pref-notifications')!;
+    checkbox.checked = false;
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: false,
+      error: 'Storage quota exceeded',
+    } as never);
+
+    await (controller as unknown as { savePartialSettings: (partial: Partial<Settings>) => Promise<void> })[
+      'savePartialSettings'
+    ]({ notifications: false });
+
+    expect(checkbox.checked).toBe(true);
+    expect(elements.get('settings-save-error')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('settings-save-error-text')!.textContent).toContain('Storage quota exceeded');
+    expect(elements.get('settings-save-toast')!.classList.contains('hidden')).toBe(true);
+  });
+
+  it('reverts the control and shows an accessible error when setSettings throws', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { settings: Settings }).settings = {
+      ...DEFAULT_SETTINGS,
+      maxRetries: 5,
+    };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = {
+      ...DEFAULT_SETTINGS,
+      maxRetries: 5,
+    };
+
+    const input = elements.get('pref-max-retries')!;
+    input.value = '9';
+    vi.spyOn(chrome.runtime, 'sendMessage').mockRejectedValueOnce(new Error('Background unavailable'));
+
+    await (controller as unknown as { savePartialSettings: (partial: Partial<Settings>) => Promise<void> })[
+      'savePartialSettings'
+    ]({ maxRetries: 9 });
+
+    expect(input.value).toBe('5');
+    expect(elements.get('settings-save-error')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('settings-save-error-text')!.textContent).toContain('Background unavailable');
+  });
+
+  it('shows Saved and clears a previous save error after a successful write', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { settings: Settings }).settings = {
+      ...DEFAULT_SETTINGS,
+      notifications: true,
+    };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = {
+      ...DEFAULT_SETTINGS,
+      notifications: true,
+    };
+
+    const errorBanner = elements.get('settings-save-error')!;
+    errorBanner.classList.remove('hidden');
+    const toast = elements.get('settings-save-toast')!;
+    toast.classList.add('hidden');
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: { ...DEFAULT_SETTINGS, notifications: false },
+    } as never);
+
+    await (controller as unknown as { savePartialSettings: (partial: Partial<Settings>) => Promise<void> })[
+      'savePartialSettings'
+    ]({ notifications: false });
+
+    expect(errorBanner.classList.contains('hidden')).toBe(true);
+    expect(toast.classList.contains('hidden')).toBe(false);
+    expect(elements.get('pref-notifications')!.checked).toBe(false);
+  });
+
   it('displays formatted temporary cache size when companion is connected', async () => {
     const controller = new SettingsController();
     controller.renderNativeStatus({
@@ -332,5 +552,88 @@ describe('Settings Controller & Diagnostics Tests', () => {
 
     expect(cacheEl.textContent).toBe('--');
     expect(clearBtn.disabled).toBe(true);
+  });
+
+  it('uses the selected preferredQuality in the filename preview', () => {
+    const controller = new SettingsController();
+    (controller as unknown as { settings: typeof DEFAULT_SETTINGS }).settings = {
+      ...DEFAULT_SETTINGS,
+      preferredQuality: 720,
+      container: 'mp4',
+    };
+    (controller as unknown as { updateTemplatePreview: (template: string) => void })['updateTemplatePreview'](
+      '{title} - {quality}',
+    );
+
+    expect(elements.get('template-preview-text')!.textContent).toBe('CS101 Lecture 03 - 720p.mp4');
+
+    (controller as unknown as { settings: typeof DEFAULT_SETTINGS }).settings = {
+      ...DEFAULT_SETTINGS,
+      preferredQuality: 'best',
+      container: 'auto',
+    };
+    (controller as unknown as { updateTemplatePreview: (template: string) => void })['updateTemplatePreview'](
+      '{title} - {quality}',
+    );
+
+    expect(elements.get('template-preview-text')!.textContent).toBe('CS101 Lecture 03 - 1080p.mp4');
+  });
+
+  it('shows an accessible error banner when nativeStatus fails and clears it on retry', async () => {
+    const controller = new SettingsController();
+    const errorBanner = elements.get('settings-error-banner')!;
+    const errorText = elements.get('settings-error-text')!;
+    const loading = elements.get('settings-loading')!;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const type = (msg as { type?: string }).type;
+      if (type === 'nativeStatus') throw new Error('Companion IPC unavailable');
+      if (type === 'getSettings') return { ok: true, data: { ...DEFAULT_SETTINGS } };
+      if (type === 'cacheInfo') return { ok: true, data: { bytes: 0 } };
+      return { ok: true };
+    });
+
+    await controller.init();
+
+    expect(loading.classList.contains('hidden')).toBe(true);
+    expect(errorBanner.classList.contains('hidden')).toBe(false);
+    expect(errorText.textContent).toContain('Companion IPC unavailable');
+
+    sendSpy.mockImplementation(async (msg: unknown) => {
+      const type = (msg as { type?: string }).type;
+      if (type === 'nativeStatus') return { ok: true, data: { connected: true, ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' } };
+      if (type === 'getSettings') return { ok: true, data: { ...DEFAULT_SETTINGS } };
+      if (type === 'cacheInfo') return { ok: true, data: { bytes: 0 } };
+      return { ok: true };
+    });
+    elements.get('btn-settings-retry')!.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => {
+      expect(errorBanner.classList.contains('hidden')).toBe(true);
+    });
+  });
+
+  it('shows a visible accessible error when Test Connection fails', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      if ((msg as { type?: string }).type === 'diagnostics') {
+        throw new Error('Companion unreachable');
+      }
+      return { ok: true };
+    });
+
+    elements.get('btn-test-companion')!.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      const banner = elements.get('companion-test-error')!;
+      expect(banner.classList.contains('hidden')).toBe(false);
+      expect(elements.get('companion-test-error-text')!.textContent).toContain('Companion unreachable');
+      expect(elements.get('btn-test-companion')!.textContent).toBe('Test Connection');
+    });
+  });
+
+  it('does not show a pointer cursor on the non-interactive companion badge', () => {
+    const cssPath = path.resolve(__dirname, '../src/settings/style.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
   });
 });

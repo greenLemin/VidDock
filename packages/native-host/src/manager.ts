@@ -5,12 +5,56 @@ import type { NativeDownloadRequest, TaskInfo } from '@viddock/shared';
 import { DownloadJob } from './job.ts';
 import type { JobContext } from './job.ts';
 
+export interface TaskManagerOptions extends Omit<JobContext, 'onUpdate'> {
+  onUpdate: (t: TaskInfo) => void;
+  /** Time to let in-flight work finish before it is aborted during shutdown. */
+  shutdownGraceMs?: number;
+  /** Time to wait after aborting before shutdown returns (children are killed by the abort). */
+  shutdownAbortWaitMs?: number;
+}
+
+const DEFAULT_SHUTDOWN_GRACE_MS = 1500;
+const DEFAULT_SHUTDOWN_ABORT_WAIT_MS = 2000;
+
 export class TaskManager {
   private jobs = new Map<string, DownloadJob>();
-  private running = new Set<string>();
+  /** Live run promises, keyed by task id, so shutdown can drain real work. */
+  private running = new Map<string, Promise<void>>();
+  private shuttingDown = false;
+  private shutdownPromise?: Promise<void>;
+  private readonly shutdownGraceMs: number;
+  private readonly shutdownAbortWaitMs: number;
+  /** Context handed to jobs: work-dir releases go through TaskManager so ownership is checked. */
+  private readonly jobContext: JobContext;
   maxSimultaneous = 3;
 
-  constructor(private readonly ctx: Omit<JobContext, 'onUpdate'> & { onUpdate: (t: TaskInfo) => void }) {}
+  constructor(private readonly ctx: TaskManagerOptions) {
+    this.shutdownGraceMs = Math.max(0, ctx.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
+    this.shutdownAbortWaitMs = Math.max(0, ctx.shutdownAbortWaitMs ?? DEFAULT_SHUTDOWN_ABORT_WAIT_MS);
+    this.jobContext = {
+      ...ctx,
+      releaseWorkDir: (taskId, job) => this.releaseWorkDir(taskId, job),
+    };
+  }
+
+  /**
+   * A cancelled run may still be unwinding when a replacement for the same taskId starts (retry
+   * with a new runId reuses `workRoot/<taskId>`). Only delete the directory when this job is still
+   * the registered owner; otherwise the replacement's work dir must survive.
+   */
+  private releaseWorkDir(taskId: string, job: DownloadJob): void {
+    const current = this.jobs.get(taskId);
+    if (current && current !== job) return;
+    try {
+      fs.rmSync(path.join(this.ctx.workRoot, taskId), { recursive: true, force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+  }
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
 
   get workRoot(): string {
     return this.ctx.workRoot;
@@ -31,12 +75,29 @@ export class TaskManager {
 
   /** Enqueue (or re-enqueue after failure/cancel/restart) a download. */
   submit(req: NativeDownloadRequest): TaskInfo {
+    if (this.shuttingDown) throw new Error('Host is shutting down; cannot start a new download');
     const existing = this.jobs.get(req.taskId);
-    if (existing && (isActive(existing.state) || existing.state === 'queued')) {
-      this.schedule();
-      return existing.info;
+    if (existing) {
+      const active = isActive(existing.state) || existing.state === 'queued';
+      // Same task id + same run id is a duplicate start (e.g. a retried RPC); keep the live job.
+      if (active && existing.req.runId === req.runId) {
+        this.schedule();
+        return existing.info;
+      }
+      // A different run id is a retry generation: the old run must stop emitting or writing before
+      // its replacement starts. Terminal/paused jobs are simply replaced.
+      if (active) {
+        if (existing.state === 'queued') {
+          existing.cleanup();
+          existing.info = { ...existing.info, state: 'cancelled', updatedAt: Date.now() };
+          this.ctx.onUpdate(existing.info);
+        } else {
+          existing.abort('cancel');
+        }
+      }
+      this.jobs.delete(req.taskId);
     }
-    const job = new DownloadJob(req, this.ctx);
+    const job = new DownloadJob(req, this.jobContext);
     this.jobs.set(req.taskId, job);
     job.markQueued();
     this.schedule();
@@ -45,6 +106,8 @@ export class TaskManager {
 
   pause(taskId: string): TaskInfo {
     const job = this.require(taskId);
+    // Live pause is unsafe: segments produced while paused are not in the DVR window on resume.
+    if (job.info.isLive) throw new Error('Live recordings cannot be paused; use Stop & Save.');
     if (job.state === 'queued') job.markPaused();
     else if (isActive(job.state)) job.abort('pause');
     return job.info;
@@ -52,7 +115,12 @@ export class TaskManager {
 
   resume(taskId: string): TaskInfo {
     const job = this.require(taskId);
+    if (job.info.isLive) {
+      // A live DVR window advances while paused; resuming would silently drop captured continuity.
+      throw new Error('Live recordings cannot be resumed; use Stop & Save or start a new capture.');
+    }
     if (job.state === 'paused') {
+      if (this.shuttingDown) throw new Error('Host is shutting down; cannot resume a download');
       job.markQueued();
       this.schedule();
     }
@@ -63,12 +131,12 @@ export class TaskManager {
     const job = this.require(id);
     if (isActive(job.state)) job.abort('cancel');
     else if (job.state === 'queued' || job.state === 'paused') {
-      job.cleanup();
       job.info = { ...job.info, state: 'cancelled', updatedAt: Date.now() };
       this.ctx.onUpdate(job.info);
     }
-    const dir = path.join(this.workRoot, id);
-    fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // Synchronous cleanup: an async rm could outlive a fast retry and delete the replacement job's
+    // freshly created work directory.
+    job.cleanup();
     return job.info;
   }
 
@@ -87,17 +155,38 @@ export class TaskManager {
   }
 
   /** Pause everything (used when the browser disconnects); segment caches are kept for resume. */
-  async shutdown(): Promise<void> {
-    const pending: Promise<void>[] = [];
-    for (const [id, job] of this.jobs) {
-      if (isActive(job.state)) {
-        job.abort('shutdown');
-      } else if (job.state === 'queued') job.markPaused();
-      void id;
+  shutdown(): Promise<void> {
+    if (!this.shutdownPromise) {
+      this.shuttingDown = true;
+      this.shutdownPromise = this.drainAndAbort();
     }
-    const start = Date.now();
-    while (this.running.size > 0 && Date.now() - start < 5000) await new Promise((r) => setTimeout(r, 50));
-    await Promise.all(pending);
+    return this.shutdownPromise;
+  }
+
+  private async drainAndAbort(): Promise<void> {
+    // Stop accepting new work immediately. Jobs that have not done real work yet are aborted
+    // right away; active transfers get the bounded grace period.
+    for (const job of this.jobs.values()) {
+      if (job.state === 'queued') job.markPaused();
+      else if (job.state === 'preparing' && job.info.progress.bytesDownloaded === 0) job.abort('shutdown');
+    }
+    await this.waitForRunning(this.shutdownGraceMs);
+    // Anything still active is aborted (this kills spawned FFmpeg children via their signals).
+    for (const job of this.jobs.values()) {
+      if (isActive(job.state)) job.abort('shutdown');
+    }
+    await this.waitForRunning(this.shutdownAbortWaitMs);
+  }
+
+  private async waitForRunning(timeoutMs: number): Promise<void> {
+    const pending = [...this.running.values()];
+    if (pending.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    await Promise.race([Promise.allSettled(pending), timeout]);
+    if (timer) clearTimeout(timer);
   }
 
   private require(taskId: string): DownloadJob {
@@ -107,15 +196,18 @@ export class TaskManager {
   }
 
   private schedule(): void {
+    if (this.shuttingDown) return;
     for (const job of this.jobs.values()) {
       if (this.running.size >= this.maxSimultaneous) return;
-      if (job.state !== 'queued' || this.running.has(job.req.taskId)) continue;
       const id = job.req.taskId;
-      this.running.add(id);
-      void job.run().finally(() => {
+      if (job.state !== 'queued' || this.running.has(id)) continue;
+      const run = job.run().finally(() => {
         this.running.delete(id);
         this.schedule();
       });
+      // DownloadJob.run never rejects by contract; keep an unexpected rejection from becoming unhandled.
+      void run.catch(() => {});
+      this.running.set(id, run);
     }
   }
   getCacheInfo(): WorkDirCacheInfo {

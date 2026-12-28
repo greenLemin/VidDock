@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MediaItem, NativeStatus, PopupState } from '@viddock/shared';
-import { PopupController } from '../src/popup/index.ts';
+import type { DownloadTask, MediaItem, NativeStatus, PopupState, Quality } from '@viddock/shared';
+import { DashboardController } from '../src/dashboard/index.ts';
+import { PopupController, defaultSubtitleSelection, selectPreferredQuality } from '../src/popup/index.ts';
+import { computeReconnectDelay } from '../src/ui/formatters.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -188,6 +190,24 @@ describe('Popup Controller & Host Warning Tests', () => {
       'popup-root',
       'host-status-pill',
       'host-status-text',
+      'host-status-live',
+      'popup-loading',
+      'popup-error-banner',
+      'popup-error-text',
+      'btn-popup-retry',
+      'popup-reconnect-status',
+      'dashboard-loading',
+      'dashboard-error-banner',
+      'dashboard-error-text',
+      'btn-dashboard-retry',
+      'dashboard-reconnect-status',
+      'tasks-container',
+      'dashboard-empty-state',
+      'tab-all',
+      'tab-active',
+      'tab-queued',
+      'tab-completed',
+      'tab-failed',
       'ffmpeg-warning-banner',
       'link-setup-ffmpeg',
       'btn-open-dashboard',
@@ -209,7 +229,16 @@ describe('Popup Controller & Host Warning Tests', () => {
 
     for (const id of ids) {
       const el = createMockElement(id);
-      if (id === 'btn-download-all' || id === 'ffmpeg-warning-banner' || id === 'empty-state') {
+      if (
+        id === 'btn-download-all' ||
+        id === 'ffmpeg-warning-banner' ||
+        id === 'empty-state' ||
+        id === 'dashboard-empty-state' ||
+        id === 'popup-error-banner' ||
+        id === 'popup-reconnect-status' ||
+        id === 'dashboard-error-banner' ||
+        id === 'dashboard-reconnect-status'
+      ) {
         el.classList.add('hidden');
       }
       if (id === 'onboarding-modal') {
@@ -219,6 +248,11 @@ describe('Popup Controller & Host Warning Tests', () => {
       }
       elements.set(id, el);
     }
+
+    for (const filter of ['all', 'active', 'queued', 'completed', 'failed']) {
+      elements.get(`tab-${filter}`)?.setAttribute('data-filter', filter);
+    }
+    elements.get('tasks-container')?.setAttribute('role', 'tabpanel');
 
     const mockDocument = {
       getElementById: (id: string) => elements.get(id) || null,
@@ -255,6 +289,7 @@ describe('Popup Controller & Host Warning Tests', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -278,6 +313,8 @@ describe('Popup Controller & Host Warning Tests', () => {
     expect(label.textContent).toBe('FFmpeg Missing');
     expect(warningBanner.classList.contains('hidden')).toBe(false);
     expect(pill.title).toContain('FFmpeg is not installed');
+    expect(pill.getAttribute('aria-label')).toContain('FFmpeg missing');
+    expect(elements.get('host-status-live')!.textContent).toContain('FFmpeg missing');
   });
 
   it('renders Host version connected pill and hides warning banner when FFmpeg is present', () => {
@@ -297,8 +334,35 @@ describe('Popup Controller & Host Warning Tests', () => {
     const warningBanner = elements.get('ffmpeg-warning-banner')!;
 
     expect(pill.classList.contains('status-connected')).toBe(true);
-    expect(label.textContent).toBe('Host v1.0.0');
+    expect(label.textContent).toBe('Connected');
     expect(warningBanner.classList.contains('hidden')).toBe(true);
+    expect(pill.getAttribute('aria-label')).toContain('Connected (v1.0.0)');
+    expect(elements.get('host-status-live')!.textContent).toContain('Connected');
+  });
+
+  it('updates the host pill accessible name and live announcement when the state changes', () => {
+    const controller = new PopupController();
+    controller.renderHostStatus({
+      connected: false,
+      error: 'Host process not running',
+    });
+
+    const pill = elements.get('host-status-pill')!;
+    const label = elements.get('host-status-text')!;
+    const live = elements.get('host-status-live')!;
+    expect(label.textContent).toBe('Offline');
+    expect(pill.getAttribute('aria-label')).toContain('Offline');
+    expect(live.textContent).toContain('Offline');
+
+    controller.renderHostStatus({
+      connected: true,
+      version: '2.0.0',
+      ffmpeg: '/usr/local/bin/ffmpeg',
+      ffprobe: '/usr/local/bin/ffprobe',
+    });
+    expect(label.textContent).toBe('Connected');
+    expect(pill.getAttribute('aria-label')).toContain('Connected (v2.0.0)');
+    expect(live.textContent).toContain('Connected, version 2.0.0');
   });
 
   it('verifies apps/extension/src/popup/index.html includes required warning banner and setup link', () => {
@@ -308,6 +372,320 @@ describe('Popup Controller & Host Warning Tests', () => {
     expect(htmlContent).toContain('id="ffmpeg-warning-banner"');
     expect(htmlContent).toContain('id="link-setup-ffmpeg"');
     expect(htmlContent).toContain('FFmpeg not found');
+  });
+
+  it('shows a loading state then an accessible error banner with Retry when getState fails', async () => {
+    const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+    expect(htmlContent).toMatch(/id="popup-error-banner"[^>]*role="alert"/);
+    expect(htmlContent).toMatch(/id="popup-loading"[^>]*role="status"/);
+
+    const controller = new PopupController();
+    const loading = elements.get('popup-loading')!;
+    const errorBanner = elements.get('popup-error-banner')!;
+    const errorText = elements.get('popup-error-text')!;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+    sendSpy.mockRejectedValueOnce(new Error('Background unavailable'));
+
+    await (controller as unknown as { refreshState: () => Promise<void> })['refreshState']();
+
+    expect(loading.classList.contains('hidden')).toBe(true);
+    expect(errorBanner.classList.contains('hidden')).toBe(false);
+    expect(errorText.textContent).toContain('Background unavailable');
+
+    sendSpy.mockResolvedValueOnce({
+      ok: true,
+      data: {
+        tabId: 1,
+        tabTitle: 'Test',
+        tabUrl: 'https://example.com',
+        items: [],
+        tasks: [],
+        settings: {},
+        native: { connected: false },
+        scanning: false,
+      },
+    } as never);
+    await (controller as unknown as { retryLoad: () => Promise<void> })['retryLoad']();
+
+    expect(loading.classList.contains('hidden')).toBe(true);
+    expect(errorBanner.classList.contains('hidden')).toBe(true);
+  });
+
+  it('shows and clears the Reconnecting status while the popup port is down', async () => {
+    vi.useFakeTimers();
+    const controller = new PopupController();
+    const reconnectStatus = elements.get('popup-reconnect-status')!;
+    const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+
+    (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+    const port = connectSpy.mock.results[0]!.value as unknown as { simulateDisconnect: () => void };
+    port.simulateDisconnect();
+    expect(reconnectStatus.classList.contains('hidden')).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+    const reconnectedPort = connectSpy.mock.results[1]!.value as unknown as {
+      simulateReceive: (msg: unknown) => void;
+    };
+    reconnectedPort.simulateReceive({ type: 'snapshot', tasks: [] });
+    expect(reconnectStatus.classList.contains('hidden')).toBe(true);
+    controller.dispose();
+  });
+
+  it('polls nativeStatus while open and updates the pill and live region after a host disconnect', async () => {
+    vi.useFakeTimers();
+    const controller = new PopupController();
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      tabId: 1,
+      items: [],
+      tasks: [],
+      native: {
+        connected: true,
+        version: '1.0.0',
+        ffmpeg: '/opt/homebrew/bin/ffmpeg',
+        ffprobe: '/opt/homebrew/bin/ffprobe',
+      },
+    };
+
+    const statusSequence: NativeStatus[] = [
+      {
+        connected: true,
+        version: '1.0.0',
+        ffmpeg: '/opt/homebrew/bin/ffmpeg',
+        ffprobe: '/opt/homebrew/bin/ffprobe',
+      },
+      { connected: false, error: 'Host process exited' },
+    ];
+    let statusCalls = 0;
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      if ((msg as { type?: string }).type === 'nativeStatus') {
+        const data = statusSequence[Math.min(statusCalls, statusSequence.length - 1)]!;
+        statusCalls += 1;
+        return { ok: true, data } as never;
+      }
+      return { ok: true } as never;
+    });
+
+    const pill = elements.get('host-status-pill')!;
+    const label = elements.get('host-status-text')!;
+    const live = elements.get('host-status-live')!;
+
+    (controller as unknown as { startNativeStatusPolling: () => void })['startNativeStatusPolling']();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(label.textContent).toBe('Connected');
+    expect(pill.classList.contains('status-connected')).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(label.textContent).toBe('Offline');
+    expect(pill.classList.contains('status-disconnected')).toBe(true);
+    expect(live.textContent).toContain('Offline');
+
+    controller.dispose();
+    const callsAtDispose = statusCalls;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(statusCalls).toBe(callsAtDispose);
+  });
+
+  it('shows and clears the dashboard getState error banner with Retry', async () => {
+    const dashboard = new DashboardController();
+    const errorBanner = elements.get('dashboard-error-banner')!;
+    const errorText = elements.get('dashboard-error-text')!;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockRejectedValueOnce(new Error('Service offline'));
+
+    await (dashboard as unknown as { refreshTasks: () => Promise<void> })['refreshTasks']();
+    expect(errorBanner.classList.contains('hidden')).toBe(false);
+    expect(errorText.textContent).toContain('Service offline');
+
+    sendSpy.mockResolvedValueOnce({ ok: true, data: { tasks: [] } } as never);
+    await (dashboard as unknown as { retryLoad: () => Promise<void> })['retryLoad']();
+    expect(errorBanner.classList.contains('hidden')).toBe(true);
+    dashboard.dispose();
+  });
+
+  it('implements the dashboard ARIA tab pattern with roving tabindex', () => {
+    const htmlPath = path.resolve(__dirname, '../src/dashboard/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+    expect(htmlContent).toContain('role="tablist"');
+    expect(htmlContent).toContain('aria-controls="tasks-container"');
+    expect(htmlContent).toMatch(/id="tasks-container"[^>]*role="tabpanel"/);
+
+    const dashboard = new DashboardController();
+    const tabs = ['all', 'active', 'queued', 'completed', 'failed'].map((filter) =>
+      elements.get(`tab-${filter}`)!,
+    ) as unknown as HTMLButtonElement[];
+
+    (
+      dashboard as unknown as {
+        setFilter: (filter: string, tabs: HTMLButtonElement[]) => void;
+      }
+    )['setFilter']('failed', tabs);
+
+    expect(tabs[0]!.getAttribute('aria-selected')).toBe('false');
+    expect(tabs[4]!.getAttribute('aria-selected')).toBe('true');
+    expect((tabs[0] as unknown as { tabIndex: number }).tabIndex).toBe(-1);
+    expect((tabs[4] as unknown as { tabIndex: number }).tabIndex).toBe(0);
+    expect(elements.get('tasks-container')!.getAttribute('aria-labelledby')).toBe('tab-failed');
+  });
+
+  it('hides Pause for active live tasks and keeps only Stop & Save and Cancel', () => {
+    const dashboard = new DashboardController();
+    const liveTask: DownloadTask = {
+      id: 'task-live-actions',
+      title: 'Live Campus Broadcast',
+      state: 'downloading',
+      engine: 'native',
+      kind: 'hls',
+      sourceUrl: 'https://example.edu/live/master.m3u8',
+      pageUrl: 'https://example.edu/live',
+      isLive: true,
+      progress: {
+        bytesDownloaded: 1024,
+        bytesPerSec: 512,
+        segmentsDone: 1,
+        segmentsTotal: 0,
+        percent: 10,
+        elapsedMs: 2000,
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const liveCard = (dashboard as unknown as { createTaskCard: (task: DownloadTask) => MockElement })[
+      'createTaskCard'
+    ](liveTask);
+    const liveLabels = liveCard.querySelectorAll('button').map((button) => button.textContent);
+    expect(liveLabels).toContain('Stop & Save');
+    expect(liveLabels).toContain('Cancel');
+    expect(liveLabels).not.toContain('Pause');
+
+    const downloadCard = (dashboard as unknown as { createTaskCard: (task: DownloadTask) => MockElement })[
+      'createTaskCard'
+    ]({ ...liveTask, id: 'task-download-actions', isLive: false });
+    const downloadLabels = downloadCard.querySelectorAll('button').map((button) => button.textContent);
+    expect(downloadLabels).toContain('Pause');
+    expect(downloadLabels).toContain('Cancel');
+    expect(downloadLabels).not.toContain('Stop & Save');
+  });
+
+  it('labels per-card quality and subtitle selects with the media title', () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'labelled-card',
+      url: 'https://example.com/video.m3u8',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Accessible Media Title',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', ref: 'https://example.com/720.m3u8', height: 720 }],
+      audioTracks: [],
+      subtitles: [{ id: 'en', label: 'English', language: 'en', url: 'https://example.com/en.vtt', format: 'vtt' }],
+      detectedAt: Date.now(),
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      item,
+    );
+
+    expect(card.querySelector('select.select-apple')?.getAttribute('aria-label')).toBe(
+      'Select quality for Accessible Media Title',
+    );
+    expect(card.querySelector('select.subtitle-select')?.getAttribute('aria-label')).toBe(
+      'Subtitles for Accessible Media Title',
+    );
+  });
+
+  it('sends subtitleIds for a Mediasite presentation group from the chosen subtitle', async () => {
+    const controller = new PopupController();
+    const groupId = 'group_subtitles';
+    const primary: MediaItem = {
+      id: 'group_primary',
+      url: 'https://example.com/primary.m3u8',
+      pageUrl: 'https://example.com/mediasite',
+      tabId: 1,
+      title: 'Group Lecture - Primary video',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', ref: 'https://example.com/720.m3u8', height: 720 }],
+      audioTracks: [],
+      subtitles: [
+        { id: 'en', label: 'English', language: 'en', url: 'https://example.com/en.vtt', format: 'vtt' },
+        { id: 'es', label: 'Spanish', language: 'es', url: 'https://example.com/es.vtt', format: 'vtt' },
+      ],
+      detectedAt: Date.now(),
+    };
+    const secondary: MediaItem = { ...primary, id: 'group_secondary', title: 'Group Lecture - Slides' };
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [primary, secondary],
+      tasks: [],
+      settings: { subtitleMode: 'separate', preferredQuality: 'best' } as PopupState['settings'],
+    };
+
+    const card = (
+      controller as unknown as {
+        createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+      }
+    )['createMediasitePresentationCard'](groupId, [primary, secondary]);
+
+    const subSelect = card.querySelector('select.subtitle-select')!;
+    expect(subSelect.getAttribute('aria-label')).toBe('Subtitles for Group Lecture');
+    subSelect.value = 'es';
+    subSelect.dispatchEvent({ type: 'change' });
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+    const btn = card.querySelector('button.btn-primary')!;
+    btn.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'startDownload',
+        params: expect.objectContaining({
+          itemId: 'group_primary',
+          selectedSubtitles: 'es',
+          subtitleIds: ['es'],
+        }),
+      });
+    });
+  });
+
+  it('escapes item ids before interpolating them into CSS selectors', async () => {
+    const escapeSpy = vi.fn((value: string) => value.replace(/["\\]/g, '\\$&'));
+    const globalWithCss = globalThis as unknown as { CSS?: { escape: (value: string) => string } };
+    const previousCss = globalWithCss.CSS;
+    globalWithCss.CSS = { escape: escapeSpy };
+    try {
+      const controller = new PopupController();
+      const item: MediaItem = {
+        id: 'item-"quoted"',
+        url: 'https://example.com/video.mp4',
+        pageUrl: 'https://example.com',
+        tabId: 1,
+        title: 'Quoted Id',
+        kind: 'direct',
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: Date.now(),
+      };
+      (controller as unknown as { state: Partial<PopupState> }).state = { items: [item], tasks: [] };
+
+      await (controller as unknown as { downloadMediaItem: (item: MediaItem) => Promise<void> })['downloadMediaItem'](
+        item,
+      );
+
+      expect(escapeSpy).toHaveBeenCalledWith(item.id);
+    } finally {
+      globalWithCss.CSS = previousCss;
+    }
   });
 
   it('shows #btn-download-all when 2+ media streams are present and queues downloads on click', async () => {
@@ -401,7 +779,7 @@ describe('Popup Controller & Host Warning Tests', () => {
     });
   });
 
-  it('includes Audio Only (M4A) option in quality selector for video streams', () => {
+  it('does not offer Audio Only for a video-only direct file without separate audio tracks', () => {
     const controller = new PopupController();
     const videoItem: MediaItem = {
       id: 'video-stream',
@@ -414,8 +792,8 @@ describe('Popup Controller & Host Warning Tests', () => {
       hasVideo: true,
       hasAudio: true,
       qualities: [
-        { id: '1080p', label: '1080p', ref: 'https://example.com/1080p.mp4' },
-        { id: '720p', label: '720p', ref: 'https://example.com/720p.mp4' },
+        { id: '1080p', label: '1080p', ref: 'https://example.com/1080p.mp4', height: 1080 },
+        { id: '720p', label: '720p', ref: 'https://example.com/720p.mp4', height: 720 },
       ],
       audioTracks: [],
       subtitles: [],
@@ -432,8 +810,313 @@ describe('Popup Controller & Host Warning Tests', () => {
     const options = select!.querySelectorAll('option');
     const audioOnlyOpt = options.find((opt) => opt.value === 'audio-only');
 
+    expect(audioOnlyOpt).toBeUndefined();
+  });
+
+  it('offers Audio Only when a video item exposes separate audio tracks', () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'video-with-audio-track',
+      url: 'https://example.com/master.m3u8',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Video With Separate Audio',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://example.com/1080.m3u8', height: 1080 }],
+      audioTracks: [{ id: 'a1', label: 'English', ref: 'https://example.com/audio.m3u8' }],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      item,
+    );
+    const select = card.querySelector('select.select-apple');
+    const audioOnlyOpt = select!.querySelectorAll('option').find((opt) => opt.value === 'audio-only');
+
     expect(audioOnlyOpt).toBeDefined();
     expect(audioOnlyOpt?.textContent).toBe('Audio Only (M4A)');
+  });
+
+  it('sends the audio-only selection through qualityId, selectedQuality, and audioOnly', async () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'audio-download-item',
+      url: 'https://example.com/master.m3u8',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Lecture With Audio Rendition',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://example.com/1080.m3u8', height: 1080 }],
+      audioTracks: [{ id: 'a1', label: 'English', ref: 'https://example.com/audio.m3u8' }],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [item],
+      tasks: [],
+      settings: {
+        preferredQuality: 'best',
+        subtitleMode: 'separate',
+        dualStreamLayout: 'side-by-side',
+      } as PopupState['settings'],
+    };
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      item,
+    );
+    const select = card.querySelector('select.select-apple')!;
+    select.value = 'audio-only';
+    select.dispatchEvent({ type: 'change' });
+
+    const btn = card.querySelector('button.btn-primary')!;
+    btn.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'startDownload',
+        params: expect.objectContaining({
+          itemId: 'audio-download-item',
+          qualityId: 'audio-only',
+          selectedQuality: 'audio-only',
+          audioOnly: true,
+        }),
+      });
+    });
+  });
+
+  it('offers Audio Only for an item that has no video stream', () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'audio-only-item',
+      url: 'https://example.com/podcast.mp3',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Podcast Audio',
+      kind: 'direct',
+      source: 'network',
+      hasVideo: false,
+      hasAudio: true,
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      item,
+    );
+    const select = card.querySelector('select.select-apple');
+    const audioOnlyOpt = select!.querySelectorAll('option').find((opt) => opt.value === 'audio-only');
+
+    expect(audioOnlyOpt).toBeDefined();
+  });
+
+  it('selects the preferred quality with exact, closest-lower, and best-available fallbacks', () => {
+    const qualities: Quality[] = [
+      { id: 'q1080', label: '1080p', height: 1080, ref: 'a' },
+      { id: 'q720', label: '720p', height: 720, ref: 'b' },
+      { id: 'q480', label: '480p', height: 480, ref: 'c' },
+      { id: 'q360', label: '360p', height: 360, ref: 'd' },
+    ];
+
+    expect(selectPreferredQuality(qualities, 'best')?.id).toBe('q1080');
+    expect(selectPreferredQuality(qualities, 720)?.id).toBe('q720');
+    expect(selectPreferredQuality(qualities, 600)?.id).toBe('q480');
+    expect(selectPreferredQuality(qualities, 360)?.id).toBe('q360');
+    expect(selectPreferredQuality(qualities, 240)?.id).toBe('q1080');
+    expect(selectPreferredQuality([], 720)).toBeUndefined();
+    expect(selectPreferredQuality([{ id: 'only', label: 'Default', ref: 'x' }], 1080)?.id).toBe('only');
+  });
+
+  it('defaults the subtitle selector from settings and keeps per-item choices across re-renders', () => {
+    expect(defaultSubtitleSelection('none')).toBe('none');
+    expect(defaultSubtitleSelection('separate')).toBe('all');
+    expect(defaultSubtitleSelection('embed')).toBe('all');
+    expect(defaultSubtitleSelection(undefined)).toBe('all');
+
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'subtitle-item',
+      url: 'https://example.com/video.m3u8',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Subtitled Video',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', ref: 'https://example.com/720.m3u8', height: 720 }],
+      audioTracks: [],
+      subtitles: [{ id: 'en', label: 'English', language: 'en', url: 'https://example.com/en.vtt', format: 'vtt' }],
+      detectedAt: Date.now(),
+    };
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [item],
+      tasks: [],
+      settings: { subtitleMode: 'none', preferredQuality: 720 } as PopupState['settings'],
+    };
+
+    const firstCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](item);
+    const firstSelect = firstCard.querySelector('select.subtitle-select')!;
+    expect(firstSelect.querySelectorAll('option').find((opt) => opt.selected)?.value).toBe('none');
+
+    firstSelect.value = 'en';
+    firstSelect.dispatchEvent({ type: 'change' });
+
+    const secondCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](item);
+    const secondSelect = secondCard.querySelector('select.subtitle-select')!;
+    expect(secondSelect.querySelectorAll('option').find((opt) => opt.selected)?.value).toBe('en');
+  });
+
+  it('applies preferredQuality to the initial quality selector value', () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'quality-item',
+      url: 'https://example.com/video.m3u8',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Quality Video',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', ref: 'a', height: 1080 },
+        { id: 'q720', label: '720p', ref: 'b', height: 720 },
+        { id: 'q480', label: '480p', ref: 'c', height: 480 },
+      ],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [item],
+      tasks: [],
+      settings: { preferredQuality: 720 } as PopupState['settings'],
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      item,
+    );
+    const select = card.querySelector('select.select-apple')!;
+    expect(select.querySelectorAll('option').find((opt) => opt.selected)?.value).toBe('q720');
+  });
+
+  it('computes capped exponential reconnect backoff', () => {
+    expect(computeReconnectDelay(0)).toBe(500);
+    expect(computeReconnectDelay(1)).toBe(1000);
+    expect(computeReconnectDelay(2)).toBe(2000);
+    expect(computeReconnectDelay(4)).toBe(5000);
+    expect(computeReconnectDelay(99)).toBe(5000);
+    expect(computeReconnectDelay(-3)).toBe(500);
+  });
+
+  it('reconnects the popup port with exponential backoff and refreshes getState, without duplicate ports', async () => {
+    vi.useFakeTimers();
+    const controller = new PopupController();
+    const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+
+    (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+    (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+
+    const firstPort = connectSpy.mock.results[0]!.value as unknown as { simulateDisconnect: () => void };
+    firstPort.simulateDisconnect();
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'getState' });
+
+    const secondPort = connectSpy.mock.results[1]!.value as unknown as { simulateDisconnect: () => void };
+    secondPort.simulateDisconnect();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectSpy).toHaveBeenCalledTimes(3);
+
+    controller.dispose();
+  });
+
+  it('clears pending popup reconnect timers on dispose', async () => {
+    vi.useFakeTimers();
+    const controller = new PopupController();
+    const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+
+    (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+    const port = connectSpy.mock.results[0]!.value as unknown as { simulateDisconnect: () => void };
+    port.simulateDisconnect();
+    controller.dispose();
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('dashboard reconnects after disconnect, polls while active, and stops polling when healthy and idle', async () => {
+    vi.useFakeTimers();
+    const activeTask: DownloadTask = {
+      id: 'task-active',
+      title: 'Active Download',
+      state: 'downloading',
+      engine: 'native',
+      kind: 'hls',
+      sourceUrl: 'https://example.com/master.m3u8',
+      pageUrl: 'https://example.com',
+      progress: {
+        bytesDownloaded: 1024,
+        bytesPerSec: 512,
+        segmentsDone: 1,
+        segmentsTotal: 10,
+        percent: 10,
+        elapsedMs: 2000,
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { tasks: [activeTask] } } as never);
+    const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+    const dashboard = new DashboardController();
+
+    (dashboard as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+    (dashboard as unknown as { syncPolling: () => void })['syncPolling']();
+    const port = connectSpy.mock.results[0]!.value as unknown as { simulateDisconnect: () => void };
+
+    port.simulateDisconnect();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'getState' });
+
+    // With an active task the dashboard continues polling even when the port
+    // is healthy, so progress still updates if a port message is missed.
+    const beforePoll = sendSpy.mock.calls.filter((call) => (call[0] as { type?: string })?.type === 'getState').length;
+    await vi.advanceTimersByTimeAsync(1500);
+    const afterPoll = sendSpy.mock.calls.filter((call) => (call[0] as { type?: string })?.type === 'getState').length;
+    expect(afterPoll).toBeGreaterThan(beforePoll);
+
+    (dashboard as unknown as { tasks: DownloadTask[] }).tasks = [];
+    (dashboard as unknown as { syncPolling: () => void })['syncPolling']();
+    const beforeIdle = sendSpy.mock.calls.filter((call) => (call[0] as { type?: string })?.type === 'getState').length;
+    await vi.advanceTimersByTimeAsync(3000);
+    const afterIdle = sendSpy.mock.calls.filter((call) => (call[0] as { type?: string })?.type === 'getState').length;
+    expect(afterIdle).toBe(beforeIdle);
+
+    dashboard.dispose();
   });
 
   it('verifies #onboarding-modal has role="dialog" and aria-modal="true", and Escape dismisses it', async () => {

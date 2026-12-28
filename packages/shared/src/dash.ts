@@ -16,6 +16,10 @@ export interface DashRepresentation {
   segments: { url: string; duration: number; range?: string }[];
   /** True when the representation is one whole file (BaseURL only / SegmentBase). */
   singleFile?: string;
+  /** First SegmentTimeline time (seconds) normalized from @t. Only set when a timeline exists. */
+  timelineStartSec?: number;
+  /** Total media duration (seconds) described by this representation's segments. */
+  timelineDurationSec?: number;
 }
 
 export interface DashAdaptation {
@@ -27,15 +31,71 @@ export interface DashAdaptation {
   representations: DashRepresentation[];
 }
 
+export interface DashPeriod {
+  /** Presentation start of this period in seconds (from @start or accumulated durations). */
+  startSec: number;
+  /** Duration of this period in seconds (0 when it cannot be determined). */
+  durationSec: number;
+  adaptations: DashAdaptation[];
+}
+
 export interface DashManifest {
   isLive: boolean;
   durationSec: number;
-  periods: { adaptations: DashAdaptation[] }[];
+  periods: DashPeriod[];
   drm?: string;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Node = any;
+
+/**
+ * Hard limits for manifest expansion. DASH SegmentTimeline/SegmentTemplate values are fully
+ * attacker-controlled: a zero or tiny @d, an unbounded @r, or a huge period duration could
+ * otherwise expand into an infinite loop or unbounded memory use. These bounds are deliberately
+ * generous for real-world VOD manifests while keeping parsing time/memory predictable.
+ */
+export const DASH_LIMITS = Object.freeze({
+  maxPeriods: 64,
+  maxAdaptationsPerPeriod: 32,
+  maxRepresentationsPerAdaptation: 32,
+  maxSegmentsPerRepresentation: 100_000,
+  maxTotalSegments: 100_000,
+  maxRepeat: 10_000,
+  maxTemplatePadding: 32,
+});
+
+interface DashBudget {
+  totalSegments: number;
+}
+
+function rejectManifest(reason: string): never {
+  throw new Error(`DASH manifest rejected: ${reason}`);
+}
+
+function parseTimescale(raw: unknown, context: string): number {
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    rejectManifest(`${context} @timescale must be a positive finite number (got ${String(raw)})`);
+  }
+  return value;
+}
+
+function pushSegment(
+  out: DashRepresentation,
+  budget: DashBudget,
+  segment: DashRepresentation['segments'][number],
+): void {
+  if (out.segments.length >= DASH_LIMITS.maxSegmentsPerRepresentation) {
+    rejectManifest(`representation "${out.id}" exceeds ${DASH_LIMITS.maxSegmentsPerRepresentation} segments`);
+  }
+  if (budget.totalSegments >= DASH_LIMITS.maxTotalSegments) {
+    rejectManifest(`manifest exceeds ${DASH_LIMITS.maxTotalSegments} total segments`);
+  }
+  out.segments.push(segment);
+  budget.totalSegments += 1;
+}
 
 const ARRAY_TAGS = new Set([
   'Period',
@@ -92,7 +152,10 @@ export function parseByteRange(range: unknown): string | undefined {
   return m ? `${m[1]}-${m[2]}` : undefined;
 }
 
-export function formatTemplate(tpl: string, vars: { id: string; bandwidth: number; number?: number; time?: number }): string {
+export function formatTemplate(
+  tpl: string,
+  vars: { id: string; bandwidth: number; number?: number; time?: number },
+): string {
   return tpl.replace(
     /\$(RepresentationID|Bandwidth|Number|Time)(?:%0?(\d+)?[du])?\$|\$\$/g,
     (m, name: string, width?: string) => {
@@ -111,7 +174,10 @@ export function formatTemplate(tpl: string, vars: { id: string; bandwidth: numbe
         default:
           val = String(vars.time ?? 0);
       }
-      const pad = Number(width ?? 1);
+      const pad = width === undefined ? 1 : Number(width);
+      if (!Number.isFinite(pad) || pad < 1 || pad > DASH_LIMITS.maxTemplatePadding) {
+        rejectManifest(`template padding width ${String(width)} exceeds ${DASH_LIMITS.maxTemplatePadding} characters`);
+      }
       return name === 'RepresentationID' && !width ? val : val.padStart(pad, '0');
     },
   );
@@ -130,6 +196,7 @@ function buildRepresentation(
   periodBase: string,
   mpdDuration: number,
   periodDuration: number,
+  budget: DashBudget,
 ): DashRepresentation {
   const id = String(rep['@_id'] ?? '');
   const bandwidth = Number(rep['@_bandwidth'] ?? 0);
@@ -154,7 +221,7 @@ function buildRepresentation(
   if (baseInitRange) out.initRange = baseInitRange;
 
   if (tpl) {
-    const timescale = Number(tpl['@_timescale'] ?? 1) || 1;
+    const timescale = parseTimescale(tpl['@_timescale'], `Representation ${id} SegmentTemplate`);
     const initTpl: string | undefined = tpl['@_initialization'] ?? tpl.Initialization?.['@_sourceURL'];
     if (initTpl) out.init = resolveUrl(formatTemplate(initTpl, { id, bandwidth }), repBase);
     if (!out.initRange) {
@@ -168,35 +235,91 @@ function buildRepresentation(
     if (timeline) {
       let time = 0;
       let number = startNumber;
+      let firstSegmentSec: number | undefined;
+      let timelineDurationSec = 0;
       for (const s of arr(timeline.S)) {
-        if (s['@_t'] !== undefined) time = Number(s['@_t']);
+        if (s['@_t'] !== undefined) {
+          time = Number(s['@_t']);
+          if (!Number.isFinite(time)) {
+            rejectManifest(`Representation ${id} SegmentTimeline @t must be a finite number (got ${String(s['@_t'])})`);
+          }
+        }
         const d = Number(s['@_d']);
-        const repeat = Number(s['@_r'] ?? 0);
-        const count = repeat < 0 ? Math.max(0, Math.ceil((periodDuration * timescale - time) / d)) : repeat + 1;
+        if (!Number.isFinite(d) || d <= 0) {
+          rejectManifest(
+            `Representation ${id} SegmentTimeline @d must be a positive finite number (got ${String(s['@_d'])})`,
+          );
+        }
+        const rawRepeat = Number(s['@_r'] ?? 0);
+        if (!Number.isFinite(rawRepeat) || !Number.isInteger(rawRepeat)) {
+          rejectManifest(`Representation ${id} SegmentTimeline @r must be a finite integer (got ${String(s['@_r'])})`);
+        }
+        if (rawRepeat > DASH_LIMITS.maxRepeat) {
+          rejectManifest(
+            `Representation ${id} SegmentTimeline @r=${rawRepeat} exceeds the ${DASH_LIMITS.maxRepeat} repeat limit`,
+          );
+        }
+        let count: number;
+        if (rawRepeat < 0) {
+          if (!Number.isFinite(periodDuration) || periodDuration <= 0) {
+            rejectManifest(`Representation ${id} SegmentTimeline @r<0 requires a determinable period duration`);
+          }
+          count = Math.ceil((periodDuration * timescale - time) / d);
+          if (!Number.isFinite(count)) {
+            rejectManifest(`Representation ${id} SegmentTimeline expands to a non-finite segment count`);
+          }
+          count = Math.max(0, count);
+        } else {
+          count = rawRepeat + 1;
+        }
+        if (count > DASH_LIMITS.maxSegmentsPerRepresentation) {
+          rejectManifest(
+            `Representation ${id} SegmentTimeline would expand to ${count} segments ` +
+              `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
+          );
+        }
         for (let k = 0; k < count; k++) {
-          out.segments.push({
+          if (firstSegmentSec === undefined) firstSegmentSec = time / timescale;
+          pushSegment(out, budget, {
             url: resolveUrl(formatTemplate(media, { id, bandwidth, number, time }), repBase),
             duration: d / timescale,
           });
+          timelineDurationSec += d / timescale;
           time += d;
           number += 1;
         }
       }
+      if (firstSegmentSec !== undefined) {
+        out.timelineStartSec = firstSegmentSec;
+        out.timelineDurationSec = timelineDurationSec;
+      }
     } else {
       const dur = Number(tpl['@_duration'] ?? 0);
-      if (!dur) throw new Error(`Representation ${id}: SegmentTemplate has neither timeline nor duration`);
+      if (!Number.isFinite(dur) || dur <= 0) {
+        rejectManifest(
+          `Representation ${id} SegmentTemplate has neither a timeline nor a positive finite @duration ` +
+            `(got ${String(tpl['@_duration'])})`,
+        );
+      }
       const segDur = dur / timescale;
       const total = periodDuration || mpdDuration;
       const count = Math.max(1, Math.ceil(total / segDur));
+      if (!Number.isFinite(count) || count > DASH_LIMITS.maxSegmentsPerRepresentation) {
+        rejectManifest(
+          `Representation ${id} SegmentTemplate @duration would expand to ${String(count)} segments ` +
+            `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
+        );
+      }
+      out.timelineDurationSec = count * segDur;
       for (let k = 0; k < count; k++) {
-        out.segments.push({
+        pushSegment(out, budget, {
           url: resolveUrl(formatTemplate(media, { id, bandwidth, number: startNumber + k, time: k * dur }), repBase),
           duration: segDur,
         });
       }
     }
   } else if (list) {
-    const timescale = Number(list['@_timescale'] ?? 1) || 1;
+    const timescale = parseTimescale(list['@_timescale'], `Representation ${id} SegmentList`);
     const dur = Number(list['@_duration'] ?? 0) / timescale;
     const init = list.Initialization?.['@_sourceURL'];
     if (init) out.init = resolveUrl(init, repBase);
@@ -204,13 +327,21 @@ function buildRepresentation(
       const initRange = parseByteRange(tpl?.Initialization?.['@_range'] ?? list?.Initialization?.['@_range']);
       if (initRange) out.initRange = initRange;
     }
-    for (const su of arr(list.SegmentURL)) {
-      out.segments.push({
+    const segmentUrls = arr(list.SegmentURL);
+    if (segmentUrls.length > DASH_LIMITS.maxSegmentsPerRepresentation) {
+      rejectManifest(
+        `Representation ${id} SegmentList has ${segmentUrls.length} segments ` +
+          `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
+      );
+    }
+    for (const su of segmentUrls) {
+      pushSegment(out, budget, {
         url: resolveUrl(su['@_media'], repBase),
         duration: dur,
         range: su['@_mediaRange'],
       });
     }
+    out.timelineDurationSec = out.segments.reduce((sum, s) => sum + s.duration, 0);
   } else if (segBase || arr(rep.BaseURL).length > 0) {
     out.singleFile = repBase;
   } else {
@@ -254,8 +385,13 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
   const mpdBase = baseOf(mpd, mpdUrl);
   let drm: string | undefined;
   const periods: DashManifest['periods'] = [];
+  const budget: DashBudget = { totalSegments: 0 };
+  let cursorSec = 0;
 
   const periodNodes = arr(mpd.Period);
+  if (periodNodes.length > DASH_LIMITS.maxPeriods) {
+    rejectManifest(`too many periods (${periodNodes.length} > ${DASH_LIMITS.maxPeriods})`);
+  }
   periodNodes.forEach((period: Node, i: number) => {
     let periodDuration = parseIsoDuration(period['@_duration']);
     if (!periodDuration) {
@@ -271,14 +407,30 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
         periodDuration = 0;
       }
     }
+    const periodStart = period['@_start'] !== undefined ? parseIsoDuration(period['@_start']) : cursorSec;
+    cursorSec = periodStart + periodDuration;
     const periodBase = baseOf(period, mpdBase);
     const adaptations: DashAdaptation[] = [];
-    for (const set of arr(period.AdaptationSet)) {
+    const adaptationNodes = arr(period.AdaptationSet);
+    if (adaptationNodes.length > DASH_LIMITS.maxAdaptationsPerPeriod) {
+      rejectManifest(
+        `period ${i + 1} has too many adaptation sets ` +
+          `(${adaptationNodes.length} > ${DASH_LIMITS.maxAdaptationsPerPeriod})`,
+      );
+    }
+    for (const set of adaptationNodes) {
       // Any ContentProtection element means the media is encrypted (CENC/DRM): unsupported.
       if (arr(set.ContentProtection).length > 0 || arr(arr(set.Representation)[0]?.ContentProtection).length > 0) {
         drm = 'Manifest declares ContentProtection (encrypted/DRM media)';
       }
-      const mimeType = set['@_mimeType'] ?? arr(set.Representation)[0]?.['@_mimeType'];
+      const representationNodes = arr(set.Representation);
+      if (representationNodes.length > DASH_LIMITS.maxRepresentationsPerAdaptation) {
+        rejectManifest(
+          `period ${i + 1} adaptation ${adaptations.length} has too many representations ` +
+            `(${representationNodes.length} > ${DASH_LIMITS.maxRepresentationsPerAdaptation})`,
+        );
+      }
+      const mimeType = set['@_mimeType'] ?? representationNodes[0]?.['@_mimeType'];
       const rawType: string = set['@_contentType'] ?? String(mimeType ?? '').split('/')[0] ?? '';
       const contentType: DashAdaptation['contentType'] =
         rawType === 'video' || rawType === 'audio'
@@ -287,9 +439,9 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
             ? 'text'
             : 'unknown';
       const reps: DashRepresentation[] = [];
-      for (const rep of arr(set.Representation)) {
+      for (const rep of representationNodes) {
         if (contentType === 'text') continue;
-        reps.push(buildRepresentation(rep, set, period, periodBase, mpdDuration, periodDuration));
+        reps.push(buildRepresentation(rep, set, period, periodBase, mpdDuration, periodDuration, budget));
       }
       adaptations.push({
         id: String(set['@_id'] ?? adaptations.length),
@@ -302,7 +454,7 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
         representations: reps,
       });
     }
-    periods.push({ adaptations });
+    periods.push({ startSec: periodStart, durationSec: periodDuration, adaptations });
   });
 
   const durationSec =

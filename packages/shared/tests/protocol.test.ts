@@ -65,6 +65,14 @@ describe('validateDownloadRequest', () => {
     );
   });
 
+  it('accepts a runId generation and rejects illegal characters', () => {
+    const validated = validateDownloadRequest({ ...baseRequest, runId: 'run-1234_abc' });
+    expect(validated.runId).toBe('run-1234_abc');
+    expect(() => validateDownloadRequest({ ...baseRequest, runId: 'bad run!' })).toThrow(
+      'Invalid request: runId has illegal characters',
+    );
+  });
+
   it('rejects empty tracks array', () => {
     expect(() => validateDownloadRequest({ ...baseRequest, tracks: [] })).toThrow(
       'Invalid request: tracks must have 1..8 entries',
@@ -152,6 +160,76 @@ describe('validateDownloadRequest', () => {
           options: { ...baseRequest.options, liveMode: 'invalid' as unknown as 'dvr' },
         }),
       ).toThrow('Invalid request: invalid liveMode');
+    });
+  });
+
+  describe('per-origin cookies and audioOnly intent', () => {
+    it('accepts a per-origin cookie map and preserves exact origins', () => {
+      const validated = validateDownloadRequest({
+        ...baseRequest,
+        headers: {
+          cookies: {
+            'https://media.example.com': 'session=abc',
+            'https://keys.example.com:8443': 'key=xyz',
+          },
+          referer: 'https://example.com/watch',
+        },
+      });
+      expect(validated.headers.cookies).toEqual({
+        'https://media.example.com': 'session=abc',
+        'https://keys.example.com:8443': 'key=xyz',
+      });
+      expect(validated.headers.cookie).toBeUndefined();
+    });
+
+    it('accepts the legacy single cookie for backward compatibility', () => {
+      const validated = validateDownloadRequest({
+        ...baseRequest,
+        headers: { cookie: 'legacy=1' },
+      });
+      expect(validated.headers.cookie).toBe('legacy=1');
+      expect(validated.headers.cookies).toBeUndefined();
+    });
+
+    it('rejects cookie keys that are not bare http(s) origins', () => {
+      for (const key of [
+        'https://media.example.com/path',
+        'https://media.example.com?token=1',
+        'ftp://media.example.com',
+        'not-a-url',
+        'https://user:pass@media.example.com',
+      ]) {
+        expect(() => validateDownloadRequest({ ...baseRequest, headers: { cookies: { [key]: 'a=1' } } })).toThrow(
+          'Invalid request:',
+        );
+      }
+    });
+
+    it('rejects unsafe cookie values', () => {
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          headers: { cookies: { 'https://media.example.com': 'a=1\r\nX-Injected: yes' } },
+        }),
+      ).toThrow('contains illegal characters');
+    });
+
+    it('validates audioOnly as an optional boolean on every track type', () => {
+      const validated = validateDownloadRequest({
+        ...baseRequest,
+        tracks: [
+          { type: 'hls', url: 'https://example.com/master.m3u8', audioOnly: true },
+          { type: 'dash', url: 'https://example.com/manifest.mpd', audioOnly: false },
+          { type: 'direct', url: 'https://example.com/video.mp4', audioOnly: true },
+        ],
+      });
+      expect(validated.tracks.map((t) => t.audioOnly)).toEqual([true, false, true]);
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          tracks: [{ type: 'dash', url: 'https://example.com/manifest.mpd', audioOnly: 'yes' }],
+        }),
+      ).toThrow('audioOnly must be a boolean');
     });
   });
 });

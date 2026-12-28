@@ -37,4 +37,14 @@ export default tseslint.config(
       },
     },
   },
+  {
+    files: ['scripts/test_*.mjs', 'tests/**/*.mjs', 'tests/**/*.js'],
+    languageOptions: {
+      globals: {
+        window: 'readonly',
+        document: 'readonly',
+        Event: 'readonly',
+      },
+    },
+  },
 );

@@ -8,6 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extSrc = path.join(root, 'apps', 'extension');
 const extDist = path.join(extSrc, 'dist');
 const rootDistExt = path.join(root, 'dist', 'extension');
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
 const isWatch = process.argv.includes('--watch');
 const isMinify = process.argv.includes('--minify');
@@ -43,6 +44,12 @@ function copyStaticAssets() {
   } else {
     throw new Error(`Fatal: manifest.json not found at ${manifestPath}`);
   }
+
+  // 3b. Single-source the version: package.json is authoritative for every build artifact.
+  const builtManifestPath = path.join(extDist, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(builtManifestPath, 'utf8'));
+  manifest.version = pkg.version;
+  fs.writeFileSync(builtManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   // 4. Copy HTML files
   for (const view of ['popup', 'dashboard', 'settings']) {
@@ -187,9 +194,26 @@ function mirrorToRootDist() {
   fs.cpSync(extDist, rootDistExt, { recursive: true });
 }
 
+function assertNoSourceMaps(distPath = extDist) {
+  const offenders = [];
+  const visit = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const absolute = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(absolute);
+      else if (entry.isFile() && entry.name.endsWith('.map')) offenders.push(path.relative(distPath, absolute));
+    }
+  };
+  visit(distPath);
+  if (offenders.length > 0) {
+    throw new Error(`Production build must not include source maps: ${offenders.join(', ')}`);
+  }
+}
+
 async function runBuild() {
   const startTime = Date.now();
-  console.log(`Building VidDock Chrome Extension (mode: ${isMinify ? 'production' : 'development'})...`);
+  console.log(
+    `Building VidDock Chrome Extension v${pkg.version} (mode: ${isMinify ? 'production' : 'development'})...`,
+  );
 
   await cleanDist();
   copyStaticAssets();
@@ -204,9 +228,13 @@ async function runBuild() {
   }
 
   validateUnpackedExtension();
+  if (isMinify) assertNoSourceMaps();
   mirrorToRootDist();
 
-  console.log(`Extension build complete in ${Date.now() - startTime}ms -> apps/extension/dist/ & dist/extension/`);
+  console.log(
+    `Extension build complete in ${Date.now() - startTime}ms -> apps/extension/dist/ & dist/extension/ ` +
+      `(v${pkg.version}, ${isMinify ? 'minified, no source maps' : 'dev build with source maps'})`,
+  );
 }
 
 async function runWatch() {

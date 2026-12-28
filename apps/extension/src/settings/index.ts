@@ -1,6 +1,78 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
 
+/** Parse a numeric form value, returning null when it is outside the allowed range. */
+export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) return null;
+  if (integer && !Number.isInteger(value)) return null;
+  if (value < min || value > max) return null;
+  return value;
+}
+
+export type CompanionPlatform = 'windows' | 'macos' | 'linux' | 'unknown';
+
+/** Normalise the native host's `platform` field (darwin/win32/linux/...). */
+export function normalizeHostPlatform(platform?: string): CompanionPlatform {
+  const value = (platform || '').toLowerCase();
+  if (!value) return 'unknown';
+  if (value.includes('darwin') || value.includes('mac')) return 'macos';
+  if (value.includes('win')) return 'windows';
+  if (value.includes('linux')) return 'linux';
+  return 'unknown';
+}
+
+/**
+ * Platform-appropriate companion installer command. Windows registers the host
+ * through scripts/install-host.mjs (README §3); macOS/Linux use the shell
+ * installer. Unknown defaults to the documented macOS/Linux command.
+ */
+export function companionInstallCommand(platform: CompanionPlatform, extensionId: string): string {
+  const id = extensionId || '<YOUR_EXTENSION_ID>';
+  if (platform === 'windows') return `node scripts/install-host.mjs --extension-id ${id}`;
+  return `./scripts/install-macos.sh ${id}`;
+}
+
+export function companionPlatformLabel(platform: CompanionPlatform): string {
+  switch (platform) {
+    case 'windows':
+      return 'Windows';
+    case 'macos':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    default:
+      return 'Unknown platform';
+  }
+}
+
+/** Best-effort platform detection when the host has not reported a platform yet. */
+export function detectClientPlatform(): CompanionPlatform {
+  if (typeof navigator === 'undefined') return 'unknown';
+  const probe =
+    `${navigator.userAgent || ''} ${(navigator as unknown as { platform?: string }).platform || ''}`.toLowerCase();
+  if (probe.includes('win')) return 'windows';
+  if (probe.includes('mac')) return 'macos';
+  if (probe.includes('linux') || probe.includes('x11')) return 'linux';
+  return 'unknown';
+}
+
+interface NumericSettingOptions {
+  min: number;
+  max: number;
+  integer?: boolean;
+  label: string;
+  apply: (value: number) => void;
+}
+
+function describeUiError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error) return error;
+  return 'The background service did not respond.';
+}
+
 function initColorTheme(): void {
   try {
     const saved = localStorage.getItem('viddock_theme');
@@ -14,16 +86,28 @@ initColorTheme();
 
 export class SettingsController {
   private settings: Settings = { ...DEFAULT_SETTINGS };
+  /** Last values confirmed by the background, used to revert failed writes. */
+  private persistedSettings: Settings = { ...DEFAULT_SETTINGS };
   private nativeStatus: NativeStatus = { connected: false };
   private selectedMediasiteLayout: DualStreamLayout = 'side-by-side';
   private saveToastTimer: ReturnType<typeof setTimeout> | null = null;
+  private loading = true;
+  private settingsError: string | null = null;
+  private nativeStatusError: string | null = null;
+  private hostPlatform: CompanionPlatform = 'unknown';
+  private templateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingTemplateValue: string | null = null;
 
   async init(): Promise<void> {
     this.bindEvents();
     this.renderExtensionId();
+    this.setLoading(true);
+    this.updateStatusPanels();
     await this.loadSettings();
     await this.loadNativeStatus();
     await this.loadCacheInfo();
+    this.setLoading(false);
+    this.updateStatusPanels();
   }
 
   private bindEvents(): void {
@@ -32,10 +116,12 @@ export class SettingsController {
       chrome.tabs.create({ url: chrome.runtime.getURL('dashboard/index.html') });
     });
 
+    document.getElementById('btn-settings-retry')?.addEventListener('click', () => {
+      void this.retryLoad();
+    });
+
     // Theme Mode Segmented Control
-    const themeButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn')
-    );
+    const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn'));
     themeButtons.forEach((btn, index) => {
       btn.addEventListener('click', (e) => {
         const target = (e.currentTarget || btn) as HTMLElement;
@@ -100,12 +186,14 @@ export class SettingsController {
       const val = qualitySelect.value;
       const preferredQuality = val === 'best' ? 'best' : (parseInt(val, 10) as Settings['preferredQuality']);
       this.savePartialSettings({ preferredQuality });
+      this.refreshTemplatePreview();
     });
 
     // Output Container
     const containerSelect = document.getElementById('pref-container') as HTMLSelectElement;
     containerSelect?.addEventListener('change', () => {
       this.savePartialSettings({ container: containerSelect.value as Settings['container'] });
+      this.refreshTemplatePreview();
     });
 
     // Segment Concurrency Slider
@@ -118,6 +206,49 @@ export class SettingsController {
     concurrencySlider?.addEventListener('change', () => {
       const val = parseInt(concurrencySlider.value, 10);
       this.savePartialSettings({ segmentConcurrency: val });
+    });
+
+    this.bindNumericSetting('pref-max-simultaneous', {
+      min: 1,
+      max: 10,
+      integer: true,
+      label: 'Max simultaneous downloads',
+      apply: (value) => this.savePartialSettings({ maxSimultaneous: value }),
+    });
+
+    this.bindNumericSetting('pref-max-retries', {
+      min: 0,
+      max: 20,
+      integer: true,
+      label: 'Max retries',
+      apply: (value) => this.savePartialSettings({ maxRetries: value }),
+    });
+
+    this.bindNumericSetting('pref-tolerance', {
+      min: 0,
+      max: 10,
+      label: 'Segment tolerance',
+      apply: (value) => this.savePartialSettings({ segmentToleranceRate: value / 100 }),
+    });
+
+    this.bindNumericSetting('pref-min-direct-bytes', {
+      min: 0,
+      max: 1024 * 1024,
+      integer: true,
+      label: 'Minimum direct file size',
+      apply: (value) => this.savePartialSettings({ minDirectBytes: Math.round(value * 1024) }),
+    });
+
+    // Subtitle Default
+    const subtitleSelect = document.getElementById('pref-subtitle-mode') as HTMLSelectElement;
+    subtitleSelect?.addEventListener('change', () => {
+      this.savePartialSettings({ subtitleMode: subtitleSelect.value as Settings['subtitleMode'] });
+    });
+
+    // Output Directory
+    const outputDirInput = document.getElementById('pref-output-dir') as HTMLInputElement;
+    outputDirInput?.addEventListener('change', () => {
+      this.savePartialSettings({ outputDir: outputDirInput.value.trim() });
     });
 
     // Direct Downloads via Chrome
@@ -134,7 +265,7 @@ export class SettingsController {
 
     // Mediasite Layout Segmented Control
     const layoutButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('#mediasite-layout-segmented .segment-btn')
+      document.querySelectorAll<HTMLButtonElement>('#mediasite-layout-segmented .segment-btn'),
     );
     layoutButtons.forEach((btn, index) => {
       btn.addEventListener('click', (e) => {
@@ -194,7 +325,8 @@ export class SettingsController {
       }
     });
 
-    // Filename Template Input
+    // Filename Template Input — preview updates immediately, persistence is
+    // debounced so typing does not write chrome.storage once per keystroke.
     const templateInput = document.getElementById('filename-template-input') as HTMLInputElement;
     let templateInputFocused = false;
     templateInput?.addEventListener('focus', () => {
@@ -206,10 +338,19 @@ export class SettingsController {
     templateInput?.addEventListener('input', () => {
       templateInputFocused = true;
       this.updateTemplatePreview(templateInput.value);
-      this.savePartialSettings({ filenameTemplate: templateInput.value });
+      this.queueTemplateSave(templateInput.value);
     });
+    templateInput?.addEventListener('change', () => {
+      this.flushTemplateSave();
+    });
+    templateInput?.addEventListener('blur', () => {
+      this.flushTemplateSave();
+    });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => this.flushTemplateSave(), { once: true });
+    }
 
-    // Token Chips Click
+    // Token Chips Click & Keyboard Activation
     document.querySelectorAll('.token-chip').forEach((chip) => {
       chip.addEventListener('click', (e) => {
         const target = e.currentTarget as HTMLElement;
@@ -230,7 +371,21 @@ export class SettingsController {
         }
 
         this.updateTemplatePreview(templateInput.value);
-        this.savePartialSettings({ filenameTemplate: templateInput.value });
+        this.queueTemplateSave(templateInput.value);
+      });
+
+      chip.addEventListener('keydown', (e: Event) => {
+        const ke = e as KeyboardEvent;
+        if (ke.key === 'Enter' || ke.key === ' ') {
+          ke.preventDefault?.();
+          const target = chip as HTMLElement;
+          if (typeof target.click === 'function') {
+            target.click();
+          } else if (typeof target.dispatchEvent === 'function') {
+            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
+            target.dispatchEvent(evt);
+          }
+        }
       });
     });
 
@@ -298,11 +453,18 @@ export class SettingsController {
         btn.disabled = true;
         btn.textContent = 'Testing...';
       }
+      this.setCompanionTestError(null);
       try {
-        await chrome.runtime.sendMessage({ type: 'diagnostics' });
+        const res = await chrome.runtime.sendMessage<unknown, BgResponse<unknown>>({ type: 'diagnostics' });
+        if (!res || !res.ok) {
+          throw new Error(res && !res.ok ? res.error : 'The companion did not return a diagnostic result.');
+        }
         await this.loadNativeStatus();
         await this.loadCacheInfo();
-      } catch {
+      } catch (error) {
+        this.setCompanionTestError(
+          error instanceof Error && error.message ? error.message : 'Could not reach the native companion.',
+        );
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -310,6 +472,39 @@ export class SettingsController {
         }
       }
     });
+  }
+
+  private bindNumericSetting(id: string, options: NumericSettingOptions): void {
+    const input = document.getElementById(id) as HTMLInputElement | null;
+    if (!input) return;
+    const errorId = `error-${id}`;
+
+    input.addEventListener('change', () => {
+      const value = parseBoundedNumber(input.value, options.min, options.max, options.integer);
+      if (value === null) {
+        const kind = options.integer ? 'a whole number' : 'a number';
+        this.setFieldError(
+          input,
+          errorId,
+          `${options.label} must be ${kind} between ${options.min} and ${options.max}.`,
+        );
+        return;
+      }
+      this.clearFieldError(input, errorId);
+      options.apply(value);
+    });
+  }
+
+  private setFieldError(input: HTMLInputElement, errorId: string, message: string): void {
+    input.setAttribute('aria-invalid', 'true');
+    const errorEl = document.getElementById(errorId);
+    if (errorEl) errorEl.textContent = message;
+  }
+
+  private clearFieldError(input: HTMLInputElement, errorId: string): void {
+    input.removeAttribute('aria-invalid');
+    const errorEl = document.getElementById(errorId);
+    if (errorEl) errorEl.textContent = '';
   }
 
   private applyTheme(theme: 'system' | 'light' | 'dark'): void {
@@ -321,10 +516,11 @@ export class SettingsController {
       }
     } catch {}
 
-    document.querySelectorAll('#theme-segmented .segment-btn').forEach((b) => {
+    document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn').forEach((b) => {
       const active = b.getAttribute('data-theme') === theme;
       b.classList.toggle('active', active);
       b.setAttribute('aria-checked', active ? 'true' : 'false');
+      b.tabIndex = active ? 0 : -1;
     });
   }
 
@@ -337,13 +533,21 @@ export class SettingsController {
     });
   }
 
+  private refreshTemplatePreview(): void {
+    const templateInput = document.getElementById('filename-template-input') as HTMLInputElement | null;
+    this.updateTemplatePreview(templateInput?.value || this.settings.filenameTemplate || '{title}');
+  }
+
   private updateTemplatePreview(template: string): void {
     const previewEl = document.getElementById('template-preview-text');
     if (!previewEl) return;
 
+    const preferred = this.settings.preferredQuality;
+    const quality = preferred === 'best' || preferred === undefined ? '1080p' : `${preferred}p`;
+
     const preview = applyFilenameTemplate(template || '{title}', {
       title: 'CS101 Lecture 03',
-      quality: '1080p',
+      quality,
       site: 'canvas.edu',
       id: 'task_demo',
       date: new Date(),
@@ -352,16 +556,105 @@ export class SettingsController {
     previewEl.textContent = `${preview}.${this.settings.container === 'auto' ? 'mp4' : this.settings.container}`;
   }
 
+  /** Debounce template persistence: one write per settled edit, not per keystroke. */
+  private queueTemplateSave(value: string): void {
+    this.pendingTemplateValue = value;
+    if (this.templateSaveTimer !== null) clearTimeout(this.templateSaveTimer);
+    this.templateSaveTimer = setTimeout(() => {
+      this.templateSaveTimer = null;
+      this.commitTemplateSave();
+    }, 400);
+  }
+
+  /** Persist a pending template edit immediately (blur/change/pagehide). */
+  private flushTemplateSave(): void {
+    if (this.templateSaveTimer !== null) {
+      clearTimeout(this.templateSaveTimer);
+      this.templateSaveTimer = null;
+    }
+    this.commitTemplateSave();
+  }
+
+  private commitTemplateSave(): void {
+    const value = this.pendingTemplateValue;
+    if (value === null) return;
+    this.pendingTemplateValue = null;
+    void this.savePartialSettings({ filenameTemplate: value });
+  }
+
+  private resolveHostPlatform(): CompanionPlatform {
+    const fromHost = normalizeHostPlatform(this.nativeStatus.platform);
+    return fromHost !== 'unknown' ? fromHost : detectClientPlatform();
+  }
+
+  /** Keep the install command and platform label in sync with the host. */
+  private renderCompanionCommand(extensionId: string): void {
+    this.hostPlatform = this.resolveHostPlatform();
+    const cmdEl = document.getElementById('companion-install-cmd');
+    if (cmdEl) cmdEl.textContent = companionInstallCommand(this.hostPlatform, extensionId);
+    const platformEl = document.getElementById('companion-platform-text');
+    if (platformEl) platformEl.textContent = companionPlatformLabel(this.hostPlatform);
+  }
+
   private async loadSettings(): Promise<void> {
     try {
       const res = await chrome.runtime.sendMessage<unknown, BgResponse<Settings>>({
         type: 'getSettings',
       });
-      if (res && res.ok) {
+      if (res && res.ok && res.data) {
         this.settings = res.data;
+        this.persistedSettings = { ...res.data };
+        this.settingsError = null;
         this.populateForm();
+      } else {
+        this.settingsError = res && !res.ok ? res.error : 'The background service did not return settings.';
       }
-    } catch {}
+    } catch (error) {
+      this.settingsError = describeUiError(error);
+    }
+    this.updateStatusPanels();
+  }
+
+  private async retryLoad(): Promise<void> {
+    this.settingsError = null;
+    this.nativeStatusError = null;
+    this.setLoading(true);
+    this.updateStatusPanels();
+    try {
+      await this.loadSettings();
+      await this.loadNativeStatus();
+      await this.loadCacheInfo();
+    } finally {
+      this.setLoading(false);
+      this.updateStatusPanels();
+    }
+  }
+
+  private setLoading(loading: boolean): void {
+    this.loading = loading;
+    document.getElementById('settings-loading')?.classList.toggle('hidden', !loading);
+  }
+
+  private updateStatusPanels(): void {
+    const errorBanner = document.getElementById('settings-error-banner');
+    const errorText = document.getElementById('settings-error-text');
+    const errors: string[] = [];
+    if (this.settingsError) errors.push(`settings (${this.settingsError})`);
+    if (this.nativeStatusError) errors.push(`companion status (${this.nativeStatusError})`);
+    if (errorText) {
+      errorText.textContent = errors.length ? `Could not load ${errors.join(' and ')}.` : '';
+    }
+    errorBanner?.classList.toggle('hidden', errors.length === 0);
+    document.getElementById('settings-loading')?.classList.toggle('hidden', !this.loading);
+  }
+
+  private setCompanionTestError(message: string | null): void {
+    const banner = document.getElementById('companion-test-error');
+    const text = document.getElementById('companion-test-error-text');
+    if (text) {
+      text.textContent = message ? `Connection test failed: ${message}` : '';
+    }
+    banner?.classList.toggle('hidden', message === null);
   }
 
   private populateForm(): void {
@@ -381,6 +674,30 @@ export class SettingsController {
     const concurrencyVal = document.getElementById('concurrency-val');
     if (concurrencySlider) concurrencySlider.value = String(this.settings.segmentConcurrency);
     if (concurrencyVal) concurrencyVal.textContent = String(this.settings.segmentConcurrency);
+
+    // Parallelism & retry tuning
+    const maxSimultaneous = document.getElementById('pref-max-simultaneous') as HTMLInputElement;
+    if (maxSimultaneous) maxSimultaneous.value = String(this.settings.maxSimultaneous);
+    const maxRetries = document.getElementById('pref-max-retries') as HTMLInputElement;
+    if (maxRetries) maxRetries.value = String(this.settings.maxRetries);
+
+    const tolerance = document.getElementById('pref-tolerance') as HTMLInputElement;
+    if (tolerance) {
+      const pct = (this.settings.segmentToleranceRate ?? 0.02) * 100;
+      tolerance.value = String(Number(pct.toFixed(2)));
+    }
+
+    // Output & subtitles
+    const subtitleSelect = document.getElementById('pref-subtitle-mode') as HTMLSelectElement;
+    if (subtitleSelect) subtitleSelect.value = this.settings.subtitleMode || 'separate';
+
+    const outputDir = document.getElementById('pref-output-dir') as HTMLInputElement;
+    if (outputDir) outputDir.value = this.settings.outputDir || '';
+
+    const minDirectBytes = document.getElementById('pref-min-direct-bytes') as HTMLInputElement;
+    if (minDirectBytes) {
+      minDirectBytes.value = String(Math.round((this.settings.minDirectBytes ?? 0) / 1024));
+    }
 
     // Direct Chrome
     const directChromeCheck = document.getElementById('pref-direct-chrome') as HTMLInputElement;
@@ -415,15 +732,67 @@ export class SettingsController {
     }, 1500);
   }
 
+  private clearSaveError(): void {
+    document.getElementById('settings-save-error')?.classList.add('hidden');
+  }
+
+  private showSaveError(message: string): void {
+    const banner = document.getElementById('settings-save-error');
+    const text = document.getElementById('settings-save-error-text');
+    document.getElementById('settings-save-toast')?.classList.add('hidden');
+    if (text) {
+      text.textContent = `Could not save settings: ${message} Your change was reverted.`;
+    }
+    banner?.classList.remove('hidden');
+  }
+
   private async savePartialSettings(partial: Partial<Settings>): Promise<void> {
+    const attempted = { ...partial };
+    const previousValues: Partial<Settings> = {};
+    for (const key of Object.keys(partial) as (keyof Settings)[]) {
+      previousValues[key] = this.settings[key] as never;
+    }
     this.settings = { ...this.settings, ...partial };
+
     try {
-      await chrome.runtime.sendMessage({
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<Settings>>({
         type: 'setSettings',
         settings: partial,
       });
-      this.showSaveToast();
-    } catch {}
+      if (res && res.ok) {
+        for (const key of Object.keys(attempted) as (keyof Settings)[]) {
+          const persisted = res.data?.[key];
+          this.persistedSettings[key] = (persisted === undefined ? attempted[key] : persisted) as never;
+          // Adopt any normalisation the background applied, but only when the
+          // user has not typed a newer value for this key in the meantime.
+          if (Object.is(this.settings[key], attempted[key]) && persisted !== undefined) {
+            this.settings[key] = persisted as never;
+          }
+        }
+        this.clearSaveError();
+        this.showSaveToast();
+        return;
+      }
+
+      this.revertFailedSettings(attempted, previousValues);
+      this.showSaveError(res && !res.ok ? res.error : 'the background service did not confirm the save.');
+    } catch (error) {
+      this.revertFailedSettings(attempted, previousValues);
+      this.showSaveError(describeUiError(error));
+    }
+  }
+
+  /**
+   * Revert only keys whose value still matches the failed attempt. This keeps
+   * a stale failure from undoing a newer keystroke in the same field.
+   */
+  private revertFailedSettings(attempted: Partial<Settings>, previousValues: Partial<Settings>): void {
+    for (const key of Object.keys(attempted) as (keyof Settings)[]) {
+      if (Object.is(this.settings[key], attempted[key])) {
+        this.settings[key] = previousValues[key] as never;
+      }
+    }
+    this.populateForm();
   }
 
   private async loadNativeStatus(): Promise<void> {
@@ -431,11 +800,18 @@ export class SettingsController {
       const res = await chrome.runtime.sendMessage<unknown, BgResponse<NativeStatus>>({
         type: 'nativeStatus',
       });
-      if (res && res.ok) {
+      if (res && res.ok && res.data) {
         this.nativeStatus = res.data;
+        this.nativeStatusError = null;
         this.renderNativeStatus();
+      } else {
+        this.nativeStatusError =
+          res && !res.ok ? res.error : 'The background service did not return a companion status.';
       }
-    } catch {}
+    } catch (error) {
+      this.nativeStatusError = describeUiError(error);
+    }
+    this.updateStatusPanels();
   }
 
   renderExtensionId(): void {
@@ -445,7 +821,7 @@ export class SettingsController {
     const cmdEl = document.getElementById('companion-install-cmd');
     if (extIdEl) extIdEl.textContent = extId || '--';
     if (helpExtIdEl) helpExtIdEl.textContent = extId || '--';
-    if (cmdEl && extId) cmdEl.textContent = `./scripts/install-macos.sh ${extId}`;
+    this.renderCompanionCommand(extId);
 
     const copyBtn = document.getElementById('btn-copy-extension-id');
     if (copyBtn && !copyBtn.hasAttribute('data-bound')) {
@@ -490,7 +866,6 @@ export class SettingsController {
     const ffmpegEl = document.getElementById('diag-ffmpeg');
     const ffprobeEl = document.getElementById('diag-ffprobe');
     const helpBox = document.getElementById('companion-help-box');
-    const platformEl = document.getElementById('companion-platform-text');
     const ffmpegWarning = document.getElementById('ffmpeg-warning-banner');
 
     if (!badge || !statusText) return;
@@ -519,9 +894,16 @@ export class SettingsController {
       if (helpBox) helpBox.classList.add('hidden');
     }
 
-    if (platformEl) platformEl.textContent = this.nativeStatus.platform || 'macOS';
+    const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
+    this.renderCompanionCommand(extId);
     if (versionEl) versionEl.textContent = this.nativeStatus.version ? `v${this.nativeStatus.version}` : '--';
-    if (outputDirEl) outputDirEl.textContent = this.nativeStatus.defaultOutputDir || '~/Downloads';
+    if (outputDirEl) outputDirEl.textContent = this.nativeStatus.defaultOutputDir || '--';
+    const outputDirInput = document.getElementById('pref-output-dir') as HTMLInputElement | null;
+    if (outputDirInput) {
+      outputDirInput.placeholder =
+        this.nativeStatus.defaultOutputDir ||
+        (this.hostPlatform === 'windows' ? '%USERPROFILE%\\Downloads' : '~/Downloads');
+    }
     if (ffmpegEl) ffmpegEl.textContent = this.nativeStatus.ffmpeg || 'Not found';
     if (ffprobeEl) ffprobeEl.textContent = this.nativeStatus.ffprobe || 'Not found';
 

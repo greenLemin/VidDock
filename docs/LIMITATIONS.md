@@ -60,13 +60,21 @@ VidDock focuses on complete, archivable video files rather than continuous strea
 
 ### Manifest V3 Ephemerality
 
-- Under Manifest V3, Chrome service workers are ephemeral and subject to termination when idle.
-- While VidDock keeps the worker alive during active communication and uses `chrome.alarms` for background synchronization, long-term state is preserved inside the persistent **native companion host** rather than browser memory.
+- Under Manifest V3, Chrome service workers are ephemeral and subject to termination when idle. Holding
+  the native-messaging port open delays but does not prevent that.
+- If the worker is terminated, the native port closes and the companion host pauses or aborts in-flight
+  jobs (keeping scratch segment caches so they can resume). Recovery happens on the next 60-second
+  watchdog alarm after the worker is woken — a download can therefore pause for up to about a minute
+  before resuming, rather than continuing seamlessly.
+- Task state is persisted in the extension's local storage and the companion keeps its own work
+  directories, so nothing is lost across a worker restart.
 
 ### Native Messaging 1 MiB Outgoing Ceiling
 
 - Google Chrome enforces a hard 1 MiB limit on individual JSON messages transmitted from the native host to the extension.
-- Diagnostics, extensive task lists, and high-frequency progress updates are throttled and chunked to remain well below this threshold.
+- There is no chunking protocol: an oversized host→extension message is rejected by the encoder and the
+  send is logged and dropped. Task lists and high-frequency progress updates are kept small enough to
+  stay under the limit.
 
 ### Chrome Developer Mode Warnings
 
@@ -77,8 +85,13 @@ VidDock focuses on complete, archivable video files rather than continuous strea
 
 ## 4. Operating System Scope
 
-- **macOS Primary Optimization:** VidDock's installer (`scripts/install-macos.sh`), native launcher (`viddock-host-launcher.sh`), and Finder integration (`file.reveal`) are designed and optimized specifically for macOS (Intel and Apple Silicon).
-- **Filesystem Containment:** VidDock strictly enforces that downloads must be saved to folders inside your home directory (`~` / `/Users/username/`). Saving to root directories or system folders is disallowed for security reasons.
+- **macOS, Windows, and Linux are supported.** macOS is tested on Apple Silicon and Intel; Windows uses
+  `scripts/install-host.mjs` (HKCU Registry registration + `.cmd` launcher); Linux uses the POSIX
+  launcher/manifest. The historical `install-macos.sh` name also works on Linux, and the packaged
+  companion bundle includes both launchers. Release CI exercises Ubuntu and macOS; a Windows
+  build/package job is also defined in `.github/workflows/ci.yml`.
+- **File-manager integration:** "reveal" uses Finder on macOS, Explorer on Windows, and `xdg-open` on Linux.
+- **Filesystem Containment:** VidDock strictly enforces that downloads must be saved to folders inside your home directory (`~`, or the platform equivalent). Saving to root directories or system folders is disallowed for security reasons.
 
 ---
 

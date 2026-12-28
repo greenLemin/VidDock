@@ -95,10 +95,15 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
     expect(IS_AAC_SEGMENT.test(aacUrl)).toBe(false);
     expect(IS_DIRECT.test(aacUrl)).toBe(true);
 
-    sniffer.onBeforeRequest({
+    // Direct media is only added after headers, so the real MIME/size can be enforced.
+    sniffer.onHeadersReceived({
       tabId: 1,
       url: aacUrl,
-    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+      responseHeaders: [
+        { name: 'Content-Type', value: 'audio/aac' },
+        { name: 'Content-Length', value: '1048576' },
+      ],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
 
     await new Promise((r) => setTimeout(r, 50));
 

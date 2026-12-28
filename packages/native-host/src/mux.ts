@@ -59,7 +59,11 @@ export function collectCodecs(inputs: MuxInput[]) {
 }
 
 /** Choose an output container without ever relabelling an incompatible stream (no fake MP4s). */
-export function chooseContainer(pref: Container | 'm4a', inputs: MuxInput[], layout?: DualStreamLayout): ContainerChoice {
+export function chooseContainer(
+  pref: Container | 'm4a',
+  inputs: MuxInput[],
+  layout?: DualStreamLayout,
+): ContainerChoice {
   const { video, audio } = collectCodecs(inputs);
   const isDualComposite = (layout === 'side-by-side' || layout === 'pip') && video.length >= 2;
   const effectiveVideo = isDualComposite ? ['h264'] : video;

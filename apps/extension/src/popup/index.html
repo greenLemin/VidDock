@@ -23,7 +23,7 @@
               </linearGradient>
             </defs>
           </svg>
-          <span class="brand-title">VidDock</span>
+          <h1 class="brand-title">VidDock</h1>
         </div>
 
         <div class="header-actions">
@@ -31,11 +31,12 @@
             id="host-status-pill"
             class="status-pill status-connecting"
             title="Checking companion status..."
-            aria-label="Companion host status — click to configure"
+            aria-label="Companion host: Checking status. Click to open settings."
           >
             <span class="status-dot"></span>
-            <span id="host-status-text" class="status-label">Host...</span>
+            <span id="host-status-text" class="status-label">Connecting...</span>
           </button>
+          <span id="host-status-live" class="sr-only" role="status" aria-live="polite"></span>
           <button
             id="btn-open-dashboard"
             class="icon-button"
@@ -65,11 +66,59 @@
           <a href="#" id="link-setup-ffmpeg" class="banner-link">Setup</a>
         </div>
 
-        <div class="section-header">
-          <h2 class="section-title">Detected on this page <span id="media-count" class="badge-count">0</span></h2>
-          <div class="section-actions" style="display: flex; align-items: center; gap: 8px;">
-            <button id="btn-download-all" class="btn-secondary btn-sm hidden" title="Download all detected media streams">Download All</button>
-            <button id="btn-refresh-media" class="btn-text-action" title="Rescan page">
+        <div id="popup-loading" class="loading-state" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Loading media on this page…</span>
+        </div>
+
+        <div id="popup-reconnect-status" class="reconnect-status hidden" role="status" aria-live="polite">
+          Reconnecting…
+        </div>
+
+        <div id="popup-error-banner" class="banner banner-error hidden" role="alert">
+          <div class="error-surface">
+            <span class="error-surface-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 8v5M12 16.5v.01" />
+              </svg>
+            </span>
+            <div class="error-surface-body">
+              <span class="error-surface-title">Could not load VidDock</span>
+              <span id="popup-error-text" class="banner-text error-surface-message"
+                >The background service did not respond.</span
+              >
+              <div class="error-surface-actions">
+                <button id="btn-popup-retry" type="button" class="btn-banner-action">Retry</button>
+                <button id="btn-popup-error-dashboard" type="button" class="btn-banner-action">Open Dashboard</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="media-section-header" class="section-header">
+          <h2 class="section-title">
+            Detected on this page <span id="media-count" class="badge-count" aria-live="polite" role="status">0</span>
+          </h2>
+          <div class="section-actions">
+            <label id="select-all-container" class="select-all-container hidden">
+              <input type="checkbox" id="chk-select-all" checked aria-label="Select all detected streams" />
+              <span id="select-all-text">Select All</span>
+            </label>
+            <button
+              id="btn-download-all"
+              class="btn-secondary btn-sm hidden"
+              title="Download selected media streams"
+              aria-label="Download selected media streams"
+            >
+              Download All
+            </button>
+            <button
+              id="btn-refresh-media"
+              class="btn-text-action"
+              title="Rescan page (Alt+R)"
+              aria-label="Rescan current page"
+            >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                 <path d="M23 4v6h-6M1 20v-6h6" />
                 <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
@@ -95,7 +144,9 @@
             Play video on this tab or navigate to a stream. VidDock detects HLS, DASH, direct MP4, and Mediasite streams
             automatically.
           </p>
-          <button id="btn-empty-rescan" class="btn-secondary btn-sm">Rescan Current Page</button>
+          <button id="btn-empty-rescan" class="btn-secondary btn-sm" aria-label="Rescan current page for media">
+            Rescan Current Page
+          </button>
         </div>
       </main>
 
@@ -103,13 +154,22 @@
       <footer id="tasks-summary-dock" class="tasks-summary-dock hidden">
         <div class="dock-header">
           <div class="dock-title">
-            <span class="pulse-indicator"></span>
+            <span class="pulse-indicator" aria-hidden="true"></span>
             <span id="dock-task-count">1 Active Download</span>
+            <span id="dock-task-detail" class="dock-detail hidden"></span>
             <span id="dock-task-speed" class="dock-speed">0 B/s</span>
           </div>
-          <button id="dock-view-all" class="dock-link">Dashboard →</button>
+          <button id="dock-view-all" class="dock-link" aria-label="Open Download Dashboard">Dashboard →</button>
         </div>
-        <div class="progress-track" style="height: 4px">
+        <div
+          class="progress-track"
+          style="height: 4px"
+          role="progressbar"
+          aria-valuenow="0"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-label="Overall download progress"
+        >
           <div id="dock-progress-fill" class="progress-fill" style="width: 0%"></div>
         </div>
       </footer>
@@ -121,6 +181,7 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="onboarding-title"
+        aria-describedby="onboarding-subtitle"
       >
         <div class="onboarding-card">
           <div class="onboarding-header">
@@ -138,7 +199,9 @@
               </svg>
             </div>
             <h2 id="onboarding-title" class="onboarding-title">Welcome to VidDock</h2>
-            <p class="onboarding-subtitle">Fast, private video downloading with lossless local remuxing.</p>
+            <p id="onboarding-subtitle" class="onboarding-subtitle">
+              Fast, private video downloading with lossless local remuxing.
+            </p>
           </div>
           <div class="onboarding-features">
             <div class="feature-item">
@@ -158,8 +221,8 @@
             <div class="feature-item">
               <span class="feature-bullet">3</span>
               <div class="feature-desc">
-                <strong>Privacy First</strong>: No cloud servers, no user tracking, and credentials never leave your
-                browser.
+                <strong>Privacy First</strong>: No cloud servers or user tracking. Credentials stay on this computer and
+                are used only for the selected download.
               </div>
             </div>
           </div>

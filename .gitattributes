@@ -1,0 +1,17 @@
+# VidDock line-ending policy.
+#
+# Shell scripts must be LF on every checkout: a CRLF `#!/bin/bash` script fails with
+# `syntax error near unexpected token` / `bad interpreter` on macOS and Linux.
+# Windows batch launchers must stay CRLF.
+
+* text=auto
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.zip binary
+*.map binary

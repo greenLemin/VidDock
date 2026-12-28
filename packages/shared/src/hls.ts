@@ -42,6 +42,13 @@ export interface HlsKey {
 export interface HlsMap {
   url: string;
   byteRange?: { length: number; offset: number };
+  /**
+   * Encryption context in effect when the EXT-X-MAP was declared (RFC 8216 §4.3.2.4: an EXT-X-KEY
+   * applies to every Media Initialization Section declared by an EXT-X-MAP between it and the next
+   * key). Planners must attach this to the init download part, otherwise AES-128 init bytes are
+   * concatenated as ciphertext.
+   */
+  key?: HlsKey & { url?: string };
 }
 
 export interface HlsSegment {
@@ -202,6 +209,9 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
       if (a.URI) {
         const map: HlsMap = { url: resolveUrl(a.URI, baseUrl) };
         if (a.BYTERANGE) map.byteRange = parseByteRange(a.BYTERANGE, 0);
+        // Snapshot the active key: the same map object is reused for subsequent segments, and a
+        // later EXT-X-KEY must not retroactively change how this init section is decrypted.
+        if (currentKey) map.key = currentKey;
         currentMap = map;
       }
     } else if (!line.startsWith('#')) {

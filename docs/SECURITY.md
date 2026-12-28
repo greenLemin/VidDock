@@ -6,7 +6,7 @@ This document details the defense-in-depth security model of VidDock, providing 
 
 ## 1. Security Architecture Principles
 
-VidDock operates at the intersection of untrusted web environments (arbitrary web pages and remote CDNs) and privileged local environments (the user's macOS workstation).
+VidDock operates at the intersection of untrusted web environments (arbitrary web pages and remote CDNs) and privileged local environments (the user's workstation: macOS, Windows, or Linux).
 
 Our architecture adheres to four core principles:
 
@@ -50,8 +50,8 @@ Our architecture adheres to four core principles:
                                       │
                                       ▼ [OS Filesystem Boundary]
 +───────────────────────────────────────────────────────────────────────────+
-| MACOS FILESYSTEM (User Storage: ~/Downloads/VidDock)                      |
-| - Atomic file writes; automatic cleanup of ~/.viddock/work scratch dirs   |
+| HOST FILESYSTEM (User Storage: ~/Downloads/VidDock)                       |
+| - Atomic file writes; cleanup of appHome()/work-v2 scratch dirs              |
 +───────────────────────────────────────────────────────────────────────────+
 ```
 
@@ -84,7 +84,7 @@ VidDock implements a multi-layer defense in `filename.ts` and `framing.ts`:
      }
      ```
 3. **Atomic File Creation:**
-   - Active downloads write to an isolated temporary scratch folder: `~/.viddock/work/<task-id>/`.
+   - Active downloads write to an isolated temporary scratch folder: `appHome()/work-v2/<task-id>/` (per-platform app data directory; see `framing.ts:appHome`).
    - Only upon successful verification is the finished media file atomically moved into the target folder.
 
 ---
@@ -93,13 +93,13 @@ VidDock implements a multi-layer defense in `filename.ts` and `framing.ts`:
 
 #### Attack Vector:
 
-A media title or URL contains shell metacharacters (e.g., `video; rm -rf ~;`, `$(reboot)`, or `` `whoami` ``) intended to execute arbitrary shell code when FFmpeg or Finder is invoked.
+A media title or URL contains shell metacharacters (e.g., `video; rm -rf ~;`, `$(reboot)`, or `` `whoami` ``) intended to execute arbitrary shell code when FFmpeg or the platform file manager is invoked.
 
 #### Mitigations:
 
 1. **Zero Shell Execution:**
    - The native companion never uses `child_process.exec()` or `/bin/sh`.
-   - All external processes (`ffmpeg`, `ffprobe`, `open`) are spawned using Node.js `child_process.execFile()`.
+   - All external processes (`ffmpeg`, `ffprobe`, and the platform file-manager binary) are spawned using Node.js `execFile()`.
 2. **Structured Argument Arrays:**
    - Filenames and metadata are passed as distinct elements in an argument vector:
      ```typescript
@@ -131,7 +131,8 @@ A malicious webpage or compromised process floods the native host with gigantic 
      }
      ```
 3. **Task Concurrency Limiting:**
-   - `TaskManager` enforces a strict concurrent task limit (default 3, max 8), preventing resource starvation.
+   - `TaskManager` clamps concurrent tasks to **1–16** (default 3); the extension settings UI exposes a
+     1–10 range, so normal use cannot exceed 10 concurrent downloads.
 
 ---
 
@@ -176,10 +177,19 @@ A malicious webpage attempts cross-site scripting (XSS) within the extension's U
 
 VidDock was created specifically to counter invasive commercial browser extensions that track user activity:
 
-| Practice              |   Commercial Extensions    |   VidDock Policy   | Implementation                                      |
-| :-------------------- | :------------------------: | :----------------: | :-------------------------------------------------- |
-| **User Accounts**     |       Often Required       | **Zero Accounts**  | No registration, passwords, or emails.              |
-| **Analytics Beacons** | Google Analytics, Mixpanel | **Zero Telemetry** | Zero external analytics libraries.                  |
-| **Cloud Transcoding** |  Uploads video to server   |   **100% Local**   | All remuxing handled by local FFmpeg.               |
-| **URL Logging**       |   Tracks watched videos    |   **No Logging**   | Stream URLs exist in memory only during download.   |
-| **Session Cookies**   |  Stored on remote servers  |   **Local Only**   | Auth headers passed locally via stdio; never saved. |
+| Practice              |   Commercial Extensions    |   VidDock Policy   | Implementation                                                                                                                                                                                                                               |
+| :-------------------- | :------------------------: | :----------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **User Accounts**     |       Often Required       | **Zero Accounts**  | No registration, passwords, or emails.                                                                                                                                                                                                       |
+| **Analytics Beacons** | Google Analytics, Mixpanel | **Zero Telemetry** | Zero external analytics libraries.                                                                                                                                                                                                           |
+| **Cloud Transcoding** |  Uploads video to server   |   **100% Local**   | All remuxing handled by local FFmpeg.                                                                                                                                                                                                        |
+| **URL Logging**       |   Tracks watched videos    |   **Local only**   | Download history (title, page URL, media URL) is stored in `chrome.storage.local` on your device, bounded to 100 finished tasks / 30 days, with credential-like query parameters redacted on the persisted terminal copy; never transmitted. |
+| **Session Cookies**   |  Stored on remote servers  |   **Local Only**   | Cookies are read per exact origin in memory, used for the active request, stripped before persistence, and never saved or shared.                                                                                                            |
+
+> **Local data note:** VidDock keeps a local download history so the dashboard survives service-worker
+> restarts. It contains page titles, page URLs, media/segment URLs, chosen options, output paths,
+> progress, and errors. It lives only in `chrome.storage.local` on the user's device, is never sent to
+> VidDock developers or analytics services, and is deleted when the user removes the task or clears the
+> extension's data. Finished tasks are additionally pruned (max 100, older than 30 days), and
+> credential-like query parameters (`token`, `sig`, `expires`, `auth`, `key`, `Signature`, `X-Amz-*`, …)
+> are redacted from the persisted terminal copy. Cookie headers are stripped before storage. See
+> `PRIVACY.md` for the full inventory and retention rules.

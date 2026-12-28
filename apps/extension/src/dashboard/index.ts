@@ -1,6 +1,19 @@
 import type { BgResponse, DownloadTask, PopupState } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
-import { formatBytes, formatDate, formatEta, formatSpeed } from '../ui/formatters.ts';
+import {
+  computeReconnectDelay,
+  formatBytes,
+  formatDate,
+  formatDuration,
+  formatEta,
+  formatSpeed,
+} from '../ui/formatters.ts';
+
+function describeUiError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error) return error;
+  return 'The background service did not respond.';
+}
 
 function initColorTheme(): void {
   try {
@@ -30,97 +43,260 @@ export function getHumanReadableErrorMessage(errorCode?: string, fallbackError?:
   }
 }
 
+/** Stable per-task signature; lets the controller skip rebuilds when nothing visible changed. */
+export function taskSnapshotSignature(task: DownloadTask): string {
+  const p = task.progress;
+  return [
+    task.id,
+    task.state,
+    task.updatedAt,
+    task.title,
+    task.outputPath ?? '',
+    task.outputBytes ?? 0,
+    task.errorCode ?? '',
+    task.error ?? '',
+    task.interrupted ? 1 : 0,
+    task.qualityLabel ?? '',
+    p?.percent ?? 0,
+    p?.bytesDownloaded ?? 0,
+    p?.totalBytes ?? 0,
+    p?.bytesPerSec ?? 0,
+    p?.segmentsDone ?? 0,
+    p?.segmentsTotal ?? 0,
+    p?.etaMs ?? 0,
+  ].join('|');
+}
+
+/** A trustworthy total exists, so a determinate percentage is meaningful. */
+export function hasKnownTotal(task: DownloadTask): boolean {
+  const total = task.progress?.totalBytes;
+  return typeof total === 'number' && Number.isFinite(total) && total > 0;
+}
+
+/**
+ * Live captures with an unknown total (e.g. until-stopped) report percent 0
+ * forever; rendering that as "0%" is false. They get an indeterminate bar.
+ * A VOD task with a meaningful percent (derived from segment counts) stays
+ * determinate even when the exact total byte count is unknown.
+ */
+export function isIndeterminateProgress(task: DownloadTask): boolean {
+  const activeOrPaused = isActive(task.state) || task.state === 'paused';
+  if (task.isLive && activeOrPaused) return true;
+  if (hasKnownTotal(task)) return false;
+  const percent = task.progress?.percent;
+  if (typeof percent === 'number' && Number.isFinite(percent) && percent > 0) return false;
+  return activeOrPaused;
+}
+
+export interface FinishedCounts {
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+export function countFinishedTasks(tasks: readonly DownloadTask[]): FinishedCounts {
+  const counts: FinishedCounts = { completed: 0, failed: 0, cancelled: 0 };
+  for (const task of tasks) {
+    if (task.state === 'completed') counts.completed += 1;
+    else if (task.state === 'failed') counts.failed += 1;
+    else if (task.state === 'cancelled') counts.cancelled += 1;
+  }
+  return counts;
+}
+
+export type ClearFinishedScope = 'completed' | 'failed' | 'cancelled';
+
+export function completedClearConfirmation(count: number): string {
+  return `Remove ${count} completed download${count === 1 ? '' : 's'}? This cannot be undone.`;
+}
+
+export function failedCancelledClearConfirmation(failed: number, cancelled: number): string {
+  const total = failed + cancelled;
+  return `Remove ${failed} failed and ${cancelled} cancelled download${total === 1 ? '' : 's'}? This cannot be undone.`;
+}
+
+/**
+ * First-party poster gate (mirrors the popup's privacy posture, plus origin
+ * binding for the dashboard where tasks carry page/media URLs):
+ * - http(s) only; http only when the task page itself is http
+ * - never private/loopback/local/link-local hosts
+ * - never URL credentials
+ * - poster host must equal the task's page host or media host
+ * Rejected URLs must never reach `img.src`; callers render the SVG fallback.
+ */
+export function isPrivateNetworkHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa')) return true;
+  if (host === '::' || host === '::1') return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(host)) return true; // fc00::/7 unique-local
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true; // fe80::/10 link-local
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a >= 224) return true; // multicast/reserved
+  }
+  return false;
+}
+
+function parseHost(raw?: string): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw).host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizePosterUrl(raw: unknown, pageUrl?: string, mediaUrl?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.protocol === 'http:') {
+    const pageHost = parseHost(pageUrl);
+    let pageProtocol: string | null = null;
+    try {
+      pageProtocol = pageUrl ? new URL(pageUrl).protocol : null;
+    } catch {
+      pageProtocol = null;
+    }
+    if (!pageHost || pageProtocol !== 'http:') return null;
+  }
+  if (isPrivateNetworkHost(parsed.hostname)) return null;
+  const allowedHosts = new Set<string>();
+  for (const candidate of [pageUrl, mediaUrl]) {
+    const host = parseHost(candidate);
+    if (host) allowedHosts.add(host);
+  }
+  if (allowedHosts.size === 0 || !allowedHosts.has(parsed.host.toLowerCase())) return null;
+  return parsed.href;
+}
+
+interface FocusDescriptor {
+  taskId: string;
+  action: string;
+}
+
 export class DashboardController {
   private tasks: DownloadTask[] = [];
   private currentFilter: 'all' | 'active' | 'queued' | 'completed' | 'failed' = 'all';
   private searchQuery = '';
   private currentSort: 'newest' | 'oldest' | 'name' | 'size' = 'newest';
   private uiPort: chrome.runtime.Port | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectAttempt = 0;
+  private refreshInFlight = false;
+  private disposed = false;
+  private loading = true;
+  private stateError: string | null = null;
+  private reconnecting = false;
+  /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
+  private lastSnapshotSignature = '';
+  private statusTimer: ReturnType<typeof setTimeout> | null = null;
 
   async init(): Promise<void> {
     this.bindEvents();
+    this.bindUnloadCleanup();
+    this.setLoading(true);
+    this.updateStatusPanels();
     await this.fetchInitialState();
     this.connectStreamingPort();
+    this.syncPolling();
+  }
+
+  /** Release timers when the dashboard document is unloaded. */
+  dispose(): void {
+    this.disposed = true;
+    this.clearReconnectTimer();
+    this.stopPolling();
+    if (this.statusTimer !== null) {
+      clearTimeout(this.statusTimer);
+      this.statusTimer = null;
+    }
+    if (this.uiPort) {
+      try {
+        this.uiPort.disconnect();
+      } catch {}
+      this.uiPort = null;
+    }
+  }
+
+  private bindUnloadCleanup(): void {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('pagehide', () => this.dispose(), { once: true });
+  }
+
+  private getFilterTabs(): HTMLButtonElement[] {
+    return Array.from(document.querySelectorAll<HTMLButtonElement>('#filter-tabs .segment-btn'));
+  }
+
+  /** Apply a filter and keep the ARIA tab pattern in sync (roving tabindex). */
+  private setFilter(filter: typeof this.currentFilter, tabs: HTMLButtonElement[] = this.getFilterTabs()): void {
+    this.currentFilter = filter;
+    let activeTabId = '';
+    for (const tab of tabs) {
+      const active = tab.getAttribute('data-filter') === filter;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+      tab.tabIndex = active ? 0 : -1;
+      if (active && tab.id) activeTabId = tab.id;
+    }
+    const panel = document.getElementById('tasks-container');
+    if (panel && activeTabId) panel.setAttribute('aria-labelledby', activeTabId);
+    this.renderTasks();
   }
 
   private bindEvents(): void {
-    // Filter Tabs
-    const filterButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('#filter-tabs .segment-btn'),
-    );
-    filterButtons.forEach((btn, index) => {
+    // Filter Tabs (ARIA tabs with roving tabindex)
+    const filterButtons = this.getFilterTabs();
+    filterButtons.forEach((btn) => {
       btn.addEventListener('click', (e) => {
         const target = e.currentTarget as HTMLElement;
         const filter = target.getAttribute('data-filter') as typeof this.currentFilter;
         if (!filter) return;
-        this.currentFilter = filter;
-
-        document.querySelectorAll('#filter-tabs .segment-btn').forEach((b) => {
-          const isActive = b === target;
-          if (isActive) {
-            b.classList.add('active');
-            b.setAttribute('aria-selected', 'true');
-          } else {
-            b.classList.remove('active');
-            b.setAttribute('aria-selected', 'false');
-          }
-        });
-        this.renderTasks();
-      });
-
-      btn.addEventListener('keydown', (e: Event) => {
-        const ke = e as KeyboardEvent;
-        let targetIndex = -1;
-        if (ke.key === 'ArrowRight') {
-          targetIndex = (index + 1) % filterButtons.length;
-        } else if (ke.key === 'ArrowLeft') {
-          targetIndex = (index - 1 + filterButtons.length) % filterButtons.length;
-        }
-
-        if (targetIndex !== -1) {
-          ke.preventDefault?.();
-          const targetBtn = filterButtons[targetIndex];
-          targetBtn?.focus?.();
-          if (typeof targetBtn?.click === 'function') {
-            targetBtn.click();
-          } else {
-            targetBtn?.dispatchEvent?.(new Event('click'));
-          }
-        }
+        this.setFilter(filter);
       });
     });
 
     const filterTabsContainer = document.getElementById('filter-tabs');
     filterTabsContainer?.addEventListener('keydown', (e: Event) => {
       const ke = e as KeyboardEvent;
-      if (ke.key !== 'ArrowRight' && ke.key !== 'ArrowLeft') return;
-      if (ke.defaultPrevented) return;
+      const supportedKeys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
+      if (!supportedKeys.includes(ke.key)) return;
 
-      const buttons = Array.from(
-        document.querySelectorAll<HTMLButtonElement>('#filter-tabs .segment-btn'),
-      );
+      const buttons = this.getFilterTabs();
       if (buttons.length === 0) return;
 
-      const currentIdx = buttons.findIndex(
-        (b) => b === ke.target || b === document.activeElement || b.classList.contains('active'),
-      );
-      let targetIndex = 0;
-      if (currentIdx >= 0) {
-        if (ke.key === 'ArrowRight') {
-          targetIndex = (currentIdx + 1) % buttons.length;
-        } else if (ke.key === 'ArrowLeft') {
-          targetIndex = (currentIdx - 1 + buttons.length) % buttons.length;
-        }
-      }
+      const targetEl = ke.target as HTMLElement | null;
+      let currentIdx = buttons.findIndex((b) => b === targetEl || b === document.activeElement);
+      if (currentIdx < 0) currentIdx = buttons.findIndex((b) => b.classList.contains('active'));
+      if (currentIdx < 0) currentIdx = 0;
+
+      let targetIndex = currentIdx;
+      if (ke.key === 'ArrowRight') targetIndex = (currentIdx + 1) % buttons.length;
+      else if (ke.key === 'ArrowLeft') targetIndex = (currentIdx - 1 + buttons.length) % buttons.length;
+      else if (ke.key === 'Home') targetIndex = 0;
+      else if (ke.key === 'End') targetIndex = buttons.length - 1;
 
       ke.preventDefault?.();
       const targetBtn = buttons[targetIndex];
       targetBtn?.focus?.();
-      if (typeof targetBtn?.click === 'function') {
-        targetBtn.click();
-      } else {
-        targetBtn?.dispatchEvent?.(new Event('click'));
-      }
+      const nextFilter = targetBtn?.getAttribute('data-filter') as typeof this.currentFilter | null;
+      if (nextFilter) this.setFilter(nextFilter, buttons);
     });
 
     // Search Input
@@ -149,10 +325,9 @@ export class DashboardController {
         }
       }
 
-      if (ke.key === '/' && !ke.ctrlKey && !ke.metaKey && !ke.altKey) {
+      if (ke.key === '/' && (ke.altKey || ke.ctrlKey || ke.metaKey)) {
         const activeTag = (activeEl?.tagName || targetEl?.tagName || '').toLowerCase();
-        const isInputFocused =
-          activeTag === 'input' || activeTag === 'select' || activeTag === 'textarea';
+        const isInputFocused = activeTag === 'input' || activeTag === 'select' || activeTag === 'textarea';
 
         if (!isInputFocused) {
           ke.preventDefault?.();
@@ -168,31 +343,51 @@ export class DashboardController {
       this.renderTasks();
     });
 
-    // Clear Completed Button
-    document.getElementById('btn-clear-completed')?.addEventListener('click', async () => {
-      try {
-        await chrome.runtime.sendMessage({ type: 'clearCompleted' });
-        this.tasks = this.tasks.filter(
-          (t) => t.state !== 'completed' && t.state !== 'cancelled' && t.state !== 'failed',
-        );
-        this.render();
-      } catch {}
+    // Non-destructive scoped clearing: completed is cleared independently from
+    // failed/cancelled (which retain error diagnostics until explicitly cleared).
+    document.getElementById('btn-clear-completed')?.addEventListener('click', () => {
+      void this.clearCompletedDownloads();
+    });
+    document.getElementById('btn-clear-failed-cancelled')?.addEventListener('click', () => {
+      void this.clearFailedCancelledDownloads();
+    });
+
+    // Empty-state escape hatch when a search/filter produces no matches.
+    document.getElementById('btn-clear-filters')?.addEventListener('click', () => {
+      this.resetFilters();
     });
 
     // Settings Button
     document.getElementById('btn-open-settings')?.addEventListener('click', () => {
       chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
     });
+
+    // Retry the initial snapshot when the background service was unavailable.
+    document.getElementById('btn-dashboard-retry')?.addEventListener('click', () => {
+      void this.retryLoad();
+    });
   }
 
   private connectStreamingPort(): void {
+    if (this.disposed || this.uiPort !== null) return;
+
     try {
-      this.uiPort = chrome.runtime.connect({ name: 'viddock-ui' });
-      this.uiPort.onMessage.addListener(
+      const port = chrome.runtime.connect({ name: 'viddock-ui' });
+      this.uiPort = port;
+
+      port.onMessage.addListener(
         (msg: { type: string; tasks?: DownloadTask[]; task?: DownloadTask; taskId?: string }) => {
+          // Ignore late messages from a port that already disconnected.
+          if (this.uiPort !== port) return;
+          // A live message proves the port is healthy again.
+          this.reconnectAttempt = 0;
+          this.clearReconnectTimer();
+          this.setReconnecting(false);
+
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks)) {
-            this.tasks = msg.tasks;
-            this.render();
+            this.stateError = null;
+            this.applyTasks(msg.tasks);
+            this.updateStatusPanels();
           } else if (msg.type === 'task.update' && msg.task) {
             const idx = this.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -200,31 +395,139 @@ export class DashboardController {
             } else {
               this.tasks.push(msg.task);
             }
-            this.render();
+            this.applyTasks(this.tasks);
           } else if (msg.type === 'task.remove' && msg.taskId) {
             this.tasks = this.tasks.filter((t) => t.id !== msg.taskId);
-            this.render();
+            this.applyTasks(this.tasks, true);
           }
         },
       );
-    } catch {}
+      port.onDisconnect.addListener(() => {
+        if (this.uiPort !== port) return;
+        this.uiPort = null;
+        // Polling takes over immediately so progress does not freeze while
+        // the service worker is suspended or restarting.
+        this.syncPolling();
+        this.scheduleReconnect();
+      });
+    } catch {
+      this.uiPort = null;
+      this.syncPolling();
+      this.scheduleReconnect();
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer !== null) return;
+    this.setReconnecting(true);
+    const delay = computeReconnectDelay(this.reconnectAttempt);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 10);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed) return;
+      this.connectStreamingPort();
+      // Refresh from the service worker snapshot after reconnecting.
+      void this.refreshTasks();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer === null) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
   }
 
   private async fetchInitialState(): Promise<void> {
     try {
+      await this.refreshTasks();
+    } finally {
+      this.setLoading(false);
+      this.updateStatusPanels();
+    }
+  }
+
+  private async retryLoad(): Promise<void> {
+    this.stateError = null;
+    this.setLoading(true);
+    this.updateStatusPanels();
+    try {
+      await this.refreshTasks();
+    } finally {
+      this.setLoading(false);
+      this.updateStatusPanels();
+    }
+  }
+
+  private setLoading(loading: boolean): void {
+    this.loading = loading;
+    document.getElementById('dashboard-loading')?.classList.toggle('hidden', !loading);
+  }
+
+  private setReconnecting(reconnecting: boolean): void {
+    this.reconnecting = reconnecting;
+    document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !reconnecting);
+  }
+
+  private updateStatusPanels(): void {
+    const errorBanner = document.getElementById('dashboard-error-banner');
+    const errorText = document.getElementById('dashboard-error-text');
+    if (errorText) {
+      errorText.textContent = this.stateError ? `Could not load downloads: ${this.stateError}` : '';
+    }
+    errorBanner?.classList.toggle('hidden', this.stateError === null);
+    document.getElementById('dashboard-loading')?.classList.toggle('hidden', !this.loading);
+    document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !this.reconnecting);
+  }
+
+  private async refreshTasks(): Promise<void> {
+    if (this.refreshInFlight) return;
+    this.refreshInFlight = true;
+    try {
       const res = await chrome.runtime.sendMessage<unknown, BgResponse<PopupState>>({
         type: 'getState',
       });
-      if (res && res.ok) {
-        this.tasks = res.data.tasks || [];
-        this.render();
+      if (res && res.ok && res.data) {
+        this.stateError = null;
+        this.setReconnecting(false);
+        this.applyTasks(res.data.tasks || []);
+      } else {
+        // Keep the last known snapshot; polling/reconnect will retry.
+        this.stateError = res && !res.ok ? res.error : 'The background service did not return a state snapshot.';
       }
-    } catch {}
+    } catch (error) {
+      this.stateError = describeUiError(error);
+    } finally {
+      this.refreshInFlight = false;
+      this.updateStatusPanels();
+      this.syncPolling();
+    }
   }
 
-  private render(): void {
-    this.renderStats();
-    this.renderTasks();
+  private syncPolling(): void {
+    if (this.disposed) {
+      this.stopPolling();
+      return;
+    }
+    const hasActiveTasks = this.tasks.some((task) => isActive(task.state));
+    const shouldPoll = this.uiPort === null || hasActiveTasks;
+    if (shouldPoll) {
+      this.startPolling();
+    } else {
+      this.stopPolling();
+    }
+  }
+
+  private startPolling(): void {
+    if (this.pollTimer !== null) return;
+    this.pollTimer = setInterval(() => {
+      void this.refreshTasks();
+    }, 1500);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer === null) return;
+    clearInterval(this.pollTimer);
+    this.pollTimer = null;
   }
 
   private renderStats(): void {
@@ -240,12 +543,26 @@ export class DashboardController {
     if (totalEl) totalEl.textContent = String(this.tasks.length);
   }
 
-  private renderTasks(): void {
-    const container = document.getElementById('tasks-container');
-    const emptyState = document.getElementById('dashboard-empty-state');
-    if (!container || !emptyState) return;
+  private render(): void {
+    this.renderStats();
+    this.updateClearButtons();
+    this.renderTasks();
+    this.syncPolling();
+  }
 
-    // Filter
+  /** Apply a task snapshot, skipping DOM work when the visible snapshot is unchanged. */
+  private applyTasks(tasks: DownloadTask[], force = false): void {
+    const signature = tasks.map(taskSnapshotSignature).join('\n');
+    this.tasks = tasks;
+    if (!force && signature === this.lastSnapshotSignature) {
+      this.syncPolling();
+      return;
+    }
+    this.lastSnapshotSignature = signature;
+    this.render();
+  }
+
+  private getFilteredTasks(): DownloadTask[] {
     let filtered = this.tasks.filter((task) => {
       if (this.currentFilter === 'active') return isActive(task.state);
       if (this.currentFilter === 'queued') return task.state === 'queued';
@@ -254,7 +571,6 @@ export class DashboardController {
       return true;
     });
 
-    // Search query
     if (this.searchQuery) {
       filtered = filtered.filter(
         (t) =>
@@ -264,7 +580,6 @@ export class DashboardController {
       );
     }
 
-    // Sort
     filtered.sort((a, b) => {
       switch (this.currentSort) {
         case 'newest':
@@ -279,35 +594,159 @@ export class DashboardController {
           return 0;
       }
     });
+    return filtered;
+  }
+
+  private renderTasks(): void {
+    const container = document.getElementById('tasks-container');
+    const emptyState = document.getElementById('dashboard-empty-state');
+    if (!container || !emptyState) return;
+
+    const filtered = this.getFilteredTasks();
+    const focused = this.captureFocus(container);
+    const scrollTop = this.getScrollTop();
 
     if (filtered.length === 0) {
       container.innerHTML = '';
-      emptyState.classList.remove('hidden');
+      this.renderEmptyState(emptyState);
+      this.restoreScroll(scrollTop);
       return;
     }
 
-    emptyState.classList.add('hidden');
-    container.innerHTML = '';
+    this.hideEmptyState(emptyState);
 
-    for (const task of filtered) {
-      container.appendChild(this.createTaskCard(task));
+    // Patch existing cards in place when id+state line up (progress updates
+    // are the hot path and must not touch focusable buttons).
+    const existing = Array.from(container.querySelectorAll<HTMLElement>('.task-card'));
+    const canPatch =
+      existing.length === filtered.length &&
+      filtered.every((task, index) => {
+        const card = existing[index];
+        return card?.getAttribute('data-task-id') === task.id && card?.getAttribute('data-task-state') === task.state;
+      });
+
+    if (canPatch) {
+      filtered.forEach((task, index) => this.updateTaskCard(existing[index]!, task));
+    } else {
+      container.innerHTML = '';
+      for (const task of filtered) {
+        container.appendChild(this.createTaskCard(task));
+      }
     }
+
+    this.restoreFocus(container, focused);
+    this.restoreScroll(scrollTop);
+  }
+
+  private renderEmptyState(emptyState: HTMLElement): void {
+    const hasFilters = Boolean(this.searchQuery) || this.currentFilter !== 'all';
+    const title = document.getElementById('dashboard-empty-title');
+    const desc = document.getElementById('dashboard-empty-desc');
+    const clearBtn = document.getElementById('btn-clear-filters');
+    if (title) {
+      title.textContent = hasFilters ? 'No downloads match your search or filter' : 'No Download Tasks Found';
+    }
+    if (desc) {
+      desc.textContent = hasFilters
+        ? 'Try a different search, or clear the search and filter to see all downloads.'
+        : 'Start downloading video streams from the VidDock extension popup to track their real-time progress here.';
+    }
+    clearBtn?.classList.toggle('hidden', !hasFilters);
+    emptyState.classList.remove('hidden');
+  }
+
+  private hideEmptyState(emptyState: HTMLElement): void {
+    emptyState.classList.add('hidden');
+    document.getElementById('btn-clear-filters')?.classList.add('hidden');
+  }
+
+  private resetFilters(): void {
+    const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
+    if (searchInput) searchInput.value = '';
+    this.searchQuery = '';
+    this.setFilter('all');
+    searchInput?.focus?.();
+  }
+
+  private isFocusInside(container: HTMLElement, element: Element): boolean {
+    let node: Element | null = element;
+    while (node) {
+      if (node === container) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  private closestTaskCard(element: Element): HTMLElement | null {
+    let node: Element | null = element;
+    while (node) {
+      if (node.classList && node.classList.contains('task-card')) return node as HTMLElement;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  /** Stable descriptor for the focused control, so it can survive a rebuild. */
+  private captureFocus(container: HTMLElement): FocusDescriptor | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || active === document.body || !this.isFocusInside(container, active)) return null;
+    const card = this.closestTaskCard(active);
+    const taskId = card?.getAttribute('data-task-id');
+    if (!taskId) return null;
+    return { taskId, action: active.getAttribute('data-action') || '' };
+  }
+
+  private restoreFocus(container: HTMLElement, descriptor: FocusDescriptor | null): void {
+    if (!descriptor) return;
+    const card = Array.from(container.querySelectorAll<HTMLElement>('.task-card')).find(
+      (candidate) => candidate.getAttribute('data-task-id') === descriptor.taskId,
+    );
+    if (!card) return;
+    const target = descriptor.action ? card.querySelector<HTMLElement>(`[data-action="${descriptor.action}"]`) : null;
+    (target ?? card.querySelector<HTMLElement>('button'))?.focus?.();
+  }
+
+  private getScrollTop(): number {
+    if (typeof window !== 'undefined' && typeof window.scrollY === 'number') return window.scrollY;
+    const scrolling = typeof document !== 'undefined' ? (document.scrollingElement as HTMLElement | null) : null;
+    return scrolling?.scrollTop ?? 0;
+  }
+
+  private restoreScroll(scrollTop: number): void {
+    if (!scrollTop || scrollTop <= 0) return;
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, scrollTop);
+      return;
+    }
+    const scrolling = typeof document !== 'undefined' ? (document.scrollingElement as HTMLElement | null) : null;
+    if (scrolling) scrolling.scrollTop = scrollTop;
   }
 
   private createTaskCard(task: DownloadTask): HTMLElement {
     const card = document.createElement('div');
     card.className = 'task-card';
+    card.setAttribute('data-task-id', task.id);
+    card.setAttribute('data-task-state', task.state);
 
     // Header
     const header = document.createElement('div');
     header.className = 'task-header';
 
+    const posterUrl =
+      (task as unknown as { posterUrl?: string; thumbnail?: string }).posterUrl ||
+      (task as unknown as { posterUrl?: string; thumbnail?: string }).thumbnail;
+    if (posterUrl) {
+      header.appendChild(this.createPosterThumbnail(posterUrl, task));
+    }
+
     const info = document.createElement('div');
     info.className = 'task-info';
 
-    const title = document.createElement('h3');
+    const title = document.createElement('h2');
     title.className = 'task-title';
     title.textContent = task.title;
+    title.title = task.title;
     info.appendChild(title);
 
     const meta = document.createElement('div');
@@ -349,94 +788,113 @@ export class DashboardController {
     const actions = document.createElement('div');
     actions.className = 'task-actions';
 
+    const addAction = (
+      action: string,
+      label: string,
+      className: string,
+      onClick: () => void,
+      ariaLabel = `${label}: ${task.title}`,
+    ): HTMLButtonElement => {
+      const button = document.createElement('button');
+      button.className = className;
+      button.textContent = label;
+      button.setAttribute('data-action', action);
+      button.setAttribute('aria-label', ariaLabel);
+      button.addEventListener('click', onClick);
+      actions.appendChild(button);
+      return button;
+    };
+
     if (isActive(task.state)) {
       if (task.isLive) {
-        const btnStop = document.createElement('button');
-        btnStop.className = 'btn-primary btn-sm btn-stop';
-        btnStop.textContent = 'Stop & Save';
-        btnStop.addEventListener('click', () => this.executeAction(task.id, 'stop'));
-        actions.appendChild(btnStop);
+        addAction(
+          'stop',
+          'Stop & Save',
+          'btn-primary btn-sm btn-stop',
+          () => this.executeAction(task.id, 'stop'),
+          `Stop and save live recording: ${task.title}`,
+        );
+      } else {
+        // The native host rejects pause for live captures; only Stop & Save
+        // (and Cancel) are valid actions for an active live task.
+        addAction(
+          'pause',
+          'Pause',
+          'btn-secondary btn-sm btn-pause',
+          () => this.executeAction(task.id, 'pause'),
+          `Pause download: ${task.title}`,
+        );
       }
-
-      const btnPause = document.createElement('button');
-      btnPause.className = 'btn-secondary btn-sm';
-      btnPause.textContent = 'Pause';
-      btnPause.addEventListener('click', () => this.executeAction(task.id, 'pause'));
-      actions.appendChild(btnPause);
-
-      const btnCancel = document.createElement('button');
-      btnCancel.className = 'btn-danger btn-sm';
-      btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => this.executeAction(task.id, 'cancel'));
-      actions.appendChild(btnCancel);
+      addAction(
+        'cancel',
+        'Cancel',
+        'btn-danger btn-sm btn-cancel',
+        () => this.executeAction(task.id, 'cancel'),
+        `Cancel download: ${task.title}`,
+      );
     } else if (task.state === 'paused') {
-      const btnResume = document.createElement('button');
-      btnResume.className = 'btn-primary btn-sm';
-      btnResume.textContent = 'Resume';
-      btnResume.addEventListener('click', () => this.executeAction(task.id, 'resume'));
-      actions.appendChild(btnResume);
-
-      const btnCancel = document.createElement('button');
-      btnCancel.className = 'btn-danger btn-sm';
-      btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => this.executeAction(task.id, 'cancel'));
-      actions.appendChild(btnCancel);
+      if (task.isLive) {
+        // A live DVR window advances; resuming would lose continuity. Offer an explicit new capture.
+        addAction(
+          'retry',
+          'Start New',
+          'btn-primary btn-sm',
+          () => this.executeAction(task.id, 'retry'),
+          `Start a new live capture for ${task.title}`,
+        );
+      } else {
+        addAction('resume', 'Resume', 'btn-primary btn-sm', () => this.executeAction(task.id, 'resume'));
+      }
+      addAction(
+        'cancel',
+        'Cancel',
+        'btn-danger btn-sm btn-cancel',
+        () => this.executeAction(task.id, 'cancel'),
+        `Cancel download: ${task.title}`,
+      );
     } else if (task.state === 'completed') {
       if (task.outputPath) {
-        const btnOpen = document.createElement('button');
-        btnOpen.className = 'btn-secondary btn-sm';
-        btnOpen.textContent = 'Open';
-        btnOpen.addEventListener('click', () => this.executeAction(task.id, 'open'));
-        actions.appendChild(btnOpen);
-
-        const btnReveal = document.createElement('button');
-        btnReveal.className = 'btn-secondary btn-sm';
-        btnReveal.textContent = 'Reveal';
-        btnReveal.addEventListener('click', () => this.executeAction(task.id, 'reveal'));
-        actions.appendChild(btnReveal);
+        addAction('open', 'Open', 'btn-secondary btn-sm', () => this.executeAction(task.id, 'open'));
+        addAction('reveal', 'Reveal', 'btn-secondary btn-sm', () => this.executeAction(task.id, 'reveal'));
       }
-
-      const btnRemove = document.createElement('button');
-      btnRemove.className = 'icon-button btn-remove';
-      btnRemove.title = 'Remove from list';
-      btnRemove.setAttribute('aria-label', 'Remove from list');
-      btnRemove.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
-      btnRemove.addEventListener('click', () => this.executeAction(task.id, 'remove'));
-      actions.appendChild(btnRemove);
+      const btnRedownload = addAction(
+        'redownload',
+        'Download again',
+        'btn-secondary btn-sm btn-redownload',
+        () => {
+          void this.redownloadTask(task, btnRedownload);
+        },
+        `Download again: ${task.title}`,
+      );
+      this.appendRemoveButton(actions, task);
     } else if (task.state === 'queued') {
-      const btnStart = document.createElement('button');
-      btnStart.className = 'btn-primary btn-sm btn-start';
-      btnStart.textContent = 'Force Start';
-      btnStart.addEventListener('click', () => this.executeAction(task.id, 'force-start'));
-      actions.appendChild(btnStart);
-
-      const btnCancel = document.createElement('button');
-      btnCancel.className = 'btn-secondary btn-sm btn-cancel';
-      btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => this.executeAction(task.id, 'cancel'));
-      actions.appendChild(btnCancel);
-
-      const btnRemove = document.createElement('button');
-      btnRemove.className = 'icon-button btn-remove';
-      btnRemove.title = 'Remove';
-      btnRemove.setAttribute('aria-label', 'Remove');
-      btnRemove.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
-      btnRemove.addEventListener('click', () => this.executeAction(task.id, 'remove'));
-      actions.appendChild(btnRemove);
+      const isInterruptedRecovery = task.interrupted === true;
+      // "Start Now" is a secondary convenience action, except for tasks that
+      // were interrupted by a host disconnect — there it is the recovery CTA.
+      addAction(
+        'force-start',
+        'Start Now',
+        `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
+        () => this.executeAction(task.id, 'force-start'),
+        isInterruptedRecovery ? `Resume interrupted download ${task.title}` : `Start ${task.title} now`,
+      );
+      addAction(
+        'cancel',
+        'Cancel',
+        'btn-secondary btn-sm btn-cancel',
+        () => this.executeAction(task.id, 'cancel'),
+        `Cancel download: ${task.title}`,
+      );
+      this.appendRemoveButton(actions, task);
     } else if (task.state === 'failed' || task.state === 'cancelled') {
-      const btnRetry = document.createElement('button');
-      btnRetry.className = 'btn-secondary btn-sm btn-retry';
-      btnRetry.textContent = 'Retry';
-      btnRetry.addEventListener('click', () => this.executeAction(task.id, 'retry'));
-      actions.appendChild(btnRetry);
-
-      const btnRemove = document.createElement('button');
-      btnRemove.className = 'icon-button btn-remove';
-      btnRemove.title = 'Remove';
-      btnRemove.setAttribute('aria-label', 'Remove');
-      btnRemove.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
-      btnRemove.addEventListener('click', () => this.executeAction(task.id, 'remove'));
-      actions.appendChild(btnRemove);
+      addAction(
+        'retry',
+        'Retry',
+        'btn-secondary btn-sm btn-retry',
+        () => this.executeAction(task.id, 'retry'),
+        `Retry download: ${task.title}`,
+      );
+      this.appendRemoveButton(actions, task);
     }
 
     header.appendChild(actions);
@@ -495,39 +953,270 @@ export class DashboardController {
       card.appendChild(errBanner);
     }
 
-    // Progress Section
-    const progressSection = document.createElement('div');
-    progressSection.className = 'task-progress-section';
+    // Progress Section (determinate, or indeterminate for live/unknown totals)
+    card.appendChild(this.buildProgressSection(task));
 
+    return card;
+  }
+
+  /** Poster thumbnails are attacker-influenced; only first-party safe URLs get img.src. */
+  private createPosterThumbnail(rawUrl: string, task: DownloadTask): HTMLElement {
+    const container = document.createElement('div');
+    container.className = 'task-thumbnail-container';
+    const safeUrl = sanitizePosterUrl(rawUrl, task.pageUrl, task.sourceUrl);
+    if (!safeUrl) {
+      container.appendChild(this.createThumbnailFallback());
+      return container;
+    }
+    const img = document.createElement('img');
+    img.className = 'task-thumbnail';
+    img.width = 80;
+    img.height = 50;
+    img.alt = `Thumbnail for ${task.title}`;
+    img.referrerPolicy = 'no-referrer';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.onerror = () => {
+      img.replaceWith(this.createThumbnailFallback());
+    };
+    img.src = safeUrl;
+    container.appendChild(img);
+    return container;
+  }
+
+  private createThumbnailFallback(): HTMLElement {
+    const fallback = document.createElement('div');
+    fallback.className = 'task-thumbnail-fallback';
+    fallback.setAttribute('aria-hidden', 'true');
+    fallback.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="4"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" fill-opacity="0.3"/></svg>`;
+    return fallback;
+  }
+
+  private appendRemoveButton(actions: HTMLElement, task: DownloadTask): void {
+    const button = document.createElement('button');
+    button.className = 'icon-button btn-remove';
+    button.title = 'Remove download';
+    button.setAttribute('data-action', 'remove');
+    button.setAttribute('aria-label', `Remove download: ${task.title}`);
+    button.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
+    button.addEventListener('click', () => this.executeAction(task.id, 'remove'));
+    actions.appendChild(button);
+  }
+
+  private liveProgressText(task: DownloadTask): string {
+    return `Live capture — ${formatBytes(task.progress?.bytesDownloaded)} captured`;
+  }
+
+  private progressLeftText(task: DownloadTask): string {
+    if (isIndeterminateProgress(task)) {
+      return `${formatBytes(task.progress?.bytesDownloaded)} captured`;
+    }
+    const percent = Math.round(task.progress?.percent || 0);
+    return `${percent}% • ${formatBytes(task.progress?.bytesDownloaded)} of ${formatBytes(task.outputBytes || task.progress?.totalBytes)}`;
+  }
+
+  private progressRightText(task: DownloadTask): string {
+    const speed = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
+    if (isIndeterminateProgress(task)) {
+      const elapsedMs = task.progress?.elapsedMs;
+      const elapsed = elapsedMs ? `${formatDuration(Math.round(elapsedMs / 1000))} elapsed` : '';
+      return [speed, elapsed].filter(Boolean).join(' • ');
+    }
+    const eta = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
+    return [speed, eta].filter(Boolean).join(' • ');
+  }
+
+  private buildProgressSection(task: DownloadTask): HTMLElement {
+    const section = document.createElement('div');
+    section.className = 'task-progress-section';
+
+    const indeterminate = isIndeterminateProgress(task);
     const track = document.createElement('div');
-    track.className = 'progress-track';
+    track.className = `progress-track${indeterminate ? ' indeterminate' : ''}`;
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
 
     const fill = document.createElement('div');
-    fill.className = `progress-fill ${task.state === 'completed' ? 'success' : task.state === 'failed' ? 'failed' : ''}`;
-    fill.style.width = `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
+    if (indeterminate) {
+      track.setAttribute('aria-valuetext', this.liveProgressText(task));
+      track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
+      fill.className = 'progress-fill indeterminate';
+      fill.style.width = '';
+    } else {
+      const percent = Math.round(task.progress?.percent || 0);
+      track.setAttribute('aria-valuenow', String(percent));
+      track.setAttribute('aria-label', `Download progress for ${task.title}`);
+      if (task.state === 'failed') track.setAttribute('aria-valuetext', `Failed at ${percent}%`);
+      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : ''}`;
+      fill.style.width = `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
+    }
     track.appendChild(fill);
-    progressSection.appendChild(track);
+    section.appendChild(track);
 
     const metaRow = document.createElement('div');
     metaRow.className = 'task-progress-meta';
 
-    const percentText = `${Math.round(task.progress?.percent || 0)}%`;
-    const bytesText = `${formatBytes(task.progress?.bytesDownloaded)} of ${formatBytes(task.outputBytes || task.progress?.totalBytes)}`;
-    const speedText = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
-    const etaText = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
-
     const leftMeta = document.createElement('span');
-    leftMeta.textContent = `${percentText} • ${bytesText}`;
+    leftMeta.className = 'task-progress-left';
+    leftMeta.textContent = this.progressLeftText(task);
     metaRow.appendChild(leftMeta);
 
     const rightMeta = document.createElement('span');
-    rightMeta.textContent = [speedText, etaText].filter(Boolean).join(' • ');
+    rightMeta.className = 'task-progress-right';
+    rightMeta.textContent = this.progressRightText(task);
     metaRow.appendChild(rightMeta);
 
-    progressSection.appendChild(metaRow);
-    card.appendChild(progressSection);
+    section.appendChild(metaRow);
+    return section;
+  }
 
-    return card;
+  /** Cheap in-place update for the hot progress path (no focusable DOM replaced). */
+  private updateTaskCard(card: HTMLElement, task: DownloadTask): void {
+    card.setAttribute('data-task-state', task.state);
+    const titleEl = card.querySelector<HTMLElement>('.task-title');
+    if (titleEl && titleEl.textContent !== task.title) {
+      titleEl.textContent = task.title;
+      titleEl.title = task.title;
+    }
+    this.updateProgressSection(card, task);
+  }
+
+  private updateProgressSection(card: HTMLElement, task: DownloadTask): void {
+    const track = card.querySelector<HTMLElement>('.progress-track');
+    const fill = card.querySelector<HTMLElement>('.progress-fill');
+    const left = card.querySelector<HTMLElement>('.task-progress-left');
+    const right = card.querySelector<HTMLElement>('.task-progress-right');
+    const indeterminate = isIndeterminateProgress(task);
+    const percent = Math.round(task.progress?.percent || 0);
+
+    if (track) {
+      if (indeterminate) {
+        track.removeAttribute('aria-valuenow');
+        track.setAttribute('aria-valuetext', this.liveProgressText(task));
+        track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
+        track.classList.add('indeterminate');
+      } else {
+        track.setAttribute('aria-valuenow', String(percent));
+        track.setAttribute('aria-label', `Download progress for ${task.title}`);
+        track.classList.remove('indeterminate');
+        if (task.state === 'failed') track.setAttribute('aria-valuetext', `Failed at ${percent}%`);
+        else track.removeAttribute('aria-valuetext');
+      }
+    }
+    if (fill) {
+      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : indeterminate ? ' indeterminate' : ''}`;
+      fill.style.width = indeterminate ? '' : `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
+    }
+    if (left) left.textContent = this.progressLeftText(task);
+    if (right) right.textContent = this.progressRightText(task);
+  }
+
+  private showStatus(message: string, kind: 'success' | 'error' = 'success'): void {
+    const el = document.getElementById('dashboard-status');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.remove('hidden', 'dashboard-status-error', 'dashboard-status-success');
+    el.classList.add(kind === 'error' ? 'dashboard-status-error' : 'dashboard-status-success');
+    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    el.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
+    if (this.statusTimer !== null) clearTimeout(this.statusTimer);
+    this.statusTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      this.statusTimer = null;
+    }, 6000);
+  }
+
+  /** Keep the two clear affordances scoped and in sync with the task snapshot. */
+  private updateClearButtons(): void {
+    const counts = countFinishedTasks(this.tasks);
+    const completedBtn = document.getElementById('btn-clear-completed') as HTMLButtonElement | null;
+    if (completedBtn) {
+      completedBtn.textContent = 'Clear completed';
+      completedBtn.disabled = counts.completed === 0;
+    }
+    const secondaryBtn = document.getElementById('btn-clear-failed-cancelled') as HTMLButtonElement | null;
+    if (secondaryBtn) {
+      const failedCancelled = counts.failed + counts.cancelled;
+      secondaryBtn.textContent = `Clear failed & cancelled (${failedCancelled})`;
+      secondaryBtn.classList.toggle('hidden', failedCancelled === 0);
+      secondaryBtn.disabled = failedCancelled === 0;
+    }
+  }
+
+  private confirmDestructive(message: string): boolean {
+    if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
+    return window.confirm(message);
+  }
+
+  /** Clear only completed tasks; failed/cancelled diagnostics are left intact. */
+  private async clearCompletedDownloads(): Promise<void> {
+    const counts = countFinishedTasks(this.tasks);
+    if (counts.completed === 0) {
+      this.showStatus('No completed downloads to clear.');
+      return;
+    }
+    if (!this.confirmDestructive(completedClearConfirmation(counts.completed))) return;
+    await this.sendClearFinished(['completed'], counts.completed);
+  }
+
+  /** Clear failed/cancelled only after an exact-count confirmation. */
+  private async clearFailedCancelledDownloads(): Promise<void> {
+    const counts = countFinishedTasks(this.tasks);
+    const total = counts.failed + counts.cancelled;
+    if (total === 0) {
+      this.showStatus('No failed or cancelled downloads to clear.');
+      return;
+    }
+    if (!this.confirmDestructive(failedCancelledClearConfirmation(counts.failed, counts.cancelled))) return;
+    await this.sendClearFinished(['failed', 'cancelled'], total);
+  }
+
+  private async sendClearFinished(scopes: ClearFinishedScope[], localCount: number): Promise<void> {
+    try {
+      // Round-2 background contract; typed locally so this UI does not depend
+      // on a shared-type change. The legacy `clearCompleted` is no longer used.
+      const message: { type: 'clearFinished'; scopes: ClearFinishedScope[] } = { type: 'clearFinished', scopes };
+      const res = (await chrome.runtime.sendMessage(message)) as
+        { ok?: boolean; data?: { removed?: number }; error?: string } | undefined;
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'The background service rejected the clear request.');
+      }
+      const removed = typeof res?.data?.removed === 'number' ? res.data.removed : localCount;
+      this.tasks = this.tasks.filter((task) => !scopes.includes(task.state as ClearFinishedScope));
+      this.applyTasks(this.tasks, true);
+      this.showStatus(`Removed ${removed} finished download${removed === 1 ? '' : 's'}.`);
+    } catch (error) {
+      this.showStatus(`Could not clear finished downloads: ${describeUiError(error)}`, 'error');
+    }
+  }
+
+  /** Ask the background to start a fresh download from a finished task's stored request. */
+  private async redownloadTask(task: DownloadTask, button?: HTMLButtonElement): Promise<void> {
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Starting…';
+    }
+    try {
+      // Message contract owned by the background workstream; typed locally so
+      // this UI does not depend on a shared-type change.
+      const message: { type: 'redownload'; taskId: string } = { type: 'redownload', taskId: task.id };
+      const res = (await chrome.runtime.sendMessage(message)) as { ok?: boolean; error?: string } | undefined;
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'The background service rejected the re-download request.');
+      }
+      this.showStatus(`Queued a new download for “${task.title}”.`);
+      if (button) {
+        button.disabled = false;
+        button.textContent = 'Download again';
+      }
+    } catch (error) {
+      this.showStatus(`Could not start a new download: ${describeUiError(error)}`, 'error');
+      if (button) {
+        button.disabled = false;
+        button.textContent = 'Download again';
+      }
+    }
   }
 
   private async executeAction(

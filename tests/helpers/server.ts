@@ -95,8 +95,25 @@ export class TestServer {
         return;
       }
     }
-    const file = path.join(this.root, urlPath);
-    if (!file.startsWith(this.root) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    const cleanPath = urlPath.replace(/^[/\\]+/, '');
+    let file = path.join(this.root, cleanPath);
+    let resolvedRoot = path.resolve(this.root);
+    let resolvedFile = path.resolve(file);
+    if (!fs.existsSync(file)) {
+      const baseName = path.basename(cleanPath);
+      const rootFallback = path.resolve(this.root, '..', '..', baseName);
+      if (fs.existsSync(rootFallback) && fs.statSync(rootFallback).isFile()) {
+        file = rootFallback;
+        resolvedRoot = path.resolve(this.root, '..', '..');
+        resolvedFile = path.resolve(file);
+      }
+    }
+    const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    if (
+      !(resolvedFile.startsWith(rootWithSep) || resolvedFile === resolvedRoot) ||
+      !fs.existsSync(file) ||
+      !fs.statSync(file).isFile()
+    ) {
       this.record(req, 404);
       res.writeHead(404).end('not found');
       return;
