@@ -130,9 +130,7 @@ describe('packages/native-host: plans.ts', () => {
       };
 
       const res = await assembleStream(stream);
-      expect(res.totalParts).toBe(3);
-      expect(res.assembledParts).toBe(2);
-      expect(res.skippedParts).toBe(1);
+      expect(res).toEqual({ skippedParts: 1 });
 
       expect(fs.existsSync(stream.file)).toBe(true);
       expect(fs.readFileSync(stream.file, 'utf8')).toBe('PART1_CONTENT_PART2_CONTENT');
@@ -146,7 +144,7 @@ describe('packages/native-host: plans.ts', () => {
         parts: [{ url: 'http://example.com/direct.mp4', dest: part1 }],
       };
       const directRes = await assembleStream(directStream);
-      expect(directRes.assembledParts).toBe(1);
+      expect(directRes).toEqual({ skippedParts: 0 });
 
       // All missing parts throws BAD_MEDIA
       const allMissingStream: StreamPlan = {

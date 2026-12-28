@@ -569,14 +569,12 @@ export function decryptSegment(data: Buffer, key: Buffer, iv: Buffer): Buffer {
 }
 
 export interface AssembleResult {
-  totalParts: number;
-  assembledParts: number;
   skippedParts: number;
 }
 
 /** Concatenate downloaded parts into the stream file. */
 export async function assembleStream(stream: StreamPlan): Promise<AssembleResult> {
-  if (stream.direct) return { totalParts: stream.parts.length, assembledParts: stream.parts.length, skippedParts: 0 };
+  if (stream.direct) return { skippedParts: 0 };
   const tmp = `${stream.file}.assembling`;
   let outHandle: fs.promises.FileHandle | undefined;
   let assembledParts = 0;
@@ -620,5 +618,5 @@ export async function assembleStream(stream: StreamPlan): Promise<AssembleResult
     throw new UserFacingError('No stream segments could be assembled', 'BAD_MEDIA');
   }
   await fs.promises.rename(tmp, stream.file);
-  return { totalParts: stream.parts.length, assembledParts, skippedParts };
+  return { skippedParts };
 }

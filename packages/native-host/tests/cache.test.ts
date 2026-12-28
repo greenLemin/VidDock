@@ -9,7 +9,6 @@ import { encodeMessage, MessageDecoder } from '../src/framing.ts';
 import {
   clearInactiveWorkDirs,
   DEFAULT_WORK_DIR_MAX_AGE_MS,
-  getWorkDirCacheBytes,
   getWorkDirCacheInfo,
   pruneWorkDirs,
   TaskManager,
@@ -62,7 +61,7 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     expect(fs.existsSync(keptDir)).toBe(true);
   });
 
-  it('getWorkDirCacheInfo and getWorkDirCacheBytes accurately measure total directory size', async () => {
+  it('getWorkDirCacheInfo accurately measures total directory size and count', async () => {
     const taskDir1 = path.join(workRoot, 'task_1');
     const taskDir2 = path.join(workRoot, 'task_2');
     fs.mkdirSync(taskDir1);
@@ -72,11 +71,8 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     fs.writeFileSync(path.join(taskDir1, 'part_002.ts'), Buffer.alloc(2048));
     fs.writeFileSync(path.join(taskDir2, 'audio.aac'), Buffer.alloc(4096));
 
-    const totalBytes = await getWorkDirCacheBytes(workRoot);
-    expect(totalBytes).toBe(1024 + 2048 + 4096);
-
     const info = await getWorkDirCacheInfo(workRoot);
-    expect(info.bytes).toBe(7168);
+    expect(info.bytes).toBe(1024 + 2048 + 4096);
     expect(info.dirCount).toBe(2);
   });
 

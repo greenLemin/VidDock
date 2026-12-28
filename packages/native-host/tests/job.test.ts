@@ -1004,7 +1004,7 @@ seg_init_0.ts
       assemble: async () => {
         assemblyStarted = true;
         await assemblyGate;
-        return { totalParts: 1, assembledParts: 1, skippedParts: 0 };
+        return { skippedParts: 0 };
       },
       onUpdate: () => {},
     });
@@ -1049,7 +1049,7 @@ seg_init_0.ts
       assemble: async () => {
         assemblyStarted = true;
         await assemblyGate;
-        return { totalParts: 1, assembledParts: 1, skippedParts: 0 };
+        return { skippedParts: 0 };
       },
       onUpdate: () => {},
     });

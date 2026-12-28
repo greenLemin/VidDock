@@ -80,13 +80,16 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     };
   }
 
-  it('exposes workRoot and clamps setMaxSimultaneous between 1 and 16', () => {
+  function findTask(manager: TaskManager, taskId: string): TaskInfo | undefined {
+    return manager.list().find((t) => t.id === taskId);
+  }
+
+  it('clamps setMaxSimultaneous between 1 and 16', () => {
     const manager = new TaskManager({
       workRoot,
       onUpdate: () => {},
     });
 
-    expect(manager.workRoot).toBe(workRoot);
     expect(manager.maxSimultaneous).toBe(3);
 
     manager.setMaxSimultaneous(0);
@@ -129,24 +132,24 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     manager.submit(makeRequest('job_4'));
 
     expect(startedOrder).toEqual(['job_1', 'job_2']);
-    expect(manager.get('job_1')?.state).toBe('downloading');
-    expect(manager.get('job_2')?.state).toBe('downloading');
-    expect(manager.get('job_3')?.state).toBe('queued');
-    expect(manager.get('job_4')?.state).toBe('queued');
+    expect(findTask(manager, 'job_1')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_2')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_3')?.state).toBe('queued');
+    expect(findTask(manager, 'job_4')?.state).toBe('queued');
 
     // Raising maxSimultaneous to 3 immediately schedules job_3
     manager.setMaxSimultaneous(3);
     expect(startedOrder).toEqual(['job_1', 'job_2', 'job_3']);
-    expect(manager.get('job_3')?.state).toBe('downloading');
-    expect(manager.get('job_4')?.state).toBe('queued');
+    expect(findTask(manager, 'job_3')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_4')?.state).toBe('queued');
 
     // Completing job_1 frees a slot and automatically starts job_4
     resolvers.get('job_1')?.();
     await new Promise((r) => setTimeout(r, 20));
 
-    expect(manager.get('job_1')?.state).toBe('completed');
+    expect(findTask(manager, 'job_1')?.state).toBe('completed');
     expect(startedOrder).toEqual(['job_1', 'job_2', 'job_3', 'job_4']);
-    expect(manager.get('job_4')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_4')?.state).toBe('downloading');
 
     // Finish remaining jobs
     resolvers.get('job_2')?.();
@@ -171,15 +174,15 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     manager.submit(req);
 
     const deadline = Date.now() + 4000;
-    while (manager.get('real_direct_1')?.state !== 'completed' && Date.now() < deadline) {
+    while (findTask(manager, 'real_direct_1')?.state !== 'completed' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
     }
 
-    const finalJob = manager.get('real_direct_1');
-    expect(finalJob?.state).toBe('completed');
-    expect(finalJob?.info.outputPath).toBeDefined();
-    expect(fs.existsSync(finalJob!.info.outputPath!)).toBe(true);
-    expect(finalJob?.info.outputBytes).toBe(39);
+    const finalTask = findTask(manager, 'real_direct_1');
+    expect(finalTask?.state).toBe('completed');
+    expect(finalTask?.outputPath).toBeDefined();
+    expect(fs.existsSync(finalTask!.outputPath!)).toBe(true);
+    expect(finalTask?.outputBytes).toBe(39);
     while (fs.existsSync(path.join(workRoot, 'real_direct_1')) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
     }
@@ -202,12 +205,12 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
     manager.submit(makeRequest('run_echo', '/direct-ok.mp4', 'run_1'));
     const deadline = Date.now() + 4000;
-    while (manager.get('run_echo')?.state !== 'completed' && Date.now() < deadline) {
+    while (findTask(manager, 'run_echo')?.state !== 'completed' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
     }
 
-    expect(manager.get('run_echo')?.state).toBe('completed');
-    expect(manager.get('run_echo')?.info.runId).toBe('run_1');
+    expect(findTask(manager, 'run_echo')?.state).toBe('completed');
+    expect(findTask(manager, 'run_echo')?.runId).toBe('run_1');
     const own = updates.filter((u) => u.id === 'run_echo');
     expect(own.length).toBeGreaterThan(0);
     expect(own.every((u) => u.runId === 'run_1')).toBe(true);
@@ -243,14 +246,14 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
     manager.submit(makeRequest('run_replace', '/direct-ok.mp4', 'run_new'));
     const deadline = Date.now() + 3000;
-    while (manager.get('run_replace')?.state !== 'completed' && Date.now() < deadline) {
+    while (findTask(manager, 'run_replace')?.state !== 'completed' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
 
     expect(started).toEqual(['run_old', 'run_new']);
     expect(oldJobs[0]?.state).toBe('cancelled');
-    expect(manager.get('run_replace')?.req.runId).toBe('run_new');
-    expect(manager.get('run_replace')?.state).toBe('completed');
+    expect(findTask(manager, 'run_replace')?.runId).toBe('run_new');
+    expect(findTask(manager, 'run_replace')?.state).toBe('completed');
   });
 
   it('deduplicates a duplicate start while the same runId is still active', async () => {
@@ -268,22 +271,23 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     const manager = new TaskManager({ workRoot, onUpdate: () => {} });
     manager.submit(makeRequest('run_dedupe', '/direct-ok.mp4', 'run_same'));
     const startedDeadline = Date.now() + 2000;
-    while (manager.get('run_dedupe')?.state !== 'downloading' && Date.now() < startedDeadline) {
+    while (findTask(manager, 'run_dedupe')?.state !== 'downloading' && Date.now() < startedDeadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
 
-    const first = manager.get('run_dedupe');
+    const first = findTask(manager, 'run_dedupe');
     const duplicate = manager.submit(makeRequest('run_dedupe', '/direct-ok.mp4', 'run_same'));
-    expect(manager.get('run_dedupe')).toBe(first);
+    expect(findTask(manager, 'run_dedupe')).toBe(first);
+    expect(duplicate).toBe(first);
     expect(duplicate.id).toBe('run_dedupe');
     expect(starts).toBe(1);
 
     finish?.();
     const doneDeadline = Date.now() + 2000;
-    while (manager.get('run_dedupe')?.state !== 'completed' && Date.now() < doneDeadline) {
+    while (findTask(manager, 'run_dedupe')?.state !== 'completed' && Date.now() < doneDeadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(manager.get('run_dedupe')?.state).toBe('completed');
+    expect(findTask(manager, 'run_dedupe')?.state).toBe('completed');
   });
 
   it('handles job failure on HTTP 404 and allows re-submitting a failed taskId', async () => {
@@ -298,23 +302,23 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     manager.submit(makeRequest('fail_then_retry', '/direct-fail.mp4'));
 
     const deadline = Date.now() + 5000;
-    while (manager.get('fail_then_retry')?.state !== 'failed' && Date.now() < deadline) {
+    while (findTask(manager, 'fail_then_retry')?.state !== 'failed' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    const failedJob = manager.get('fail_then_retry');
-    expect(failedJob?.state).toBe('failed');
-    expect(failedJob?.info.error).toContain('404');
+    const failedTask = findTask(manager, 'fail_then_retry');
+    expect(failedTask?.state).toBe('failed');
+    expect(failedTask?.error).toContain('404');
 
     // Re-submit the same taskId pointing to valid URL
     manager.submit(makeRequest('fail_then_retry', '/direct-ok.mp4'));
 
     const retryDeadline = Date.now() + 5000;
-    while (manager.get('fail_then_retry')?.state !== 'completed' && Date.now() < retryDeadline) {
+    while (findTask(manager, 'fail_then_retry')?.state !== 'completed' && Date.now() < retryDeadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    expect(manager.get('fail_then_retry')?.state).toBe('completed');
+    expect(findTask(manager, 'fail_then_retry')?.state).toBe('completed');
   });
 
   it('supports pause, resume, stop, cancel, and remove on active jobs and throws on unknown taskIds', async () => {
@@ -357,7 +361,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
     // Start job_a
     manager.submit(makeRequest('job_a'));
-    expect(manager.get('job_a')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_a')?.state).toBe('downloading');
 
     // Re-submitting an active job returns existing info without creating a new job
     const resubmitInfo = manager.submit(makeRequest('job_a'));
@@ -368,7 +372,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     manager.stop('job_a');
     expect(stopCalled).toBe(true);
     await new Promise((r) => setTimeout(r, 20));
-    expect(manager.get('job_a')?.state).toBe('paused');
+    expect(findTask(manager, 'job_a')?.state).toBe('paused');
 
     // Cancel a paused job transitions it to cancelled and notifies onUpdate
     const cancelledFromPaused = manager.cancel('job_a');
@@ -377,21 +381,25 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
     // Start job_b and remove while active (triggers cancel + cleanup + delete)
     manager.submit(makeRequest('job_b'));
-    expect(manager.get('job_b')?.state).toBe('downloading');
+    expect(findTask(manager, 'job_b')?.state).toBe('downloading');
     const jobBDir = path.join(workRoot, 'job_b');
     fs.mkdirSync(jobBDir, { recursive: true });
 
     manager.remove('job_b');
-    expect(manager.get('job_b')).toBeUndefined();
+    expect(findTask(manager, 'job_b')).toBeUndefined();
     expect(abortCalls.some((c) => c.id === 'job_b' && c.reason === 'cancel')).toBe(true);
     await manager.shutdown();
     expect(fs.existsSync(jobBDir)).toBe(false);
   });
 
   it('rejects live pause with a clear message while VOD pause still works', async () => {
+    const liveJobs: DownloadJob[] = [];
     vi.spyOn(DownloadJob.prototype, 'run').mockImplementation(async function (this: DownloadJob) {
       this.info = { ...this.info, state: 'downloading', updatedAt: Date.now() };
-      if (this.req.taskId === 'live_pause') this.info = { ...this.info, isLive: true };
+      if (this.req.taskId === 'live_pause') {
+        liveJobs.push(this);
+        this.info = { ...this.info, isLive: true };
+      }
       await new Promise<void>((resolve) => {
         const origAbort = this.abort.bind(this);
         this.abort = (reason) => {
@@ -409,25 +417,24 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     const manager = new TaskManager({ workRoot, onUpdate: () => {} });
     manager.submit(makeRequest('live_pause', '/direct-ok.mp4'));
     const liveDeadline = Date.now() + 2000;
-    while (!manager.get('live_pause')?.info.isLive && Date.now() < liveDeadline) {
+    while (!findTask(manager, 'live_pause')?.isLive && Date.now() < liveDeadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(manager.get('live_pause')?.info.isLive).toBe(true);
+    expect(findTask(manager, 'live_pause')?.isLive).toBe(true);
     expect(() => manager.pause('live_pause')).toThrow('Live recordings cannot be paused; use Stop & Save.');
-    expect(manager.get('live_pause')?.state).toBe('downloading');
-    const liveJob = manager.get('live_pause');
-    if (liveJob) liveJob.info.state = 'paused';
+    expect(findTask(manager, 'live_pause')?.state).toBe('downloading');
+    if (liveJobs[0]) liveJobs[0].info.state = 'paused';
     expect(() => manager.resume('live_pause')).toThrow('Live recordings cannot be resumed');
-    expect(manager.get('live_pause')?.state).toBe('paused');
+    expect(findTask(manager, 'live_pause')?.state).toBe('paused');
     manager.cancel('live_pause');
 
     manager.submit(makeRequest('vod_pause', '/direct-ok.mp4'));
     const vodDeadline = Date.now() + 2000;
-    while (manager.get('vod_pause')?.state !== 'downloading' && Date.now() < vodDeadline) {
+    while (findTask(manager, 'vod_pause')?.state !== 'downloading' && Date.now() < vodDeadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(manager.pause('vod_pause').state).toBe('paused');
-    expect(manager.get('vod_pause')?.state).toBe('paused');
+    expect(findTask(manager, 'vod_pause')?.state).toBe('paused');
   });
 
   it('cancel serializes async work dir cleanup so an immediate retry keeps its files', async () => {
@@ -468,10 +475,10 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
     manager.submit(makeRequest('cancel_retry', '/direct-ok.mp4', 'run_2'));
     const deadline = Date.now() + 3000;
-    while (manager.get('cancel_retry')?.state !== 'completed' && Date.now() < deadline) {
+    while (findTask(manager, 'cancel_retry')?.state !== 'completed' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(manager.get('cancel_retry')?.state).toBe('completed');
+    expect(findTask(manager, 'cancel_retry')?.state).toBe('completed');
     expect(runs).toBe(2);
     expect(fs.existsSync(path.join(dir, 'run-2'))).toBe(true);
     expect(rmSpy).toHaveBeenCalled();
@@ -499,11 +506,11 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     });
 
     manager.submit(makeRequest('active_on_shutdown'));
-    expect(manager.get('active_on_shutdown')?.state).toBe('downloading');
+    expect(findTask(manager, 'active_on_shutdown')?.state).toBe('downloading');
 
     await manager.shutdown();
     expect(shutdownAborts).toEqual(['active_on_shutdown:shutdown']);
-    expect(manager.get('active_on_shutdown')?.state).toBe('paused');
+    expect(findTask(manager, 'active_on_shutdown')?.state).toBe('paused');
   });
 
   it('shutdown waits for a running job to complete before aborting it', async () => {
@@ -525,7 +532,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     await manager.shutdown();
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(40);
-    expect(manager.get('graceful_shutdown')?.state).toBe('completed');
+    expect(findTask(manager, 'graceful_shutdown')?.state).toBe('completed');
     expect(abortSpy).not.toHaveBeenCalled();
   });
 

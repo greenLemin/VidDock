@@ -69,20 +69,8 @@ export class TaskManager {
     return cleanup;
   }
 
-  get isShuttingDown(): boolean {
-    return this.shuttingDown;
-  }
-
-  get workRoot(): string {
-    return this.ctx.workRoot;
-  }
-
   list(): TaskInfo[] {
     return [...this.jobs.values()].map((j) => j.info);
-  }
-
-  get(taskId: string): DownloadJob | undefined {
-    return this.jobs.get(taskId);
   }
 
   setMaxSimultaneous(n: number): void {
@@ -276,10 +264,6 @@ async function getDirSizeBytes(dirPath: string): Promise<number> {
     }
   } catch {}
   return total;
-}
-
-export async function getWorkDirCacheBytes(workRoot: string): Promise<number> {
-  return (await getWorkDirCacheInfo(workRoot)).bytes;
 }
 
 export async function getWorkDirCacheInfo(workRoot: string): Promise<WorkDirCacheInfo> {
