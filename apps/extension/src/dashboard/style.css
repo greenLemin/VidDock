@@ -268,6 +268,11 @@ body {
   color: var(--status-orange);
 }
 
+.status-badge-interrupted {
+  background: var(--status-orange-bg);
+  color: var(--status-orange);
+}
+
 .task-progress-section {
   display: flex;
   flex-direction: column;
@@ -395,6 +400,16 @@ body {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.task-interrupted-notice {
+  background: var(--status-orange-bg);
+  color: var(--text-primary);
+  border: 1px solid rgba(255, 149, 0, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
 }
 
 .task-error-text {

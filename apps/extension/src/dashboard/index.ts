@@ -1,4 +1,4 @@
-import type { BgResponse, DownloadTask, PopupState } from '@viddock/shared';
+import type { BgResponse, DownloadTask, NativeStatus, PopupState } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import {
   computeReconnectDelay,
@@ -207,6 +207,8 @@ export class DashboardController {
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeStatus: NativeStatus | null = null;
+  private lastCompanionAnnouncement = '';
 
   async init(): Promise<void> {
     this.bindEvents();
@@ -362,6 +364,15 @@ export class DashboardController {
       chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
     });
 
+    // Companion Status Pill & Warning Banner Setup Link
+    document.getElementById('dashboard-host-status-pill')?.addEventListener('click', () => {
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion-help-box') });
+    });
+    document.getElementById('link-dashboard-companion-setup')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion-help-box') });
+    });
+
     // Retry the initial snapshot when the background service was unavailable.
     document.getElementById('btn-dashboard-retry')?.addEventListener('click', () => {
       void this.retryLoad();
@@ -376,7 +387,13 @@ export class DashboardController {
       this.uiPort = port;
 
       port.onMessage.addListener(
-        (msg: { type: string; tasks?: DownloadTask[]; task?: DownloadTask; taskId?: string }) => {
+        (msg: {
+          type: string;
+          tasks?: DownloadTask[];
+          task?: DownloadTask;
+          taskId?: string;
+          native?: NativeStatus;
+        }) => {
           // Ignore late messages from a port that already disconnected.
           if (this.uiPort !== port) return;
           // A live message proves the port is healthy again.
@@ -386,8 +403,13 @@ export class DashboardController {
 
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks)) {
             this.stateError = null;
+            if (msg.native) {
+              this.applyNativeStatus(msg.native, false);
+            }
             this.applyTasks(msg.tasks);
             this.updateStatusPanels();
+          } else if (msg.type === 'native.status' && msg.native) {
+            this.applyNativeStatus(msg.native);
           } else if (msg.type === 'task.update' && msg.task) {
             const idx = this.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -479,6 +501,89 @@ export class DashboardController {
     document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !this.reconnecting);
   }
 
+  private isCompanionOffline(): boolean {
+    return this.nativeStatus !== null && !this.nativeStatus.connected;
+  }
+
+  private applyNativeStatus(status: NativeStatus, rerenderOnChange = true): void {
+    const wasOffline = this.isCompanionOffline();
+    this.nativeStatus = status;
+    this.renderCompanionStatus();
+    const isNowOffline = this.isCompanionOffline();
+    if (rerenderOnChange && wasOffline !== isNowOffline) {
+      this.renderTasks();
+    }
+  }
+
+  private renderCompanionStatus(): void {
+    const native = this.nativeStatus;
+    if (!native) return;
+
+    const pill = document.getElementById('dashboard-host-status-pill');
+    const label = document.getElementById('dashboard-host-status-text');
+    const liveRegion = document.getElementById('dashboard-host-status-live');
+    const banner = document.getElementById('dashboard-companion-banner');
+    const bannerText = document.getElementById('dashboard-companion-banner-text');
+
+    let visibleText = 'Connecting...';
+    let pillStateClass = 'status-connecting';
+    let accessibleName = 'Companion host: Connecting. Click to open settings.';
+    let announcement = 'Companion host status: Connecting.';
+    let title = 'Checking native companion status...';
+    let showBanner = false;
+    let bannerMessage = '';
+
+    if (native.connected) {
+      if (!native.ffmpeg || !native.ffprobe) {
+        pillStateClass = 'status-warning';
+        visibleText = 'FFmpeg Missing';
+        accessibleName = 'Companion host: FFmpeg missing. Click to open settings.';
+        announcement = 'Companion host status: FFmpeg missing. Stream remuxing is disabled.';
+        title =
+          'Native Companion Connected, but FFmpeg is not installed.\nStream remuxing is disabled.\nClick to view setup in Settings.';
+        showBanner = true;
+        bannerMessage = 'FFmpeg is missing. HLS, DASH, and Mediasite downloads require FFmpeg in Settings.';
+      } else {
+        pillStateClass = 'status-connected';
+        visibleText = 'Connected';
+        accessibleName = `Companion host: Connected (v${native.version || '1.0'}). Click to open settings.`;
+        announcement = `Companion host status: Connected, version ${native.version || '1.0'}.`;
+        title = `Native Companion Connected\nFFmpeg: ${native.ffmpeg || 'detected'}\nPlatform: ${native.platform || 'macOS'}`;
+        showBanner = false;
+      }
+    } else {
+      pillStateClass = 'status-disconnected';
+      visibleText = 'Offline';
+      accessibleName = 'Companion host: Offline. Click to open settings.';
+      announcement = 'Companion host status: Offline.';
+      title = native.error
+        ? `Native Companion Disconnected: ${native.error}\nClick to view setup in Settings.`
+        : 'Native Companion Offline.\nClick to view setup in Settings.';
+      showBanner = true;
+      bannerMessage =
+        'VidDock companion is offline. Native downloads (HLS, DASH, Mediasite) cannot run until the companion reconnects.';
+    }
+
+    if (pill) {
+      pill.className = `status-pill ${pillStateClass}`;
+      pill.title = title;
+      pill.setAttribute('aria-label', accessibleName);
+    }
+    if (label) {
+      label.textContent = visibleText;
+    }
+    if (liveRegion && announcement !== this.lastCompanionAnnouncement) {
+      liveRegion.textContent = announcement;
+      this.lastCompanionAnnouncement = announcement;
+    }
+    if (banner) {
+      banner.classList.toggle('hidden', !showBanner);
+      if (bannerText && bannerMessage) {
+        bannerText.textContent = bannerMessage;
+      }
+    }
+  }
+
   private async refreshTasks(): Promise<void> {
     if (this.refreshInFlight) return;
     this.refreshInFlight = true;
@@ -489,6 +594,9 @@ export class DashboardController {
       if (res && res.ok && res.data) {
         this.stateError = null;
         this.setReconnecting(false);
+        if (res.data.native) {
+          this.applyNativeStatus(res.data.native, false);
+        }
         this.applyTasks(res.data.tasks || []);
       } else {
         // Keep the last known snapshot; polling/reconnect will retry.
@@ -622,7 +730,14 @@ export class DashboardController {
       existing.length === filtered.length &&
       filtered.every((task, index) => {
         const card = existing[index];
-        return card?.getAttribute('data-task-id') === task.id && card?.getAttribute('data-task-state') === task.state;
+        const cardOffline =
+          task.state === 'queued' && task.engine === 'native' && this.isCompanionOffline() ? '1' : '0';
+        return (
+          card?.getAttribute('data-task-id') === task.id &&
+          card?.getAttribute('data-task-state') === task.state &&
+          card?.getAttribute('data-task-interrupted') === (task.interrupted ? '1' : '0') &&
+          card?.getAttribute('data-native-offline') === cardOffline
+        );
       });
 
     if (canPatch) {
@@ -728,6 +843,11 @@ export class DashboardController {
     card.className = 'task-card';
     card.setAttribute('data-task-id', task.id);
     card.setAttribute('data-task-state', task.state);
+    card.setAttribute('data-task-interrupted', task.interrupted ? '1' : '0');
+    card.setAttribute(
+      'data-native-offline',
+      task.state === 'queued' && task.engine === 'native' && this.isCompanionOffline() ? '1' : '0',
+    );
 
     // Header
     const header = document.createElement('div');
@@ -756,6 +876,13 @@ export class DashboardController {
     statusBadge.className = `task-status-badge status-badge-${task.state}`;
     statusBadge.textContent = task.state;
     meta.appendChild(statusBadge);
+
+    if (task.state === 'queued' && task.interrupted === true) {
+      const interruptedBadge = document.createElement('span');
+      interruptedBadge.className = 'task-status-badge status-badge-interrupted';
+      interruptedBadge.textContent = 'Interrupted';
+      meta.appendChild(interruptedBadge);
+    }
 
     if (task.isLive) {
       const liveBadge = document.createElement('span');
@@ -869,15 +996,24 @@ export class DashboardController {
       this.appendRemoveButton(actions, task);
     } else if (task.state === 'queued') {
       const isInterruptedRecovery = task.interrupted === true;
+      const companionOffline = task.engine === 'native' && this.isCompanionOffline();
       // "Start Now" is a secondary convenience action, except for tasks that
       // were interrupted by a host disconnect — there it is the recovery CTA.
-      addAction(
+      const startBtn = addAction(
         'force-start',
         'Start Now',
         `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
         () => this.executeAction(task.id, 'force-start'),
-        isInterruptedRecovery ? `Resume interrupted download ${task.title}` : `Start ${task.title} now`,
+        companionOffline
+          ? `Start Now disabled for ${task.title}: companion is offline`
+          : isInterruptedRecovery
+            ? `Resume interrupted download ${task.title}`
+            : `Start ${task.title} now`,
       );
+      if (companionOffline) {
+        startBtn.disabled = true;
+        startBtn.title = 'Companion is offline. Reconnect the VidDock companion in Settings to start this download.';
+      }
       addAction(
         'cancel',
         'Cancel',
@@ -899,6 +1035,16 @@ export class DashboardController {
 
     header.appendChild(actions);
     card.appendChild(header);
+
+    // Interrupted recovery notice for tasks reset to queued on companion disconnect
+    if (task.state === 'queued' && task.interrupted === true) {
+      const interruptedNotice = document.createElement('div');
+      interruptedNotice.className = 'task-interrupted-notice';
+      interruptedNotice.setAttribute('role', 'status');
+      interruptedNotice.textContent =
+        'Interrupted because the companion disconnected. Reconnect the companion and click Start Now to resume.';
+      card.appendChild(interruptedNotice);
+    }
 
     // Error banner if any
     if (task.error || task.errorCode) {
