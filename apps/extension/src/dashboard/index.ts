@@ -1,4 +1,11 @@
-import type { BgResponse, BulkTaskAction, BulkTaskActionResult, DownloadTask, PopupState } from '@viddock/shared';
+import type {
+  BgResponse,
+  BulkTaskAction,
+  BulkTaskActionResult,
+  DownloadTask,
+  NativeStatus,
+  PopupState,
+} from '@viddock/shared';
 import { isActive, isTerminal } from '@viddock/shared';
 import {
   computeReconnectDelay,
@@ -55,6 +62,7 @@ export function taskSnapshotSignature(task: DownloadTask): string {
     task.outputBytes ?? 0,
     task.errorCode ?? '',
     task.error ?? '',
+    (task.warnings ?? []).join('\n'),
     task.interrupted ? 1 : 0,
     task.qualityLabel ?? '',
     p?.percent ?? 0,
@@ -63,6 +71,7 @@ export function taskSnapshotSignature(task: DownloadTask): string {
     p?.bytesPerSec ?? 0,
     p?.segmentsDone ?? 0,
     p?.segmentsTotal ?? 0,
+    p?.stage ?? '',
     p?.etaMs ?? 0,
   ].join('|');
 }
@@ -76,16 +85,80 @@ export function hasKnownTotal(task: DownloadTask): boolean {
 /**
  * Live captures with an unknown total (e.g. until-stopped) report percent 0
  * forever; rendering that as "0%" is false. They get an indeterminate bar.
+ * Processing/verifying tasks without known duration metadata also report
+ * percent 0 and fall back to an indeterminate bar.
  * A VOD task with a meaningful percent (derived from segment counts) stays
  * determinate even when the exact total byte count is unknown.
  */
 export function isIndeterminateProgress(task: DownloadTask): boolean {
   const activeOrPaused = isActive(task.state) || task.state === 'paused';
   if (task.isLive && activeOrPaused) return true;
-  if (hasKnownTotal(task)) return false;
   const percent = task.progress?.percent;
-  if (typeof percent === 'number' && Number.isFinite(percent) && percent > 0) return false;
+  const hasPositivePercent = typeof percent === 'number' && Number.isFinite(percent) && percent > 0;
+  if ((task.state === 'processing' || task.state === 'verifying') && !hasPositivePercent) {
+    return true;
+  }
+  if (hasKnownTotal(task)) return false;
+  if (hasPositivePercent) return false;
   return activeOrPaused;
+}
+
+export function progressFillClass(task: DownloadTask, indeterminate = isIndeterminateProgress(task)): string {
+  const classes = ['progress-fill'];
+  if (task.state === 'completed') classes.push('success');
+  else if (task.state === 'failed') classes.push('failed');
+  else if (task.state === 'paused') classes.push('paused');
+  else if (task.state === 'queued') classes.push('queued');
+  else if (task.state === 'cancelled') classes.push('cancelled');
+  if (indeterminate) classes.push('indeterminate');
+  return classes.join(' ');
+}
+
+function getKnownTotalBytes(task: DownloadTask): number | undefined {
+  if (typeof task.outputBytes === 'number' && Number.isFinite(task.outputBytes) && task.outputBytes > 0) {
+    return task.outputBytes;
+  }
+  const total = task.progress?.totalBytes;
+  if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+    return total;
+  }
+  return undefined;
+}
+
+export function formatProgressLeft(task: DownloadTask): string {
+  const stage = task.progress?.stage?.trim() || '';
+  const segmentsTotal = task.progress?.segmentsTotal ?? 0;
+  const segmentsDone = task.progress?.segmentsDone ?? 0;
+  const segmentText = segmentsTotal > 1 ? `${segmentsDone} / ${segmentsTotal} segments` : '';
+  const downloadedText = formatBytes(task.progress?.bytesDownloaded);
+  const knownTotal = getKnownTotalBytes(task);
+  const bytesText = knownTotal ? `${downloadedText} of ${formatBytes(knownTotal)}` : downloadedText;
+
+  if (isIndeterminateProgress(task)) {
+    if (task.state === 'processing' || task.state === 'verifying') {
+      const stageLabel = stage || (task.state === 'processing' ? 'Processing' : 'Verifying');
+      const hasBytes = (task.progress?.bytesDownloaded ?? 0) > 0 || knownTotal !== undefined;
+      return [stageLabel, hasBytes ? bytesText : '', segmentText].filter(Boolean).join(' • ');
+    }
+    return [stage, `${downloadedText} captured`, segmentText].filter(Boolean).join(' • ');
+  }
+
+  const percent = Math.round(task.progress?.percent || 0);
+  return [stage, `${percent}%`, bytesText, segmentText].filter(Boolean).join(' • ');
+}
+
+export function formatProgressRight(task: DownloadTask): string {
+  const elapsedMs = task.progress?.elapsedMs;
+  const elapsed = elapsedMs ? `${formatDuration(Math.round(elapsedMs / 1000))} elapsed` : '';
+  if (task.state === 'processing' || task.state === 'verifying') {
+    return elapsed;
+  }
+  const speed = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
+  if (isIndeterminateProgress(task)) {
+    return [speed, elapsed].filter(Boolean).join(' • ');
+  }
+  const eta = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
+  return [speed, eta].filter(Boolean).join(' • ');
 }
 
 export interface FinishedCounts {
@@ -285,6 +358,8 @@ export class DashboardController {
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
   private bulkActionInFlight = false;
+  private nativeStatus: NativeStatus | null = null;
+  private lastCompanionAnnouncement = '';
 
   async init(): Promise<void> {
     this.bindEvents();
@@ -454,6 +529,15 @@ export class DashboardController {
       chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
     });
 
+    // Companion Status Pill & Warning Banner Setup Link
+    document.getElementById('dashboard-host-status-pill')?.addEventListener('click', () => {
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion-help-box') });
+    });
+    document.getElementById('link-dashboard-companion-setup')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion-help-box') });
+    });
+
     // Retry the initial snapshot when the background service was unavailable.
     document.getElementById('btn-dashboard-retry')?.addEventListener('click', () => {
       void this.retryLoad();
@@ -468,7 +552,13 @@ export class DashboardController {
       this.uiPort = port;
 
       port.onMessage.addListener(
-        (msg: { type: string; tasks?: DownloadTask[]; task?: DownloadTask; taskId?: string }) => {
+        (msg: {
+          type: string;
+          tasks?: DownloadTask[];
+          task?: DownloadTask;
+          taskId?: string;
+          native?: NativeStatus;
+        }) => {
           // Ignore late messages from a port that already disconnected.
           if (this.uiPort !== port) return;
           // A live message proves the port is healthy again.
@@ -478,8 +568,13 @@ export class DashboardController {
 
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks)) {
             this.stateError = null;
+            if (msg.native) {
+              this.applyNativeStatus(msg.native, false);
+            }
             this.applyTasks(msg.tasks);
             this.updateStatusPanels();
+          } else if (msg.type === 'native.status' && msg.native) {
+            this.applyNativeStatus(msg.native);
           } else if (msg.type === 'task.update' && msg.task) {
             const idx = this.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -571,6 +666,89 @@ export class DashboardController {
     document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !this.reconnecting);
   }
 
+  private isCompanionOffline(): boolean {
+    return this.nativeStatus !== null && !this.nativeStatus.connected;
+  }
+
+  private applyNativeStatus(status: NativeStatus, rerenderOnChange = true): void {
+    const wasOffline = this.isCompanionOffline();
+    this.nativeStatus = status;
+    this.renderCompanionStatus();
+    const isNowOffline = this.isCompanionOffline();
+    if (rerenderOnChange && wasOffline !== isNowOffline) {
+      this.renderTasks();
+    }
+  }
+
+  private renderCompanionStatus(): void {
+    const native = this.nativeStatus;
+    if (!native) return;
+
+    const pill = document.getElementById('dashboard-host-status-pill');
+    const label = document.getElementById('dashboard-host-status-text');
+    const liveRegion = document.getElementById('dashboard-host-status-live');
+    const banner = document.getElementById('dashboard-companion-banner');
+    const bannerText = document.getElementById('dashboard-companion-banner-text');
+
+    let visibleText = 'Connecting...';
+    let pillStateClass = 'status-connecting';
+    let accessibleName = 'Companion host: Connecting. Click to open settings.';
+    let announcement = 'Companion host status: Connecting.';
+    let title = 'Checking native companion status...';
+    let showBanner = false;
+    let bannerMessage = '';
+
+    if (native.connected) {
+      if (!native.ffmpeg || !native.ffprobe) {
+        pillStateClass = 'status-warning';
+        visibleText = 'FFmpeg Missing';
+        accessibleName = 'Companion host: FFmpeg missing. Click to open settings.';
+        announcement = 'Companion host status: FFmpeg missing. Stream remuxing is disabled.';
+        title =
+          'Native Companion Connected, but FFmpeg is not installed.\nStream remuxing is disabled.\nClick to view setup in Settings.';
+        showBanner = true;
+        bannerMessage = 'FFmpeg is missing. HLS, DASH, and Mediasite downloads require FFmpeg in Settings.';
+      } else {
+        pillStateClass = 'status-connected';
+        visibleText = 'Connected';
+        accessibleName = `Companion host: Connected (v${native.version || '1.0'}). Click to open settings.`;
+        announcement = `Companion host status: Connected, version ${native.version || '1.0'}.`;
+        title = `Native Companion Connected\nFFmpeg: ${native.ffmpeg || 'detected'}\nPlatform: ${native.platform || 'macOS'}`;
+        showBanner = false;
+      }
+    } else {
+      pillStateClass = 'status-disconnected';
+      visibleText = 'Offline';
+      accessibleName = 'Companion host: Offline. Click to open settings.';
+      announcement = 'Companion host status: Offline.';
+      title = native.error
+        ? `Native Companion Disconnected: ${native.error}\nClick to view setup in Settings.`
+        : 'Native Companion Offline.\nClick to view setup in Settings.';
+      showBanner = true;
+      bannerMessage =
+        'VidDock companion is offline. Native downloads (HLS, DASH, Mediasite) cannot run until the companion reconnects.';
+    }
+
+    if (pill) {
+      pill.className = `status-pill ${pillStateClass}`;
+      pill.title = title;
+      pill.setAttribute('aria-label', accessibleName);
+    }
+    if (label) {
+      label.textContent = visibleText;
+    }
+    if (liveRegion && announcement !== this.lastCompanionAnnouncement) {
+      liveRegion.textContent = announcement;
+      this.lastCompanionAnnouncement = announcement;
+    }
+    if (banner) {
+      banner.classList.toggle('hidden', !showBanner);
+      if (bannerText && bannerMessage) {
+        bannerText.textContent = bannerMessage;
+      }
+    }
+  }
+
   private async refreshTasks(): Promise<void> {
     if (this.refreshInFlight) return;
     this.refreshInFlight = true;
@@ -581,6 +759,9 @@ export class DashboardController {
       if (res && res.ok && res.data) {
         this.stateError = null;
         this.setReconnecting(false);
+        if (res.data.native) {
+          this.applyNativeStatus(res.data.native, false);
+        }
         this.applyTasks(res.data.tasks || []);
       } else {
         // Keep the last known snapshot; polling/reconnect will retry.
@@ -715,7 +896,14 @@ export class DashboardController {
       existing.length === filtered.length &&
       filtered.every((task, index) => {
         const card = existing[index];
-        return card?.getAttribute('data-task-id') === task.id && card?.getAttribute('data-task-state') === task.state;
+        const cardOffline =
+          task.state === 'queued' && task.engine === 'native' && this.isCompanionOffline() ? '1' : '0';
+        return (
+          card?.getAttribute('data-task-id') === task.id &&
+          card?.getAttribute('data-task-state') === task.state &&
+          card?.getAttribute('data-task-interrupted') === (task.interrupted ? '1' : '0') &&
+          card?.getAttribute('data-native-offline') === cardOffline
+        );
       });
 
     if (canPatch) {
@@ -821,6 +1009,11 @@ export class DashboardController {
     card.className = 'task-card';
     card.setAttribute('data-task-id', task.id);
     card.setAttribute('data-task-state', task.state);
+    card.setAttribute('data-task-interrupted', task.interrupted ? '1' : '0');
+    card.setAttribute(
+      'data-native-offline',
+      task.state === 'queued' && task.engine === 'native' && this.isCompanionOffline() ? '1' : '0',
+    );
 
     // Header
     const header = document.createElement('div');
@@ -849,6 +1042,13 @@ export class DashboardController {
     statusBadge.className = `task-status-badge status-badge-${task.state}`;
     statusBadge.textContent = task.state;
     meta.appendChild(statusBadge);
+
+    if (task.state === 'queued' && task.interrupted === true) {
+      const interruptedBadge = document.createElement('span');
+      interruptedBadge.className = 'task-status-badge status-badge-interrupted';
+      interruptedBadge.textContent = 'Interrupted';
+      meta.appendChild(interruptedBadge);
+    }
 
     if (task.isLive) {
       const liveBadge = document.createElement('span');
@@ -962,15 +1162,24 @@ export class DashboardController {
       this.appendRemoveButton(actions, task);
     } else if (task.state === 'queued') {
       const isInterruptedRecovery = task.interrupted === true;
+      const companionOffline = task.engine === 'native' && this.isCompanionOffline();
       // "Start Now" is a secondary convenience action, except for tasks that
       // were interrupted by a host disconnect — there it is the recovery CTA.
-      addAction(
+      const startBtn = addAction(
         'force-start',
         'Start Now',
         `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
         () => this.executeAction(task.id, 'force-start'),
-        isInterruptedRecovery ? `Resume interrupted download ${task.title}` : `Start ${task.title} now`,
+        companionOffline
+          ? `Start Now disabled for ${task.title}: companion is offline`
+          : isInterruptedRecovery
+            ? `Resume interrupted download ${task.title}`
+            : `Start ${task.title} now`,
       );
+      if (companionOffline) {
+        startBtn.disabled = true;
+        startBtn.title = 'Companion is offline. Reconnect the VidDock companion in Settings to start this download.';
+      }
       addAction(
         'cancel',
         'Cancel',
@@ -992,6 +1201,16 @@ export class DashboardController {
 
     header.appendChild(actions);
     card.appendChild(header);
+
+    // Interrupted recovery notice for tasks reset to queued on companion disconnect
+    if (task.state === 'queued' && task.interrupted === true) {
+      const interruptedNotice = document.createElement('div');
+      interruptedNotice.className = 'task-interrupted-notice';
+      interruptedNotice.setAttribute('role', 'status');
+      interruptedNotice.textContent =
+        'Interrupted because the companion disconnected. Reconnect the companion and click Start Now to resume.';
+      card.appendChild(interruptedNotice);
+    }
 
     // Error banner if any
     if (task.error || task.errorCode) {
@@ -1046,6 +1265,9 @@ export class DashboardController {
       card.appendChild(errBanner);
     }
 
+    // Warning banner if any
+    this.updateWarningBanner(card, task);
+
     // Progress Section (determinate, or indeterminate for live/unknown totals)
     card.appendChild(this.buildProgressSection(task));
 
@@ -1096,27 +1318,84 @@ export class DashboardController {
     actions.appendChild(button);
   }
 
+  private renderWarningBannerContent(banner: HTMLElement, warnings: readonly string[]): void {
+    banner.innerHTML = '';
+    const label = document.createElement('span');
+    label.className = 'task-warning-label';
+    label.textContent = warnings.length === 1 ? 'Warning:' : 'Warnings:';
+    banner.appendChild(label);
+
+    if (warnings.length === 1) {
+      const text = document.createElement('span');
+      text.className = 'task-warning-text';
+      text.textContent = warnings[0]!;
+      banner.appendChild(text);
+    } else {
+      const list = document.createElement('ul');
+      list.className = 'task-warning-list';
+      for (const warning of warnings) {
+        const item = document.createElement('li');
+        item.textContent = warning;
+        list.appendChild(item);
+      }
+      banner.appendChild(list);
+    }
+  }
+
+  private updateWarningBanner(card: HTMLElement, task: DownloadTask): void {
+    const warnings = (task.warnings ?? []).filter((w) => typeof w === 'string' && w.trim().length > 0);
+    let banner = card.querySelector<HTMLElement>('.task-warning-banner');
+    if (warnings.length === 0) {
+      if (banner) {
+        if (typeof banner.remove === 'function') banner.remove();
+        else if (banner.parentElement && typeof banner.parentElement.removeChild === 'function') {
+          banner.parentElement.removeChild(banner);
+        } else {
+          banner.classList.add('hidden');
+          banner.innerHTML = '';
+        }
+      }
+      return;
+    }
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.className = 'task-warning-banner';
+      banner.setAttribute('role', 'status');
+      const progressSection = card.querySelector<HTMLElement>('.task-progress-section');
+      if (progressSection && typeof card.insertBefore === 'function') {
+        card.insertBefore(banner, progressSection);
+      } else {
+        card.appendChild(banner);
+      }
+    }
+    banner.classList.remove('hidden');
+    this.renderWarningBannerContent(banner, warnings);
+  }
+
   private liveProgressText(task: DownloadTask): string {
     return `Live capture — ${formatBytes(task.progress?.bytesDownloaded)} captured`;
   }
 
-  private progressLeftText(task: DownloadTask): string {
-    if (isIndeterminateProgress(task)) {
-      return `${formatBytes(task.progress?.bytesDownloaded)} captured`;
+  private indeterminateValueText(task: DownloadTask): string {
+    if (task.state === 'processing' || task.state === 'verifying') {
+      return task.progress?.stage?.trim() || (task.state === 'processing' ? 'Processing' : 'Verifying');
     }
-    const percent = Math.round(task.progress?.percent || 0);
-    return `${percent}% • ${formatBytes(task.progress?.bytesDownloaded)} of ${formatBytes(task.outputBytes || task.progress?.totalBytes)}`;
+    return this.liveProgressText(task);
+  }
+
+  private indeterminateAriaLabel(task: DownloadTask): string {
+    if (task.isLive && task.state !== 'processing' && task.state !== 'verifying') {
+      return `Live capture progress for ${task.title}`;
+    }
+    return `Download progress for ${task.title}`;
+  }
+
+  private progressLeftText(task: DownloadTask): string {
+    return formatProgressLeft(task);
   }
 
   private progressRightText(task: DownloadTask): string {
-    const speed = isActive(task.state) && task.progress?.bytesPerSec ? formatSpeed(task.progress.bytesPerSec) : '';
-    if (isIndeterminateProgress(task)) {
-      const elapsedMs = task.progress?.elapsedMs;
-      const elapsed = elapsedMs ? `${formatDuration(Math.round(elapsedMs / 1000))} elapsed` : '';
-      return [speed, elapsed].filter(Boolean).join(' • ');
-    }
-    const eta = isActive(task.state) && task.progress?.etaMs ? formatEta(task.progress.etaMs) : '';
-    return [speed, eta].filter(Boolean).join(' • ');
+    return formatProgressRight(task);
   }
 
   private buildProgressSection(task: DownloadTask): HTMLElement {
@@ -1132,16 +1411,16 @@ export class DashboardController {
 
     const fill = document.createElement('div');
     if (indeterminate) {
-      track.setAttribute('aria-valuetext', this.liveProgressText(task));
-      track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
-      fill.className = 'progress-fill indeterminate';
+      track.setAttribute('aria-valuetext', this.indeterminateValueText(task));
+      track.setAttribute('aria-label', this.indeterminateAriaLabel(task));
+      fill.className = progressFillClass(task, true);
       fill.style.width = '';
     } else {
       const percent = Math.round(task.progress?.percent || 0);
       track.setAttribute('aria-valuenow', String(percent));
       track.setAttribute('aria-label', `Download progress for ${task.title}`);
       if (task.state === 'failed') track.setAttribute('aria-valuetext', `Failed at ${percent}%`);
-      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : ''}`;
+      fill.className = progressFillClass(task, false);
       fill.style.width = `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
     }
     track.appendChild(fill);
@@ -1172,6 +1451,7 @@ export class DashboardController {
       titleEl.textContent = task.title;
       titleEl.title = task.title;
     }
+    this.updateWarningBanner(card, task);
     this.updateProgressSection(card, task);
   }
 
@@ -1186,8 +1466,8 @@ export class DashboardController {
     if (track) {
       if (indeterminate) {
         track.removeAttribute('aria-valuenow');
-        track.setAttribute('aria-valuetext', this.liveProgressText(task));
-        track.setAttribute('aria-label', `Live capture progress for ${task.title}`);
+        track.setAttribute('aria-valuetext', this.indeterminateValueText(task));
+        track.setAttribute('aria-label', this.indeterminateAriaLabel(task));
         track.classList.add('indeterminate');
       } else {
         track.setAttribute('aria-valuenow', String(percent));
@@ -1198,7 +1478,7 @@ export class DashboardController {
       }
     }
     if (fill) {
-      fill.className = `progress-fill${task.state === 'completed' ? ' success' : task.state === 'failed' ? ' failed' : indeterminate ? ' indeterminate' : ''}`;
+      fill.className = progressFillClass(task, indeterminate);
       fill.style.width = indeterminate ? '' : `${Math.min(100, Math.max(0, task.progress?.percent || 0))}%`;
     }
     if (left) left.textContent = this.progressLeftText(task);
