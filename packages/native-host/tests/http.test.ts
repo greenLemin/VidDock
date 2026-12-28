@@ -4,7 +4,15 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AbortedError, HttpClient, HttpError, parseContentRange, sleep } from '../src/http.ts';
+import {
+  AbortedError,
+  hashUrl,
+  HttpClient,
+  HttpError,
+  parseContentRange,
+  sleep,
+  verifiedDownloadedSize,
+} from '../src/http.ts';
 import type { DownloadOptions } from '@viddock/shared';
 
 const DOWNLOAD_DATA = Buffer.from('DOWNLOADABLE_MEDIA_DATA_CHUNK');
@@ -345,7 +353,11 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(`${dest}.part`, DOWNLOAD_DATA.subarray(0, offset));
     fs.writeFileSync(
       `${dest}.part.meta`,
-      JSON.stringify({ url: `${serverUrl}/download-file`, totalBytes: DOWNLOAD_DATA.length, sizeAtStart: offset }),
+      JSON.stringify({
+        urlHash: hashUrl(`${serverUrl}/download-file`),
+        totalBytes: DOWNLOAD_DATA.length,
+        sizeAtStart: offset,
+      }),
     );
 
     const size = await client.downloadToFile({ url: `${serverUrl}/download-file` }, dest, signal, { resume: true });
@@ -362,7 +374,11 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(`${dest}.part`, DOWNLOAD_DATA.subarray(0, offset));
     fs.writeFileSync(
       `${dest}.part.meta`,
-      JSON.stringify({ url: `${serverUrl}/bad-range`, totalBytes: DOWNLOAD_DATA.length, sizeAtStart: offset }),
+      JSON.stringify({
+        urlHash: hashUrl(`${serverUrl}/bad-range`),
+        totalBytes: DOWNLOAD_DATA.length,
+        sizeAtStart: offset,
+      }),
     );
 
     const size = await client.downloadToFile({ url: `${serverUrl}/bad-range` }, dest, signal, { resume: true });
@@ -380,7 +396,7 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(
       `${dest}.part.meta`,
       JSON.stringify({
-        url: `${serverUrl}/etag-stable`,
+        urlHash: hashUrl(`${serverUrl}/etag-stable`),
         totalBytes: DOWNLOAD_DATA.length,
         sizeAtStart: offset,
         etag: '"stable"',
@@ -406,7 +422,7 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(
       `${dest}.part.meta`,
       JSON.stringify({
-        url: `${serverUrl}/etag-change`,
+        urlHash: hashUrl(`${serverUrl}/etag-change`),
         totalBytes: DOWNLOAD_DATA.length,
         sizeAtStart: offset,
         etag: '"old"',
@@ -433,7 +449,7 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(
       `${dest}.part.meta`,
       JSON.stringify({
-        url: `${serverUrl}/total-change`,
+        urlHash: hashUrl(`${serverUrl}/total-change`),
         totalBytes: DOWNLOAD_DATA.length,
         sizeAtStart: offset,
       }),
@@ -457,7 +473,7 @@ describe('packages/native-host: http.ts', () => {
     fs.writeFileSync(
       `${dest}.part.meta`,
       JSON.stringify({
-        url: `${serverUrl}/modified-stable`,
+        urlHash: hashUrl(`${serverUrl}/modified-stable`),
         totalBytes: DOWNLOAD_DATA.length,
         sizeAtStart: offset,
         lastModified: STABLE_LAST_MODIFIED,
@@ -559,5 +575,67 @@ describe('packages/native-host: http.ts', () => {
     expect(parseContentRange('bytes 0-9/*')).toEqual({ start: 0, end: 9, total: undefined });
     expect(parseContentRange(null)).toBeUndefined();
     expect(parseContentRange('items 0-9/10')).toBeUndefined();
+  });
+
+  it('stores only urlHash (never raw signed URLs) in .meta sidecars and preserves cache/resume hits', async () => {
+    const client = new HttpClient({}, { ...defaultOptions });
+    const signal = new AbortController().signal;
+    const signedUrl = `${serverUrl}/download-file?access_token=SUPER_SECRET_TOKEN&hdnts=exp=999~hmac=abc`;
+    const dest = path.join(tmpDir, 'hashed-sidecar.bin');
+
+    const size = await client.downloadToFile({ url: signedUrl }, dest, signal);
+    expect(size).toBe(DOWNLOAD_DATA.length);
+
+    const rawMeta = fs.readFileSync(`${dest}.meta`, 'utf8');
+    expect(rawMeta).not.toContain('SUPER_SECRET_TOKEN');
+    expect(rawMeta).not.toContain('hdnts');
+    expect(rawMeta).not.toContain(signedUrl);
+    expect(rawMeta).not.toContain('http://');
+    const parsedMeta = JSON.parse(rawMeta) as { urlHash?: string; url?: string; size?: number };
+    expect(parsedMeta.url).toBeUndefined();
+    expect(parsedMeta.urlHash).toBe(hashUrl(signedUrl));
+    expect(parsedMeta.urlHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Cache hit matches the same URL via urlHash without making another HTTP request.
+    const before = seen.length;
+    expect(verifiedDownloadedSize(dest, signedUrl)).toBe(DOWNLOAD_DATA.length);
+    await expect(client.downloadToFile({ url: signedUrl }, dest, signal)).resolves.toBe(DOWNLOAD_DATA.length);
+    expect(seen.length).toBe(before);
+
+    // A different URL must not match the cached file.
+    expect(verifiedDownloadedSize(dest, `${serverUrl}/download-file?access_token=OTHER`)).toBeUndefined();
+    expect(fs.existsSync(dest)).toBe(false);
+    expect(fs.existsSync(`${dest}.meta`)).toBe(false);
+  });
+
+  it('treats legacy .meta sidecars without urlHash as invalid and re-downloads cleanly', async () => {
+    const client = new HttpClient({}, { ...defaultOptions });
+    const signal = new AbortController().signal;
+    const url = `${serverUrl}/download-file`;
+
+    // 1. Legacy completed .meta with raw url only
+    const legacyDest = path.join(tmpDir, 'legacy-dest.bin');
+    fs.writeFileSync(legacyDest, DOWNLOAD_DATA);
+    fs.writeFileSync(`${legacyDest}.meta`, JSON.stringify({ size: DOWNLOAD_DATA.length, url }));
+    expect(verifiedDownloadedSize(legacyDest, url)).toBeUndefined();
+    expect(fs.existsSync(legacyDest)).toBe(false);
+    expect(fs.existsSync(`${legacyDest}.meta`)).toBe(false);
+
+    // 2. Legacy .part.meta with raw url only must be discarded and restarted from offset 0
+    const legacyPartDest = path.join(tmpDir, 'legacy-part.bin');
+    const offset = 10;
+    fs.writeFileSync(`${legacyPartDest}.part`, DOWNLOAD_DATA.subarray(0, offset));
+    fs.writeFileSync(
+      `${legacyPartDest}.part.meta`,
+      JSON.stringify({ url, totalBytes: DOWNLOAD_DATA.length, sizeAtStart: offset }),
+    );
+    const before = seen.length;
+    const size = await client.downloadToFile({ url }, legacyPartDest, signal, { resume: true });
+    expect(size).toBe(DOWNLOAD_DATA.length);
+    expect(fs.readFileSync(legacyPartDest)).toEqual(DOWNLOAD_DATA);
+    const requests = seen.slice(before).filter((r) => r.path === '/download-file');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.range).toBeUndefined();
+    expect(fs.readFileSync(`${legacyPartDest}.meta`, 'utf8')).not.toContain(url);
   });
 });

@@ -177,19 +177,26 @@ A malicious webpage attempts cross-site scripting (XSS) within the extension's U
 
 VidDock was created specifically to counter invasive commercial browser extensions that track user activity:
 
-| Practice              |   Commercial Extensions    |   VidDock Policy   | Implementation                                                                                                                                                                                                                               |
-| :-------------------- | :------------------------: | :----------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **User Accounts**     |       Often Required       | **Zero Accounts**  | No registration, passwords, or emails.                                                                                                                                                                                                       |
-| **Analytics Beacons** | Google Analytics, Mixpanel | **Zero Telemetry** | Zero external analytics libraries.                                                                                                                                                                                                           |
-| **Cloud Transcoding** |  Uploads video to server   |   **100% Local**   | All remuxing handled by local FFmpeg.                                                                                                                                                                                                        |
-| **URL Logging**       |   Tracks watched videos    |   **Local only**   | Download history (title, page URL, media URL) is stored in `chrome.storage.local` on your device, bounded to 100 finished tasks / 30 days, with credential-like query parameters redacted on the persisted terminal copy; never transmitted. |
-| **Session Cookies**   |  Stored on remote servers  |   **Local Only**   | Cookies are read per exact origin in memory, used for the active request, stripped before persistence, and never saved or shared.                                                                                                            |
+| Practice              |   Commercial Extensions    |   VidDock Policy   | Implementation                                                                                                                                                                                                                                                                                                                                    |
+| :-------------------- | :------------------------: | :----------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **User Accounts**     |       Often Required       | **Zero Accounts**  | No registration, passwords, or emails.                                                                                                                                                                                                                                                                                                            |
+| **Analytics Beacons** | Google Analytics, Mixpanel | **Zero Telemetry** | Zero external analytics libraries.                                                                                                                                                                                                                                                                                                                |
+| **Cloud Transcoding** |  Uploads video to server   |   **100% Local**   | All remuxing handled by local FFmpeg.                                                                                                                                                                                                                                                                                                             |
+| **URL Logging**       |   Tracks watched videos    |   **Local only**   | Download history (title, page URL, media URL) is stored in `chrome.storage.local` on your device, bounded to 100 finished tasks / 30 days (erasing evicted Chrome download history entries without deleting saved files), with credential query parameters, URL userinfo, and fragments redacted on persisted terminal copies; never transmitted. |
+| **Session Cookies**   |  Stored on remote servers  |   **Local Only**   | Cookies are read per exact origin in memory, used for the active request, stripped before persistence, and never saved or shared.                                                                                                                                                                                                                 |
 
 > **Local data note:** VidDock keeps a local download history so the dashboard survives service-worker
 > restarts. It contains page titles, page URLs, media/segment URLs, chosen options, output paths,
 > progress, and errors. It lives only in `chrome.storage.local` on the user's device, is never sent to
 > VidDock developers or analytics services, and is deleted when the user removes the task or clears the
-> extension's data. Finished tasks are additionally pruned (max 100, older than 30 days), and
-> credential-like query parameters (`token`, `sig`, `expires`, `auth`, `key`, `Signature`, `X-Amz-*`, …)
-> are redacted from the persisted terminal copy. Cookie headers are stripped before storage. See
-> `PRIVACY.md` for the full inventory and retention rules.
+> extension's data. Finished tasks are additionally pruned (max 100, older than 30 days), and pruning
+> also erases evicted Chrome-backed records from Chrome's download history without deleting saved
+> media files. On persisted terminal copies, credential-like query parameters (`token`, `access_token`,
+> `jwt`, `sig`, `signature`, `expires`, `expire`, `exp`, `auth`, `auth_key`, `key`, `key-pair-id`,
+> `policy`, `hdnts`, `hmac`, `__gda__`, `X-Amz-*`, `X-Goog-*`), URL userinfo, and URL fragments are
+> redacted across URL fields (`sourceUrl`, `pageUrl`, `thumbnail`, track/subtitle URLs, `referer`) and
+> embedded URLs in `error` and `warnings` messages. Cookie headers are stripped before storage. In the
+> native companion, `.meta` integrity sidecar files store only a SHA-256 hash (`urlHash`) instead of
+> raw URLs, failed jobs remove their `work-v2/<taskId>` scratch directories immediately, and stale
+> orphaned scratch directories are pruned both at startup and periodically while the host is running.
+> See `PRIVACY.md` for the full inventory and retention rules.

@@ -380,6 +380,83 @@ export function sanitizeThumbnailUrl(raw: unknown, context: ThumbnailContext = {
   return href.length > MAX_THUMBNAIL_URL ? undefined : href;
 }
 
+/** Query parameters that commonly carry credentials, CDN tokens, or signatures. */
+const CREDENTIAL_QUERY_PARAM_PATTERN =
+  /^(token|access_token|auth|auth_key|jwt|sig|signature|expires|expire|exp|hdnts|hmac|policy|key|key-pair-id|__gda__|x-amz-.+|x-goog-.+)$/i;
+
+const EMBEDDED_HTTP_URL_PATTERN = /https?:\/\/[^\s"'<>`]+/gi;
+
+function countChar(value: string, target: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === target) count++;
+  }
+  return count;
+}
+
+/**
+ * Remove credential-like query parameters, URL userinfo (`username`/`password`), and URL fragments
+ * (`#...`) from a URL while preserving non-credential query parameters. Non-URL values are returned
+ * unchanged.
+ */
+export function redactUrlCredentials(raw: string): string;
+export function redactUrlCredentials(raw: string | undefined): string | undefined;
+export function redactUrlCredentials(raw: string | undefined): string | undefined {
+  if (!raw) return raw;
+  try {
+    const url = new URL(raw);
+    let changed = false;
+    if (url.username) {
+      url.username = '';
+      changed = true;
+    }
+    if (url.password) {
+      url.password = '';
+      changed = true;
+    }
+    if (url.hash || raw.includes('#')) {
+      url.hash = '';
+      changed = true;
+    }
+    for (const name of Array.from(url.searchParams.keys())) {
+      if (CREDENTIAL_QUERY_PARAM_PATTERN.test(name)) {
+        url.searchParams.delete(name);
+        changed = true;
+      }
+    }
+    return changed ? url.toString() : raw;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Detect embedded `http://` and `https://` URLs inside free-form text (such as error or warning
+ * messages) and apply `redactUrlCredentials` to each match without corrupting surrounding text.
+ */
+export function redactUrlsInText(text: string): string;
+export function redactUrlsInText(text: string | undefined): string | undefined;
+export function redactUrlsInText(text: string | undefined): string | undefined {
+  if (!text) return text;
+  return text.replace(EMBEDDED_HTTP_URL_PATTERN, (match) => {
+    let candidate = match;
+    let trailing = '';
+    while (candidate.length > 0) {
+      const last = candidate[candidate.length - 1]!;
+      const isTrailingPunct =
+        last === '.' || last === ',' || last === ';' || last === ':' || last === '!' || last === '?';
+      const isUnmatchedClose =
+        (last === ')' && countChar(candidate, ')') > countChar(candidate, '(')) ||
+        (last === ']' && countChar(candidate, ']') > countChar(candidate, '[')) ||
+        (last === '}' && countChar(candidate, '}') > countChar(candidate, '{'));
+      if (!isTrailingPunct && !isUnmatchedClose) break;
+      trailing = last + trailing;
+      candidate = candidate.slice(0, -1);
+    }
+    return `${redactUrlCredentials(candidate)}${trailing}`;
+  });
+}
+
 /** Remove credentials/tokens from a URL for safe logging. */
 export function redactUrl(url: string): string {
   const u = parseUrl(url);

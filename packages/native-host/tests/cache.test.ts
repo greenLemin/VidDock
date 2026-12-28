@@ -279,4 +279,58 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     const cancelled = mgr.cancel('task_queued_2');
     expect(cancelled.state).toBe('cancelled');
   });
+
+  it('HostServer runs pruneWorkDirs periodically, skips active non-terminal jobs, and clears timer on close', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const server = new HostServer(stdin, stdout, {
+      home: tempRoot,
+      workDirPruneIntervalMs: 30,
+      workDirMaxAgeMs: 1000,
+    });
+    const serverWorkRoot = path.join(tempRoot, 'work-v2');
+    server.manager.setMaxSimultaneous(1);
+
+    try {
+      // Submit a paused/queued non-terminal job whose directory must survive periodic pruning.
+      server.manager.submit({
+        taskId: 'active_kept_task',
+        title: 'Active Kept',
+        fileName: 'active_kept',
+        container: 'mp4',
+        outputDir: tempRoot,
+        tracks: [{ type: 'hls', url: 'https://example.com/stream.m3u8' }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+      });
+      server.manager.pause('active_kept_task');
+
+      const staleOrphanDir = path.join(serverWorkRoot, 'stale_orphan_task');
+      const activeJobDir = path.join(serverWorkRoot, 'active_kept_task');
+      fs.mkdirSync(staleOrphanDir, { recursive: true });
+      fs.mkdirSync(activeJobDir, { recursive: true });
+      const oldSec = (Date.now() - 60_000) / 1000;
+      fs.utimesSync(staleOrphanDir, oldSec, oldSec);
+      fs.utimesSync(activeJobDir, oldSec, oldSec);
+
+      // Wait for at least one periodic prune sweep to run.
+      await new Promise((r) => setTimeout(r, 90));
+
+      expect(fs.existsSync(staleOrphanDir)).toBe(false);
+      expect(fs.existsSync(activeJobDir)).toBe(true);
+
+      // Close the server; its periodic timer must be cleared so subsequent stale dirs are untouched.
+      await server.close();
+      const postCloseStaleDir = path.join(serverWorkRoot, 'post_close_stale_task');
+      fs.mkdirSync(postCloseStaleDir, { recursive: true });
+      fs.utimesSync(postCloseStaleDir, oldSec, oldSec);
+
+      await new Promise((r) => setTimeout(r, 90));
+      expect(fs.existsSync(postCloseStaleDir)).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
 });

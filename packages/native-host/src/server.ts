@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PROTOCOL_VERSION, validateDownloadRequest } from '@viddock/shared';
+import { isTerminal, PROTOCOL_VERSION, validateDownloadRequest } from '@viddock/shared';
 import type { HelloData, HostMessage, HostRequest } from '@viddock/shared';
 import { binaryVersion, findBinary } from './ffmpeg.ts';
 import {
@@ -12,9 +12,10 @@ import {
   MessageDecoder,
   validateExistingFile,
 } from './framing.ts';
-import { pruneWorkDirs, TaskManager } from './manager.ts';
+import { DEFAULT_WORK_DIR_MAX_AGE_MS, pruneWorkDirs, TaskManager } from './manager.ts';
 
 export const HOST_VERSION = '1.0.0';
+export const DEFAULT_WORK_DIR_PRUNE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 const MEDIA_EXTENSIONS = new Set([
   '.mp4',
   '.m4v',
@@ -44,6 +45,10 @@ export interface HostServerOptions {
   shutdownFallbackMs?: number;
   /** Upper bound for flushing stdout before resolving/exiting. */
   flushTimeoutMs?: number;
+  /** Interval between periodic stale work-dir prune sweeps while the host is running. */
+  workDirPruneIntervalMs?: number;
+  /** Maximum age for orphaned work directories before pruning. */
+  workDirMaxAgeMs?: number;
 }
 
 /** Platform-specific, shell-free open/reveal command. */
@@ -81,6 +86,8 @@ export class HostServer {
   private readonly exec: ExecFileRunner;
   private readonly shutdownFallbackMs: number;
   private readonly flushTimeoutMs: number;
+  private readonly workDirMaxAgeMs: number;
+  private pruneTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly input: NodeJS.ReadableStream,
@@ -96,13 +103,30 @@ export class HostServer {
     this.exec = opts.execFile ?? defaultExecFile;
     this.shutdownFallbackMs = Math.max(1, opts.shutdownFallbackMs ?? 8000);
     this.flushTimeoutMs = Math.max(1, opts.flushTimeoutMs ?? 2000);
+    this.workDirMaxAgeMs = Math.max(0, opts.workDirMaxAgeMs ?? DEFAULT_WORK_DIR_MAX_AGE_MS);
+    const pruneIntervalMs = Math.max(1, opts.workDirPruneIntervalMs ?? DEFAULT_WORK_DIR_PRUNE_INTERVAL_MS);
     this.manager = new TaskManager({
       workRoot: this.workRoot,
       onUpdate: (task) => this.send({ type: 'task.update', task }),
       shutdownGraceMs: opts.shutdownGraceMs,
       shutdownAbortWaitMs: opts.shutdownAbortWaitMs,
     });
-    pruneWorkDirs(this.workRoot, new Set());
+    this.pruneStaleWorkDirs();
+    this.pruneTimer = setInterval(() => {
+      if (this.closed) return;
+      this.pruneStaleWorkDirs();
+    }, pruneIntervalMs);
+    this.pruneTimer.unref?.();
+  }
+
+  private pruneStaleWorkDirs(): number {
+    const keep = new Set<string>();
+    for (const task of this.manager.list()) {
+      if (!isTerminal(task.state)) {
+        keep.add(task.id);
+      }
+    }
+    return pruneWorkDirs(this.workRoot, keep, this.workDirMaxAgeMs);
   }
 
   start(): Promise<void> {
@@ -182,6 +206,10 @@ export class HostServer {
   private async doClose(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = undefined;
+    }
     // Bounded fallback: even a wedged shutdown must not keep the host alive forever.
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<void>((resolve) => {

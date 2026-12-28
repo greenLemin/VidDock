@@ -20,6 +20,8 @@ import {
   isActive,
   isHttpUrl,
   isTerminal,
+  redactUrlCredentials,
+  redactUrlsInText,
   sanitizeFilename,
 } from '@viddock/shared';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
@@ -86,9 +88,6 @@ export function sanitizeTaskForUi(task: DownloadTask): DownloadTask {
   return sanitizeTaskForStorage(task);
 }
 
-/** Query parameters that commonly carry credentials or signatures; removed from long-term storage. */
-const CREDENTIAL_QUERY_PARAM_PATTERN = /^(token|sig|signature|expires|exp|auth|key|policy|x-amz-.+)$/i;
-
 /**
  * Native work that justifies the periodic watchdog alarm. Only work the alarm can actually act on
  * counts: active tasks, and queued tasks marked interrupted (which need a fresh host run). A user-
@@ -100,34 +99,28 @@ export function isWatchdogRelevantTask(task: Pick<DownloadTask, 'engine' | 'stat
   return isActive(task.state) || (task.state === 'queued' && task.interrupted === true);
 }
 
-/** Remove credential-ish query parameters from a URL. Non-URL values are returned unchanged. */
-export function redactUrlCredentials(raw: string | undefined): string | undefined {
-  if (!raw) return raw;
-  try {
-    const url = new URL(raw);
-    let changed = false;
-    for (const name of Array.from(url.searchParams.keys())) {
-      if (CREDENTIAL_QUERY_PARAM_PATTERN.test(name)) {
-        url.searchParams.delete(name);
-        changed = true;
-      }
-    }
-    return changed ? url.toString() : raw;
-  } catch {
-    return raw;
-  }
-}
+export { redactUrlCredentials };
 
 /**
  * Persisted copy for terminal tasks: cookies are already stripped and signed/credential query
- * parameters are removed so completed history does not retain reusable tokens indefinitely.
- * The in-memory record (used for resume/re-download in this service-worker lifetime) is untouched;
- * re-downloading after a restart may require re-opening the source page to mint fresh tokens.
+ * parameters, userinfo, and fragments are removed so completed history does not retain reusable
+ * tokens indefinitely. The in-memory record (used for resume/re-download in this service-worker
+ * lifetime) is untouched; re-downloading after a restart may require re-opening the source page
+ * to mint fresh tokens.
  */
 export function sanitizeTerminalTaskForStorage(task: DownloadTask): DownloadTask {
   const copy = sanitizeTaskForStorage(task);
   copy.sourceUrl = redactUrlCredentials(copy.sourceUrl) ?? copy.sourceUrl;
   copy.pageUrl = redactUrlCredentials(copy.pageUrl) ?? copy.pageUrl;
+  if (copy.thumbnail) {
+    copy.thumbnail = redactUrlCredentials(copy.thumbnail) ?? copy.thumbnail;
+  }
+  if (copy.error) {
+    copy.error = redactUrlsInText(copy.error);
+  }
+  if (copy.warnings) {
+    copy.warnings = copy.warnings.map((warning) => redactUrlsInText(warning));
+  }
   if (copy.request) {
     for (const track of copy.request.tracks) {
       track.url = redactUrlCredentials(track.url) ?? track.url;
@@ -2343,6 +2336,9 @@ export class TaskCoordinator {
 
     const evicted: string[] = [];
     for (const task of evict) {
+      if (task.chromeDownloadId !== undefined && typeof chrome !== 'undefined' && chrome.downloads) {
+        Promise.resolve(chrome.downloads.erase({ id: task.chromeDownloadId })).catch(() => {});
+      }
       this.tasks.delete(task.id);
       this.cancelledByUser.delete(task.id);
       this.chromeSamples.delete(task.id);

@@ -300,6 +300,7 @@ export class DownloadJob {
         this.setState('paused');
       } else {
         const { message, code } = describeError(e);
+        this.cleanup();
         this.setState('failed', { error: message, errorCode: code });
       }
     } finally {
