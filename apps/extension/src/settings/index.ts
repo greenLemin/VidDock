@@ -1,5 +1,6 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import { type RadioGroupController, initRadioGroup, syncRadioGroupSelection } from '../ui/radiogroup.ts';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -97,6 +98,8 @@ export class SettingsController {
   private hostPlatform: CompanionPlatform = 'unknown';
   private templateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTemplateValue: string | null = null;
+  private themeRadioGroup: RadioGroupController | null = null;
+  private mediasiteLayoutRadioGroup: RadioGroupController | null = null;
 
   async init(): Promise<void> {
     this.bindEvents();
@@ -121,64 +124,17 @@ export class SettingsController {
     });
 
     // Theme Mode Segmented Control
-    const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn'));
-    themeButtons.forEach((btn, index) => {
-      btn.addEventListener('click', (e) => {
-        const target = (e.currentTarget || btn) as HTMLElement;
-        const theme = target.getAttribute('data-theme') as 'system' | 'light' | 'dark';
-        if (!theme) return;
-
-        this.applyTheme(theme);
-        this.savePartialSettings({ theme });
-      });
-
-      btn.addEventListener('keydown', (e: Event) => {
-        const keyEvent = e as KeyboardEvent;
-        let targetIndex = -1;
-        if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-          targetIndex = (index + 1) % themeButtons.length;
-        } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-          targetIndex = (index - 1 + themeButtons.length) % themeButtons.length;
-        }
-
-        if (targetIndex >= 0) {
-          keyEvent.preventDefault?.();
-          const targetBtn = themeButtons[targetIndex];
-          targetBtn?.focus?.();
-          if (typeof targetBtn?.click === 'function') {
-            targetBtn.click();
-          } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
-          }
-        }
-      });
-    });
-
     const themeSegmented = document.getElementById('theme-segmented');
-    themeSegmented?.addEventListener('keydown', (e: Event) => {
-      const keyEvent = e as KeyboardEvent;
-      if (keyEvent.defaultPrevented || !themeButtons.length) return;
-      let targetIndex = -1;
-      const activeIdx = themeButtons.findIndex((b) => b.classList.contains('active'));
-      const currentIdx = activeIdx >= 0 ? activeIdx : 0;
-      if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-        targetIndex = (currentIdx + 1) % themeButtons.length;
-      } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-        targetIndex = (currentIdx - 1 + themeButtons.length) % themeButtons.length;
-      }
-      if (targetIndex >= 0) {
-        keyEvent.preventDefault?.();
-        const targetBtn = themeButtons[targetIndex];
-        targetBtn?.focus?.();
-        if (typeof targetBtn?.click === 'function') {
-          targetBtn.click();
-        } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
-        }
-      }
-    });
+    if (themeSegmented) {
+      this.themeRadioGroup = initRadioGroup(themeSegmented, {
+        onSelect: (selected) => {
+          const theme = selected.getAttribute('data-theme') as 'system' | 'light' | 'dark' | null;
+          if (!theme) return;
+          this.applyTheme(theme);
+          void this.savePartialSettings({ theme });
+        },
+      });
+    }
 
     // Preferred Quality
     const qualitySelect = document.getElementById('pref-quality') as HTMLSelectElement;
@@ -264,66 +220,17 @@ export class SettingsController {
     });
 
     // Mediasite Layout Segmented Control
-    const layoutButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('#mediasite-layout-segmented .segment-btn'),
-    );
-    layoutButtons.forEach((btn, index) => {
-      btn.addEventListener('click', (e) => {
-        const target = (e.currentTarget || btn) as HTMLElement;
-        const layout = target.getAttribute('data-layout') as DualStreamLayout;
-        if (!layout) return;
-
-        this.applyMediasiteLayout(layout);
-        this.savePartialSettings({ dualStreamLayout: layout });
-      });
-
-      btn.addEventListener('keydown', (e: Event) => {
-        const keyEvent = e as KeyboardEvent;
-        let targetIndex = -1;
-        if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-          targetIndex = (index + 1) % layoutButtons.length;
-        } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-          targetIndex = (index - 1 + layoutButtons.length) % layoutButtons.length;
-        }
-
-        if (targetIndex >= 0) {
-          keyEvent.preventDefault?.();
-          const targetBtn = layoutButtons[targetIndex];
-          targetBtn?.focus?.();
-          if (typeof targetBtn?.click === 'function') {
-            targetBtn.click();
-          } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
-          }
-        }
-      });
-    });
-
     const layoutSegmented = document.getElementById('mediasite-layout-segmented');
-    layoutSegmented?.addEventListener('keydown', (e: Event) => {
-      const keyEvent = e as KeyboardEvent;
-      if (keyEvent.defaultPrevented || !layoutButtons.length) return;
-      let targetIndex = -1;
-      const activeIdx = layoutButtons.findIndex((b) => b.classList.contains('active'));
-      const currentIdx = activeIdx >= 0 ? activeIdx : 0;
-      if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-        targetIndex = (currentIdx + 1) % layoutButtons.length;
-      } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-        targetIndex = (currentIdx - 1 + layoutButtons.length) % layoutButtons.length;
-      }
-      if (targetIndex >= 0) {
-        keyEvent.preventDefault?.();
-        const targetBtn = layoutButtons[targetIndex];
-        targetBtn?.focus?.();
-        if (typeof targetBtn?.click === 'function') {
-          targetBtn.click();
-        } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
-        }
-      }
-    });
+    if (layoutSegmented) {
+      this.mediasiteLayoutRadioGroup = initRadioGroup(layoutSegmented, {
+        onSelect: (selected) => {
+          const layout = selected.getAttribute('data-layout') as DualStreamLayout | null;
+          if (!layout) return;
+          this.applyMediasiteLayout(layout);
+          void this.savePartialSettings({ dualStreamLayout: layout });
+        },
+      });
+    }
 
     // Filename Template Input — preview updates immediately, persistence is
     // debounced so typing does not write chrome.storage once per keystroke.
@@ -516,21 +423,29 @@ export class SettingsController {
       }
     } catch {}
 
-    document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn').forEach((b) => {
-      const active = b.getAttribute('data-theme') === theme;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-checked', active ? 'true' : 'false');
-      b.tabIndex = active ? 0 : -1;
-    });
+    if (this.themeRadioGroup) {
+      const target = this.themeRadioGroup.getItems().find((b) => b.getAttribute('data-theme') === theme) ?? null;
+      this.themeRadioGroup.syncSelection(target);
+      return;
+    }
+
+    const buttons = Array.from(document.querySelectorAll<HTMLElement>('#theme-segmented .segment-btn'));
+    const active = buttons.find((b) => b.getAttribute('data-theme') === theme) ?? null;
+    syncRadioGroupSelection(buttons, active);
   }
 
   private applyMediasiteLayout(layout: DualStreamLayout): void {
     this.selectedMediasiteLayout = layout;
-    document.querySelectorAll('#mediasite-layout-segmented .segment-btn').forEach((b) => {
-      const active = b.getAttribute('data-layout') === layout;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-checked', active ? 'true' : 'false');
-    });
+    if (this.mediasiteLayoutRadioGroup) {
+      const target =
+        this.mediasiteLayoutRadioGroup.getItems().find((b) => b.getAttribute('data-layout') === layout) ?? null;
+      this.mediasiteLayoutRadioGroup.syncSelection(target);
+      return;
+    }
+
+    const buttons = Array.from(document.querySelectorAll<HTMLElement>('#mediasite-layout-segmented .segment-btn'));
+    const active = buttons.find((b) => b.getAttribute('data-layout') === layout) ?? null;
+    syncRadioGroupSelection(buttons, active);
   }
 
   private refreshTemplatePreview(): void {

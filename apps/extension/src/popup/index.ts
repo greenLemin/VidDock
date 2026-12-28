@@ -12,6 +12,7 @@ import type {
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+import { initRadioGroup } from '../ui/radiogroup.ts';
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -1073,15 +1074,6 @@ export class PopupController {
     return fallback;
   }
 
-  private markSegmentedSelection(container: HTMLElement, active: HTMLElement): void {
-    const buttons = container.querySelectorAll<HTMLElement>('.segment-btn');
-    for (const button of Array.from(buttons)) {
-      const isActive = button === active;
-      button.classList.toggle('active', isActive);
-      button.setAttribute('aria-checked', isActive ? 'true' : 'false');
-    }
-  }
-
   private createMediaCard(item: MediaItem, showSelection = true): HTMLElement {
     const card = document.createElement('div');
     card.className = 'media-card';
@@ -1304,7 +1296,6 @@ export class PopupController {
 
       const segmented = document.createElement('div');
       segmented.className = 'segmented-control';
-      segmented.setAttribute('role', 'radiogroup');
       segmented.setAttribute('aria-label', `Dual-stream layout for ${item.title}`);
 
       const layouts: { id: DualStreamLayout; label: string }[] = [
@@ -1318,21 +1309,27 @@ export class PopupController {
       const currentLayout =
         this.selectedLayouts.get(layoutKey) || this.state?.settings?.dualStreamLayout || item.layout || 'side-by-side';
 
+      let initialActiveBtn: HTMLElement | null = null;
       layouts.forEach((l) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
+        btn.className = 'segment-btn';
         btn.textContent = l.label;
-        btn.setAttribute('role', 'radio');
         btn.setAttribute('data-layout', l.id);
-        btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
         btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
         btn.setAttribute(FOCUS_ITEM_ATTR, layoutKey);
-        btn.addEventListener('click', () => {
-          this.selectedLayouts.set(layoutKey, l.id);
-          this.markSegmentedSelection(segmented, btn);
-        });
+        if (l.id === currentLayout) initialActiveBtn = btn;
         segmented.appendChild(btn);
+      });
+
+      initRadioGroup(segmented, {
+        initialActive: initialActiveBtn,
+        onSelect: (selected) => {
+          const layout = selected.getAttribute('data-layout') as DualStreamLayout | null;
+          if (layout) {
+            this.selectedLayouts.set(layoutKey, layout);
+          }
+        },
       });
 
       layoutGroup.appendChild(segmented);
@@ -1351,7 +1348,6 @@ export class PopupController {
 
       const segmented = document.createElement('div');
       segmented.className = 'segmented-control live-mode-control';
-      segmented.setAttribute('role', 'radiogroup');
       segmented.setAttribute('aria-label', `Capture mode for ${item.title}`);
 
       const modes: { id: LiveMode; label: string }[] = [
@@ -1408,26 +1404,31 @@ export class PopupController {
       durSelectWrapper.appendChild(chevron);
       durPicker.appendChild(durSelectWrapper);
 
+      let initialModeBtn: HTMLElement | null = null;
       modes.forEach((m) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `segment-btn ${m.id === currentMode ? 'active' : ''}`;
+        btn.className = 'segment-btn';
         btn.textContent = m.label;
         btn.setAttribute('data-mode', m.id);
-        btn.setAttribute('role', 'radio');
-        btn.setAttribute('aria-checked', m.id === currentMode ? 'true' : 'false');
         btn.setAttribute(FOCUS_KEY_ATTR, `live-mode-${m.id}`);
         btn.setAttribute(FOCUS_ITEM_ATTR, item.id);
-        btn.addEventListener('click', () => {
-          this.selectedLiveModes.set(item.id, m.id);
-          this.markSegmentedSelection(segmented, btn);
-          if (m.id === 'duration') {
+        if (m.id === currentMode) initialModeBtn = btn;
+        segmented.appendChild(btn);
+      });
+
+      initRadioGroup(segmented, {
+        initialActive: initialModeBtn,
+        onSelect: (selected) => {
+          const mode = selected.getAttribute('data-mode') as LiveMode | null;
+          if (!mode) return;
+          this.selectedLiveModes.set(item.id, mode);
+          if (mode === 'duration') {
             durPicker.classList.remove('hidden');
           } else {
             durPicker.classList.add('hidden');
           }
-        });
-        segmented.appendChild(btn);
+        },
       });
 
       liveGroup.appendChild(segmented);
@@ -1733,7 +1734,6 @@ export class PopupController {
 
     const segmented = document.createElement('div');
     segmented.className = 'segmented-control';
-    segmented.setAttribute('role', 'radiogroup');
     segmented.setAttribute('aria-label', `Dual-stream layout for ${titleText}`);
 
     const layouts: { id: DualStreamLayout; label: string }[] = [
@@ -1749,21 +1749,27 @@ export class PopupController {
       primaryItem.layout ||
       'side-by-side';
 
+    let initialActiveBtn: HTMLElement | null = null;
     layouts.forEach((l) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `segment-btn ${l.id === currentLayout ? 'active' : ''}`;
+      btn.className = 'segment-btn';
       btn.textContent = l.label;
-      btn.setAttribute('role', 'radio');
       btn.setAttribute('data-layout', l.id);
-      btn.setAttribute('aria-checked', l.id === currentLayout ? 'true' : 'false');
       btn.setAttribute(FOCUS_KEY_ATTR, `layout-${l.id}`);
       btn.setAttribute(FOCUS_ITEM_ATTR, groupId);
-      btn.addEventListener('click', () => {
-        this.selectedLayouts.set(groupId, l.id);
-        this.markSegmentedSelection(segmented, btn);
-      });
+      if (l.id === currentLayout) initialActiveBtn = btn;
       segmented.appendChild(btn);
+    });
+
+    initRadioGroup(segmented, {
+      initialActive: initialActiveBtn,
+      onSelect: (selected) => {
+        const layout = selected.getAttribute('data-layout') as DualStreamLayout | null;
+        if (layout) {
+          this.selectedLayouts.set(groupId, layout);
+        }
+      },
     });
 
     layoutGroup.appendChild(segmented);
