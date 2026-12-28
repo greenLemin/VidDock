@@ -471,34 +471,46 @@ describe('S1: superseded run cannot delete the replacement work dir', () => {
         options: { segmentConcurrency: 1, maxRetries: 0, retryBaseMs: 0, segmentToleranceRate: 0 },
       });
 
-      manager.submit(request('run_a'));
-      const jobA = manager.get('race_task')!;
-      const workDir = path.join(workRoot, 'race_task');
-      await waitFor(() => fs.existsSync(workDir), 5000);
+      const createdJobs: DownloadJob[] = [];
+      const origMarkQueued = DownloadJob.prototype.markQueued;
+      const markQueuedSpy = vi.spyOn(DownloadJob.prototype, 'markQueued').mockImplementation(function (
+        this: DownloadJob,
+      ) {
+        createdJobs.push(this);
+        return origMarkQueued.call(this);
+      });
+      try {
+        manager.submit(request('run_a'));
+        const jobA = createdJobs[0]!;
+        const workDir = path.join(workRoot, 'race_task');
+        await waitFor(() => fs.existsSync(workDir), 5000);
 
-      // Retry generation: TaskManager cancels the active run, then creates a replacement that will
-      // reuse the same workDir once the old run unwinds.
-      manager.submit(request('run_b'));
-      const jobB = manager.get('race_task')!;
-      expect(jobB).not.toBe(jobA);
-      await waitFor(
-        () =>
-          updates.some(
-            (update) =>
-              update.includes('run_b') && (update.includes(':preparing:') || update.includes(':downloading:')),
-          ),
-        5000,
-      );
-      expect(fs.existsSync(workDir)).toBe(true);
+        // Retry generation: TaskManager cancels the active run, then creates a replacement that will
+        // reuse the same workDir once the old run unwinds.
+        manager.submit(request('run_b'));
+        const jobB = createdJobs[1]!;
+        expect(jobB).not.toBe(jobA);
+        await waitFor(
+          () =>
+            updates.some(
+              (update) =>
+                update.includes('run_b') && (update.includes(':preparing:') || update.includes(':downloading:')),
+            ),
+          5000,
+        );
+        expect(fs.existsSync(workDir)).toBe(true);
 
-      // Simulate a late cleanup tail from the superseded run: must not delete the replacement's dir.
-      jobA.cleanup();
-      expect(fs.existsSync(workDir)).toBe(true);
+        // Simulate a late cleanup tail from the superseded run: must not delete the replacement's dir.
+        jobA.cleanup();
+        expect(fs.existsSync(workDir)).toBe(true);
 
-      // The registered owner still releases the directory normally.
-      manager.remove('race_task');
-      expect(fs.existsSync(workDir)).toBe(false);
-      await manager.shutdown();
+        // The registered owner still releases the directory normally.
+        manager.remove('race_task');
+        expect(fs.existsSync(workDir)).toBe(false);
+        await manager.shutdown();
+      } finally {
+        markQueuedSpy.mockRestore();
+      }
     } finally {
       if (server) {
         (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();

@@ -132,12 +132,8 @@ export function buildMuxArgs(opts: {
 
   interface StreamRef {
     inputIndex: number;
-    streamIndex: number;
     videoIndex?: number;
     audioIndex?: number;
-    codecName?: string;
-    width?: number;
-    height?: number;
   }
   const videoStreams: StreamRef[] = [];
   const audioStreams: StreamRef[] = [];
@@ -148,18 +144,12 @@ export function buildMuxArgs(opts: {
       if (s.codec_type === 'video' && !(s as { disposition?: { attached_pic?: number } }).disposition?.attached_pic) {
         videoStreams.push({
           inputIndex,
-          streamIndex: s.index,
           videoIndex: videoStreamIndex++,
-          codecName: s.codec_name,
-          width: s.width,
-          height: s.height,
         });
       } else if (s.codec_type === 'audio') {
         audioStreams.push({
           inputIndex,
-          streamIndex: s.index,
           audioIndex: audioStreamIndex++,
-          codecName: s.codec_name,
         });
       }
     });

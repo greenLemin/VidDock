@@ -52,20 +52,8 @@ export class TaskManager {
     }
   }
 
-  get isShuttingDown(): boolean {
-    return this.shuttingDown;
-  }
-
-  get workRoot(): string {
-    return this.ctx.workRoot;
-  }
-
   list(): TaskInfo[] {
     return [...this.jobs.values()].map((j) => j.info);
-  }
-
-  get(taskId: string): DownloadJob | undefined {
-    return this.jobs.get(taskId);
   }
 
   setMaxSimultaneous(n: number): void {
@@ -253,10 +241,6 @@ function getDirSizeBytes(dirPath: string): number {
     }
   } catch {}
   return total;
-}
-
-export function getWorkDirCacheBytes(workRoot: string): number {
-  return getWorkDirCacheInfo(workRoot).bytes;
 }
 
 export function getWorkDirCacheInfo(workRoot: string): WorkDirCacheInfo {
