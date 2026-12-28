@@ -170,4 +170,52 @@ describe('packages/native-host: verify.ts', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('verifyOutput passes -protocol_whitelist file and explicit -f demuxer before -i on every decode check', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-verify-args-'));
+    const dummyFile = path.join(tmpDir, 'output.mp4');
+    fs.writeFileSync(dummyFile, Buffer.from('non-empty-placeholder'));
+    const signal = new AbortController().signal;
+
+    const capturedCalls: string[][] = [];
+    const mockProbe = async (): Promise<ProbeResult> => ({
+      format: { format_name: 'mov,mp4,m4a,3gp,3g2,mj2', duration: '20.0' },
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'h264', duration: '20.0', start_time: '0.0' },
+        { index: 1, codec_type: 'audio', codec_name: 'aac', duration: '20.0', start_time: '0.0' },
+      ],
+    });
+    const mockRunFfmpeg = async (_bin: string, args: string[]) => {
+      capturedCalls.push(args);
+      return { code: 0, stderr: '' };
+    };
+
+    try {
+      await verifyOutput(
+        { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+        dummyFile,
+        { video: true, audio: true, durationSec: 20 },
+        signal,
+        { probe: mockProbe, runFfmpeg: mockRunFfmpeg },
+      );
+
+      // Duration > 8s triggers two decode checks: at t=0 and at midpoint.
+      expect(capturedCalls.length).toBe(2);
+      for (const args of capturedCalls) {
+        const inputIdx = args.indexOf('-i');
+        const wlIdx = args.indexOf('-protocol_whitelist');
+        const demuxerIdx = args.indexOf('-f');
+        expect(inputIdx).toBeGreaterThan(0);
+        expect(wlIdx).toBeGreaterThanOrEqual(0);
+        expect(wlIdx).toBeLessThan(inputIdx);
+        expect(args[wlIdx + 1]).toBe('file');
+        expect(demuxerIdx).toBeGreaterThanOrEqual(0);
+        expect(demuxerIdx).toBeLessThan(inputIdx);
+        expect(args[demuxerIdx + 1]).toBe('mov');
+        expect(args[inputIdx + 1]).toBe(dummyFile);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,5 +1,6 @@
+import path from 'node:path';
 import type { Container, DualStreamLayout } from '@viddock/shared';
-import type { ProbeResult } from './ffmpeg.ts';
+import { resolveAllowedDemuxer, type ProbeResult } from './ffmpeg.ts';
 
 export interface MuxInput {
   file: string;
@@ -117,6 +118,39 @@ function safeLang(l: string | undefined): string | undefined {
   return s || undefined;
 }
 
+const DEMUXER_FOR_EXT: Readonly<Record<string, string>> = {
+  '.mp4': 'mov',
+  '.m4a': 'mov',
+  '.m4v': 'mov',
+  '.mov': 'mov',
+  '.mkv': 'matroska',
+  '.mka': 'matroska',
+  '.webm': 'matroska',
+  '.ts': 'mpegts',
+  '.m2ts': 'mpegts',
+  '.aac': 'aac',
+  '.mp3': 'mp3',
+  '.ogg': 'ogg',
+  '.oga': 'ogg',
+  '.ogv': 'ogg',
+  '.opus': 'ogg',
+  '.flac': 'flac',
+  '.wav': 'wav',
+  '.ac3': 'ac3',
+  '.eac3': 'eac3',
+};
+
+function resolveInputDemuxer(input: MuxInput): string {
+  if (input.probe.format.format_name !== undefined) {
+    return resolveAllowedDemuxer(input.probe.format.format_name);
+  }
+  const ext = path.extname(input.file).toLowerCase();
+  if (Object.hasOwn(DEMUXER_FOR_EXT, ext)) {
+    return DEMUXER_FOR_EXT[ext]!;
+  }
+  return resolveAllowedDemuxer(input.probe.format.format_name);
+}
+
 export function buildMuxArgs(opts: {
   inputs: MuxInput[];
   subtitles: MuxSubtitle[];
@@ -127,8 +161,13 @@ export function buildMuxArgs(opts: {
 }): string[] {
   const { inputs, subtitles, choice: c, output, layout } = opts;
   const args = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt'];
-  for (const i of inputs) args.push('-i', i.file);
-  for (const s of subtitles) args.push('-i', s.file);
+  for (const i of inputs) {
+    const demuxer = resolveInputDemuxer(i);
+    args.push('-protocol_whitelist', 'file', '-f', demuxer, '-i', i.file);
+  }
+  for (const s of subtitles) {
+    args.push('-protocol_whitelist', 'file', '-f', 'webvtt', '-i', s.file);
+  }
 
   interface StreamRef {
     inputIndex: number;

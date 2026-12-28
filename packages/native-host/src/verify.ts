@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { runFfmpeg, probe } from './ffmpeg.ts';
+import { runFfmpeg, probe, resolveAllowedDemuxer } from './ffmpeg.ts';
 import type { ProbeResult } from './ffmpeg.ts';
 import { UserFacingError } from './plans.ts';
 
@@ -62,12 +62,37 @@ export function analyzeProbe(p: ProbeResult, expect: VerifyExpectations): { erro
   return { errors, warnings };
 }
 
+export function buildVerifyDecodeArgs(file: string, demuxer: string, seekSec: number): string[] {
+  return [
+    '-hide_banner',
+    '-nostdin',
+    '-v',
+    'error',
+    '-protocol_whitelist',
+    'file',
+    '-f',
+    demuxer,
+    '-ss',
+    String(seekSec),
+    '-t',
+    '3',
+    '-i',
+    file,
+    '-f',
+    'null',
+    '-',
+  ];
+}
+
 export async function verifyOutput(
   bins: { ffmpeg: string; ffprobe: string },
   file: string,
   expect: VerifyExpectations,
   signal: AbortSignal,
+  deps?: { probe?: typeof probe; runFfmpeg?: typeof runFfmpeg },
 ): Promise<{ warnings: string[]; probe: ProbeResult }> {
+  const probeFn = deps?.probe ?? probe;
+  const runFfmpegFn = deps?.runFfmpeg ?? runFfmpeg;
   let size = 0;
   try {
     size = fs.statSync(file).size;
@@ -77,11 +102,13 @@ export async function verifyOutput(
   if (size === 0) throw new UserFacingError('Output file is empty', 'VERIFY_FAILED');
   let p: ProbeResult;
   try {
-    p = await probe(bins.ffprobe, file, signal);
+    p = await probeFn(bins.ffprobe, file, signal);
   } catch (e) {
     if (signal.aborted) throw e;
+    if (e instanceof UserFacingError) throw e;
     throw new UserFacingError('Output is not a valid media file (ffprobe failed)', 'VERIFY_FAILED');
   }
+  const demuxer = resolveAllowedDemuxer(p.format.format_name);
   const { errors, warnings } = analyzeProbe(p, expect);
   if (errors.length > 0) throw new UserFacingError(`Verification failed: ${errors.join('; ')}`, 'VERIFY_FAILED');
 
@@ -89,11 +116,7 @@ export async function verifyOutput(
   const dur = mediaDuration(p) ?? 0;
   const seeks = dur > 8 ? [0, Math.max(0, dur / 2 - 1)] : [0];
   for (const ss of seeks) {
-    const r = await runFfmpeg(
-      bins.ffmpeg,
-      ['-hide_banner', '-nostdin', '-v', 'error', '-ss', String(ss), '-t', '3', '-i', file, '-f', 'null', '-'],
-      signal,
-    );
+    const r = await runFfmpegFn(bins.ffmpeg, buildVerifyDecodeArgs(file, demuxer, ss), signal);
     if (r.code !== 0 || r.stderr.trim().length > 0) {
       throw new UserFacingError(
         `Decode test failed at ${ss.toFixed(0)}s: ${r.stderr.trim().split('\n')[0] ?? 'unknown error'}`,

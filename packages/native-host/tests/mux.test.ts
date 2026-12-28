@@ -286,6 +286,76 @@ describe('buildMuxArgs', () => {
     expect(pipFilter).toContain('[0:v:1]');
     expect(pipFilter).not.toMatch(/\[0:v\]/);
   });
+
+  it('emits -protocol_whitelist file and explicit -f demuxer before every media and subtitle -i input', () => {
+    const inputs: MuxInput[] = [
+      {
+        file: '/tmp/work/video.mp4',
+        kind: 'video',
+        probe: {
+          format: { format_name: 'mov,mp4,m4a,3gp,3g2,mj2', duration: '30.0' },
+          streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 }],
+        },
+      },
+      {
+        file: '/tmp/work/audio.ts',
+        kind: 'audio',
+        probe: {
+          format: { format_name: 'mpegts', duration: '30.0' },
+          streams: [{ index: 0, codec_type: 'audio', codec_name: 'aac' }],
+        },
+      },
+    ];
+    const subtitles = [
+      { file: '/tmp/work/subs/0.vtt', language: 'en', label: 'English' },
+      { file: '/tmp/work/subs/1.vtt', language: 'es', label: 'Spanish' },
+    ];
+    const choice = chooseContainer('mp4', inputs);
+    const args = buildMuxArgs({
+      inputs,
+      subtitles,
+      choice,
+      output: '/tmp/work/out.mp4',
+      title: 'Protocol & Demuxer Pinning',
+    });
+
+    const inputSlices: string[][] = [];
+    for (let idx = 0; idx < args.length; idx++) {
+      if (args[idx] === '-i') {
+        inputSlices.push(args.slice(idx - 4, idx + 2));
+      }
+    }
+    expect(inputSlices).toEqual([
+      ['-protocol_whitelist', 'file', '-f', 'mov', '-i', '/tmp/work/video.mp4'],
+      ['-protocol_whitelist', 'file', '-f', 'mpegts', '-i', '/tmp/work/audio.ts'],
+      ['-protocol_whitelist', 'file', '-f', 'webvtt', '-i', '/tmp/work/subs/0.vtt'],
+      ['-protocol_whitelist', 'file', '-f', 'webvtt', '-i', '/tmp/work/subs/1.vtt'],
+    ]);
+  });
+
+  it('rejects inputs with disallowed probed format_name in buildMuxArgs', () => {
+    for (const badFormat of ['hls', 'concat', 'dash', 'sdp']) {
+      const inputs: MuxInput[] = [
+        {
+          file: '/tmp/work/crafted.mp4',
+          kind: 'muxed',
+          probe: {
+            format: { format_name: badFormat, duration: '10.0' },
+            streams: [{ index: 0, codec_type: 'video', codec_name: 'h264' }],
+          },
+        },
+      ];
+      expect(() =>
+        buildMuxArgs({
+          inputs,
+          subtitles: [],
+          choice: { ext: 'mp4', format: 'mp4' },
+          output: '/tmp/work/out.mp4',
+          title: 'Disallowed',
+        }),
+      ).toThrow(/Disallowed or unsupported media container format/);
+    }
+  });
 });
 
 describe('dual-stream live remuxing integration', () => {
