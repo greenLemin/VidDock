@@ -205,21 +205,40 @@ export function buildMuxArgs(opts: {
         `[left][right]hstack=inputs=2[v]`;
       args.push('-filter_complex', filter);
     } else {
+      let pipScale = 'scale=trunc(iw/4/2)*2:-2';
+      if (v0.width && v0.width > 0) {
+        const mainWidth = Math.floor(v0.width / 2) * 2;
+        const insetWidth = Math.max(2, Math.floor((mainWidth * 0.25) / 2) * 2);
+        if (v0.height && v0.height > 0 && v1.width && v1.height && v0.width > v0.height && v1.height > v1.width) {
+          const mainHeight = Math.floor(v0.height / 2) * 2;
+          const maxInsetHeight = Math.max(2, Math.floor((mainHeight * 0.25) / 2) * 2);
+          pipScale = `scale=${insetWidth}:${maxInsetHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2`;
+        } else {
+          pipScale = `scale=${insetWidth}:-2`;
+        }
+      }
       const filter =
-        `[${v1Ref}]setpts=PTS-STARTPTS,scale=iw/3.5:-2,setsar=1[pip];` +
+        `[${v1Ref}]setpts=PTS-STARTPTS,${pipScale},setsar=1[pip];` +
         `[${v0Ref}]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main];` +
         `[main][pip]overlay=W-w-24:H-h-24[v]`;
       args.push('-filter_complex', filter);
     }
     args.push('-map', '[v]');
     if (audioStreams.length > 0) {
-      const primaryAudioIndex = audioStreams.findIndex((a) => {
+      const presenterInputIndex = layout === 'pip' ? v1.inputIndex : v0.inputIndex;
+      let primaryAudioIndex = audioStreams.findIndex((a) => {
         const inp = inputs[a.inputIndex];
         const text = `${inp?.label || ''} ${inp?.file || ''}`;
         return inp?.kind === 'audio' || /audio|mic|sound/i.test(text);
       });
-      const primaryAudio = primaryAudioIndex >= 0 ? audioStreams[primaryAudioIndex]! : audioStreams[0]!;
-      const secondaryAudio = audioStreams.filter((_, idx) => idx !== (primaryAudioIndex >= 0 ? primaryAudioIndex : 0));
+      if (primaryAudioIndex < 0) {
+        primaryAudioIndex = audioStreams.findIndex((a) => a.inputIndex === presenterInputIndex);
+      }
+      if (primaryAudioIndex < 0) {
+        primaryAudioIndex = 0;
+      }
+      const primaryAudio = audioStreams[primaryAudioIndex]!;
+      const secondaryAudio = layout === 'pip' ? [] : audioStreams.filter((_, idx) => idx !== primaryAudioIndex);
       const orderedAudio = [primaryAudio, ...secondaryAudio];
 
       orderedAudio.forEach((a, k) => {
