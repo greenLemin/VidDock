@@ -134,6 +134,8 @@ export function buildMuxArgs(opts: {
     inputIndex: number;
     videoIndex?: number;
     audioIndex?: number;
+    width?: number;
+    height?: number;
   }
   const videoStreams: StreamRef[] = [];
   const audioStreams: StreamRef[] = [];
@@ -145,6 +147,8 @@ export function buildMuxArgs(opts: {
         videoStreams.push({
           inputIndex,
           videoIndex: videoStreamIndex++,
+          width: s.width,
+          height: s.height,
         });
       } else if (s.codec_type === 'audio') {
         audioStreams.push({
