@@ -310,10 +310,10 @@ describe('native-host security: DownloadJob publish-time outDir re-validation', 
       fs.mkdirSync(outDir, { recursive: true });
       const workRoot = path.join(tmpRoot, 'work_sub');
 
-      const realRename = fs.renameSync.bind(fs);
+      const realRename = fs.promises.rename.bind(fs.promises);
       let mediaPublished = false;
-      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-        const res = realRename(from, to);
+      vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+        await realRename(from, to);
         if (!mediaPublished && String(to).endsWith('.mp4')) {
           mediaPublished = true;
           // Swap outDir to an external symlink right after the media file is published,
@@ -321,7 +321,6 @@ describe('native-host security: DownloadJob publish-time outDir re-validation', 
           fs.rmSync(outDir, { recursive: true, force: true });
           fs.symlinkSync(outsideDir, outDir, 'dir');
         }
-        return res;
       });
 
       const job = new DownloadJob(
@@ -423,7 +422,7 @@ describe('native-host security: atomic EXDEV moveFile and lstatSync reservation 
 
   it.skipIf(!canSymlink)(
     'on simulated EXDEV, copies via exclusive sibling temp file and atomically renames over dest without following a symlink',
-    () => {
+    async () => {
       const workDir = path.join(tmpDir, 'work_symlink');
       const outDir = path.join(tmpDir, 'out_symlink');
       const victimDir = path.join(tmpDir, 'victim_dir');
@@ -440,12 +439,12 @@ describe('native-host security: atomic EXDEV moveFile and lstatSync reservation 
       const dest = path.join(outDir, 'lecture.mp4');
       fs.symlinkSync(victim, dest);
 
-      const realRename = fs.renameSync.bind(fs);
-      const realCopy = fs.copyFileSync.bind(fs);
+      const realRename = fs.promises.rename.bind(fs.promises);
+      const realCopy = fs.promises.copyFile.bind(fs.promises);
       let renameCalls = 0;
       const copyCalls: { src: fs.PathLike; dest: fs.PathLike; mode: number | undefined }[] = [];
 
-      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
         renameCalls++;
         if (renameCalls === 1) {
           const err = Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
@@ -453,12 +452,12 @@ describe('native-host security: atomic EXDEV moveFile and lstatSync reservation 
         }
         return realRename(from, to);
       });
-      vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, mode) => {
+      vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
         copyCalls.push({ src: from, dest: to, mode });
         return realCopy(from, to, mode);
       });
 
-      moveFile(src, dest);
+      await moveFile(src, dest);
 
       // Copy went to a sibling temp file inside outDir with COPYFILE_EXCL
       expect(copyCalls).toHaveLength(1);
@@ -481,7 +480,7 @@ describe('native-host security: atomic EXDEV moveFile and lstatSync reservation 
     },
   );
 
-  it('on simulated EXDEV copy failure, leaves no orphan temp file behind', () => {
+  it('on simulated EXDEV copy failure, leaves no orphan temp file behind', async () => {
     const workDir = path.join(tmpDir, 'work_fail');
     const outDir = path.join(tmpDir, 'out_fail');
     fs.mkdirSync(workDir, { recursive: true });
@@ -491,41 +490,44 @@ describe('native-host security: atomic EXDEV moveFile and lstatSync reservation 
     fs.writeFileSync(src, 'video-bytes');
     const dest = path.join(outDir, 'lecture.mp4');
 
-    vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async () => {
       throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
     });
-    vi.spyOn(fs, 'copyFileSync').mockImplementation((_from, to) => {
+    vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (_from, to) => {
       // Simulate a partial write before failing with ENOSPC
       fs.writeFileSync(String(to), 'partial');
       throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
     });
 
-    expect(() => moveFile(src, dest)).toThrow(/ENOSPC/);
+    await expect(moveFile(src, dest)).rejects.toThrow(/ENOSPC/);
     expect(fs.readdirSync(outDir)).toHaveLength(0);
     expect(fs.existsSync(src)).toBe(true);
   });
 
-  it.skipIf(!canSymlink)('failed publish cleanup does not remove a symlink swapped into the reserved path', () => {
-    const outDir = path.join(tmpDir, 'out_cleanup_guard');
-    const victimDir = path.join(tmpDir, 'victim_cleanup_dir');
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.mkdirSync(victimDir, { recursive: true });
+  it.skipIf(!canSymlink)(
+    'failed publish cleanup does not remove a symlink swapped into the reserved path',
+    async () => {
+      const outDir = path.join(tmpDir, 'out_cleanup_guard');
+      const victimDir = path.join(tmpDir, 'victim_cleanup_dir');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.mkdirSync(victimDir, { recursive: true });
 
-    const victim = path.join(victimDir, 'keep.txt');
-    fs.writeFileSync(victim, 'important');
-    const missingSrc = path.join(tmpDir, 'missing.mp4');
+      const victim = path.join(victimDir, 'keep.txt');
+      fs.writeFileSync(victim, 'important');
+      const missingSrc = path.join(tmpDir, 'missing.mp4');
 
-    const realRename = fs.renameSync.bind(fs);
-    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-      // Swap the reserved file with a symlink right before rename fails
-      fs.unlinkSync(String(to));
-      fs.symlinkSync(victim, String(to));
-      return realRename(from, to);
-    });
+      const realRename = fs.promises.rename.bind(fs.promises);
+      vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+        // Swap the reserved file with a symlink right before rename fails
+        fs.unlinkSync(String(to));
+        fs.symlinkSync(victim, String(to));
+        return realRename(from, to);
+      });
 
-    expect(() => publishReservedOutput(missingSrc, outDir, 'Lecture', 'mp4')).toThrow();
-    const target = path.join(outDir, 'Lecture.mp4');
-    expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
-    expect(fs.readFileSync(victim, 'utf8')).toBe('important');
-  });
+      await expect(publishReservedOutput(missingSrc, outDir, 'Lecture', 'mp4')).rejects.toThrow();
+      const target = path.join(outDir, 'Lecture.mp4');
+      expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(victim, 'utf8')).toBe('important');
+    },
+  );
 });
