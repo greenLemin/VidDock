@@ -225,6 +225,8 @@ export interface ProbeStream {
   height?: number;
   start_time?: string;
   duration?: string;
+  avg_frame_rate?: string;
+  r_frame_rate?: string;
 }
 
 export interface ProbeResult {

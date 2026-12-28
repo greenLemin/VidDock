@@ -47,19 +47,65 @@ export function analyzeProbe(p: ProbeResult, expect: VerifyExpectations): { erro
   }
   const v0 = videos[0];
   const a0 = audios[0];
+  let avStartDiff: number | undefined;
+  let avDurDiff: number | undefined;
   if (v0 && a0) {
     const vs = Number(v0.start_time ?? 0);
     const as = Number(a0.start_time ?? 0);
-    if (Number.isFinite(vs) && Number.isFinite(as) && Math.abs(vs - as) > 0.5) {
-      warnings.push(`Audio/video start offset is ${Math.abs(vs - as).toFixed(2)}s`);
+    if (Number.isFinite(vs) && Number.isFinite(as)) {
+      avStartDiff = Math.abs(vs - as);
+      if (avStartDiff > 0.5) {
+        warnings.push(`Audio/video start offset is ${avStartDiff.toFixed(2)}s`);
+      }
     }
     const vd = Number(v0.duration);
     const ad = Number(a0.duration);
-    if (Number.isFinite(vd) && Number.isFinite(ad) && Math.abs(vd - ad) > 2) {
-      warnings.push(`Audio and video lengths differ by ${Math.abs(vd - ad).toFixed(1)}s`);
+    if (Number.isFinite(vd) && Number.isFinite(ad)) {
+      avDurDiff = Math.abs(vd - ad);
+      if (avDurDiff > 2) {
+        warnings.push(`Audio and video lengths differ by ${avDurDiff.toFixed(1)}s`);
+      }
+    }
+  }
+
+  const mediaStreams = [...videos, ...audios];
+  if (mediaStreams.length >= 2) {
+    const starts = mediaStreams.map((s) => Number(s.start_time ?? 0)).filter((n) => Number.isFinite(n));
+    if (starts.length >= 2) {
+      const startSpread = Math.max(...starts) - Math.min(...starts);
+      const alreadyReported =
+        avStartDiff !== undefined && avStartDiff > 0.5 && Math.abs(startSpread - avStartDiff) < 0.001;
+      if (startSpread > 0.5 && !alreadyReported) {
+        warnings.push(`Stream start times differ by ${startSpread.toFixed(2)}s`);
+      }
+    }
+
+    const durations = mediaStreams.map((s) => Number(s.duration)).filter((n) => Number.isFinite(n) && n > 0);
+    if (durations.length >= 2) {
+      const durSpread = Math.max(...durations) - Math.min(...durations);
+      const alreadyReported = avDurDiff !== undefined && avDurDiff > 2 && Math.abs(durSpread - avDurDiff) < 0.001;
+      if (durSpread > 2 && !alreadyReported) {
+        warnings.push(`Stream durations differ by ${durSpread.toFixed(1)}s`);
+      }
     }
   }
   return { errors, warnings };
+}
+
+/** Compute representative 3-second decode windows covering start, midpoint, and near-end. */
+export function computeVerifySeeks(durationSec: number): number[] {
+  if (!Number.isFinite(durationSec) || durationSec <= 3) return [0];
+  const candidates =
+    durationSec > 8
+      ? [0, Math.max(0, durationSec / 2 - 1), Math.max(0, durationSec - 3)]
+      : [0, Math.max(0, durationSec - 3)];
+  const seeks: number[] = [];
+  for (const ss of candidates) {
+    if (!seeks.some((prev) => Math.abs(prev - ss) < 0.01)) {
+      seeks.push(ss);
+    }
+  }
+  return seeks;
 }
 
 export async function verifyOutput(
@@ -67,7 +113,10 @@ export async function verifyOutput(
   file: string,
   expect: VerifyExpectations,
   signal: AbortSignal,
+  deps?: { probe?: typeof probe; runFfmpeg?: typeof runFfmpeg },
 ): Promise<{ warnings: string[]; probe: ProbeResult }> {
+  const probeFn = deps?.probe ?? probe;
+  const runFfmpegFn = deps?.runFfmpeg ?? runFfmpeg;
   let size = 0;
   try {
     size = fs.statSync(file).size;
@@ -77,7 +126,7 @@ export async function verifyOutput(
   if (size === 0) throw new UserFacingError('Output file is empty', 'VERIFY_FAILED');
   let p: ProbeResult;
   try {
-    p = await probe(bins.ffprobe, file, signal);
+    p = await probeFn(bins.ffprobe, file, signal);
   } catch (e) {
     if (signal.aborted) throw e;
     throw new UserFacingError('Output is not a valid media file (ffprobe failed)', 'VERIFY_FAILED');
@@ -85,11 +134,11 @@ export async function verifyOutput(
   const { errors, warnings } = analyzeProbe(p, expect);
   if (errors.length > 0) throw new UserFacingError(`Verification failed: ${errors.join('; ')}`, 'VERIFY_FAILED');
 
-  // Representative decode: start and middle of the file must decode without errors.
+  // Representative decode: start, midpoint, and near-end windows must decode without errors.
   const dur = mediaDuration(p) ?? 0;
-  const seeks = dur > 8 ? [0, Math.max(0, dur / 2 - 1)] : [0];
+  const seeks = computeVerifySeeks(dur);
   for (const ss of seeks) {
-    const r = await runFfmpeg(
+    const r = await runFfmpegFn(
       bins.ffmpeg,
       ['-hide_banner', '-nostdin', '-v', 'error', '-ss', String(ss), '-t', '3', '-i', file, '-f', 'null', '-'],
       signal,

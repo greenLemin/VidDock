@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { findBinary, probe, runFfmpeg, type ProbeResult } from '../src/ffmpeg.ts';
 import { buildMuxArgs, chooseContainer, type ContainerChoice, type MuxInput } from '../src/mux.ts';
-import { analyzeProbe } from '../src/verify.ts';
+import { analyzeProbe, verifyOutput } from '../src/verify.ts';
 import { ensureFixtures } from '../../../tests/helpers/fixtures.ts';
 
 function makeMockInput(opts: {
@@ -12,6 +12,11 @@ function makeMockInput(opts: {
   kind?: 'video' | 'audio' | 'muxed';
   videoCodecs?: string[];
   audioCodecs?: string[];
+  videoStartTime?: string;
+  audioStartTime?: string;
+  formatStartTime?: string;
+  avgFrameRate?: string;
+  rFrameRate?: string;
 }): MuxInput {
   const streams: ProbeResult['streams'] = [];
   let idx = 0;
@@ -22,6 +27,9 @@ function makeMockInput(opts: {
       codec_name: vc,
       width: 1280,
       height: 720,
+      ...(opts.videoStartTime !== undefined ? { start_time: opts.videoStartTime } : {}),
+      ...(opts.avgFrameRate !== undefined ? { avg_frame_rate: opts.avgFrameRate } : {}),
+      ...(opts.rFrameRate !== undefined ? { r_frame_rate: opts.rFrameRate } : {}),
     });
   }
   for (const ac of opts.audioCodecs ?? []) {
@@ -29,13 +37,17 @@ function makeMockInput(opts: {
       index: idx++,
       codec_type: 'audio',
       codec_name: ac,
+      ...(opts.audioStartTime !== undefined ? { start_time: opts.audioStartTime } : {}),
     });
   }
   return {
     file: opts.file,
     kind: opts.kind ?? 'muxed',
     probe: {
-      format: { duration: '60.0' },
+      format: {
+        duration: '60.0',
+        ...(opts.formatStartTime !== undefined ? { start_time: opts.formatStartTime } : {}),
+      },
       streams,
     },
   };
@@ -132,7 +144,8 @@ describe('buildMuxArgs', () => {
     expect(args).toContain('-filter_complex');
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1];
-    expect(filter).toContain('hstack=inputs=2[v]');
+    expect(filter).toContain('hstack=inputs=2:shortest=0[v]');
+    expect(filter).toContain('fps=30');
     expect(filter).toContain('scale=960:540:force_original_aspect_ratio=decrease');
     expect(filter).toContain('pad=960:540:(ow-iw)/2:(oh-ih)/2');
 
@@ -174,7 +187,8 @@ describe('buildMuxArgs', () => {
     expect(args).toContain('-filter_complex');
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1];
-    expect(filter).toContain('overlay=W-w-24:H-h-24[v]');
+    expect(filter).toContain('overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
+    expect(filter).toContain('fps=30');
     expect(filter).toContain('scale=iw/3.5:-2');
 
     expect(args).toContain('-map');
@@ -242,7 +256,7 @@ describe('buildMuxArgs', () => {
     const filter = args[fcIndex + 1];
     expect(filter).toContain('scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
     expect(filter).toContain('scale=iw/3.5:-2,setsar=1[pip]');
-    expect(filter).toContain('overlay=W-w-24:H-h-24[v]');
+    expect(filter).toContain('overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
   it('disambiguates video stream indices when a single input contains multiple video streams', () => {
@@ -489,9 +503,9 @@ describe('dual-stream live remuxing integration', () => {
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1]!;
     // Slides (input 1) must be scaled as [main], camera (input 0) must be scaled as [pip]
-    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
-    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,scale=iw/3.5:-2,setsar=1[pip]');
-    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24[v]');
+    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
   it('maps and encodes decoupled audio stream when input container has standalone audio', () => {
@@ -544,9 +558,9 @@ describe('dual-stream live remuxing integration', () => {
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1]!;
     // Input 1 (Secondary video / slides) must be [main], Input 0 (Primary video / camera) must be [pip]
-    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
-    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,scale=iw/3.5:-2,setsar=1[pip]');
-    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24[v]');
+    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
   it('correctly selects slides feed as main canvas when presentation has 3 video streams in PiP', () => {
@@ -578,7 +592,7 @@ describe('dual-stream live remuxing integration', () => {
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1]!;
     // Input 2 (Secondary video stream 3, type 1 / slides) must be [main]
-    expect(filter).toContain('[2:v:0]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(filter).toContain('[2:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
   });
 
   it('transcodes video with libvpx-vp9 and audio with libopus when dual-stream choice is webm', () => {
@@ -633,7 +647,7 @@ describe('dual-stream live remuxing integration', () => {
     const filter = args[fcIndex + 1]!;
     // Input 2 (Slides) must be included in the filter, not omitted!
     expect(filter).toContain('[2:v:0]');
-    expect(filter).toContain('hstack=inputs=2[v]');
+    expect(filter).toContain('hstack=inputs=2:shortest=0[v]');
   });
 
   it('TASK-P2-01: normalizes timestamps with setpts=PTS-STARTPTS in side-by-side and pip filtergraphs', () => {
@@ -821,6 +835,343 @@ describe('dual-stream live remuxing integration', () => {
         const audioStart = parseFloat(a.start_time ?? '0');
         expect(Math.abs(audioStart)).toBeLessThan(0.1);
         expect(Math.abs(audioStart - videoStart)).toBeLessThan(0.1);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('MS-11: preserves 30-second delayed slide PTS offset (+30/TB) relative to common origin in side-by-side and pip', () => {
+    const inputs: MuxInput[] = [
+      makeMockInput({
+        file: 'camera.mp4',
+        videoCodecs: ['h264'],
+        audioCodecs: ['aac'],
+        videoStartTime: '0.0',
+        audioStartTime: '0.0',
+        avgFrameRate: '30/1',
+      }),
+      makeMockInput({
+        file: 'slides.mp4',
+        videoCodecs: ['h264'],
+        videoStartTime: '30.0',
+        avgFrameRate: '30/1',
+      }),
+    ];
+
+    const sbsArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'side-by-side'),
+      output: 'sbs_delayed.mp4',
+      title: 'Delayed Slides SbS',
+      layout: 'side-by-side',
+    });
+    const sbsFilter = sbsArgs[sbsArgs.indexOf('-filter_complex') + 1]!;
+    expect(sbsFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(sbsFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30');
+
+    const pipArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'pip'),
+      output: 'pip_delayed.mp4',
+      title: 'Delayed Slides PiP',
+      layout: 'pip',
+    });
+    const pipFilter = pipArgs[pipArgs.indexOf('-filter_complex') + 1]!;
+    expect(pipFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(pipFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30');
+  });
+
+  it('MS-12: normalizes mixed 5 fps and 30 fps inputs with matching fps= filters and explicit EOF options', () => {
+    const inputs: MuxInput[] = [
+      makeMockInput({
+        file: 'slides.mp4',
+        videoCodecs: ['h264'],
+        avgFrameRate: '5/1',
+        rFrameRate: '5/1',
+      }),
+      makeMockInput({
+        file: 'camera.mp4',
+        videoCodecs: ['h264'],
+        audioCodecs: ['aac'],
+        avgFrameRate: '30/1',
+        rFrameRate: '30/1',
+      }),
+    ];
+
+    const sbsArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'side-by-side'),
+      output: 'sbs_mixed_fps.mp4',
+      title: 'Mixed FPS SbS',
+      layout: 'side-by-side',
+    });
+    const sbsFilter = sbsArgs[sbsArgs.indexOf('-filter_complex') + 1]!;
+    expect(sbsFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(sbsFilter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(sbsFilter).toContain('hstack=inputs=2:shortest=0[v]');
+
+    const pipArgs = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice: chooseContainer('auto', inputs, 'pip'),
+      output: 'pip_mixed_fps.mp4',
+      title: 'Mixed FPS PiP',
+      layout: 'pip',
+    });
+    const pipFilter = pipArgs[pipArgs.indexOf('-filter_complex') + 1]!;
+    expect(pipFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(pipFilter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(pipFilter).toContain('overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
+  });
+
+  it('clamps targetFps to [24, 60] and defaults to 30 when frame-rate metadata is missing or invalid', () => {
+    // Low frame rates clamp up to 24
+    const lowFpsInputs = [
+      makeMockInput({ file: 'slides.mp4', videoCodecs: ['h264'], avgFrameRate: '5/1' }),
+      makeMockInput({ file: 'camera.mp4', videoCodecs: ['h264'], avgFrameRate: '15/1' }),
+    ];
+    const lowArgs = buildMuxArgs({
+      inputs: lowFpsInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', lowFpsInputs, 'side-by-side'),
+      output: 'low.mp4',
+      title: 'Low FPS',
+      layout: 'side-by-side',
+    });
+    expect(lowArgs[lowArgs.indexOf('-filter_complex') + 1]).toContain('fps=24');
+
+    // High frame rates clamp down to 60
+    const highFpsInputs = [
+      makeMockInput({ file: 'slides.mp4', videoCodecs: ['h264'], avgFrameRate: '30/1' }),
+      makeMockInput({ file: 'camera.mp4', videoCodecs: ['h264'], avgFrameRate: '120/1' }),
+    ];
+    const highArgs = buildMuxArgs({
+      inputs: highFpsInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', highFpsInputs, 'side-by-side'),
+      output: 'high.mp4',
+      title: 'High FPS',
+      layout: 'side-by-side',
+    });
+    expect(highArgs[highArgs.indexOf('-filter_complex') + 1]).toContain('fps=60');
+
+    // Invalid/timebase frame rates (0/0, 90000/1) default to 30
+    const badFpsInputs = [
+      makeMockInput({ file: 'slides.mp4', videoCodecs: ['h264'], avgFrameRate: '0/0', rFrameRate: '90000/1' }),
+      makeMockInput({ file: 'camera.mp4', videoCodecs: ['h264'], avgFrameRate: 'N/A', rFrameRate: '0/0' }),
+    ];
+    const badArgs = buildMuxArgs({
+      inputs: badFpsInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', badFpsInputs, 'side-by-side'),
+      output: 'bad.mp4',
+      title: 'Invalid FPS',
+      layout: 'side-by-side',
+    });
+    expect(badArgs[badArgs.indexOf('-filter_complex') + 1]).toContain('fps=30');
+  });
+
+  it('applies adelay before aresample=async=1:first_pts=0 for delayed audio streams', () => {
+    // Single audio stream delayed by 12.5s relative to camera video at t=0
+    const singleDelayedAudioInputs: MuxInput[] = [
+      makeMockInput({ file: 'camera.mp4', videoCodecs: ['h264'], videoStartTime: '0.0' }),
+      makeMockInput({ file: 'slides.mp4', videoCodecs: ['h264'], videoStartTime: '0.0' }),
+      makeMockInput({ file: 'mic.m4a', kind: 'audio', audioCodecs: ['aac'], audioStartTime: '12.5' }),
+    ];
+    const singleArgs = buildMuxArgs({
+      inputs: singleDelayedAudioInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', singleDelayedAudioInputs, 'side-by-side'),
+      output: 'delayed_audio.mp4',
+      title: 'Delayed Audio',
+      layout: 'side-by-side',
+    });
+    const afIdx = singleArgs.indexOf('-af');
+    expect(afIdx).toBeGreaterThan(-1);
+    expect(singleArgs[afIdx + 1]).toBe('asetpts=PTS-STARTPTS,adelay=12500:all=1,aresample=async=1:first_pts=0');
+
+    // Multiple audio streams with distinct offsets use per-stream -filter:a:k
+    const multiAudioInputs: MuxInput[] = [
+      makeMockInput({
+        file: 'camera.mp4',
+        videoCodecs: ['h264'],
+        audioCodecs: ['aac'],
+        videoStartTime: '0.0',
+        audioStartTime: '0.0',
+      }),
+      makeMockInput({
+        file: 'slides.mp4',
+        videoCodecs: ['h264'],
+        audioCodecs: ['aac'],
+        videoStartTime: '15.0',
+        audioStartTime: '15.0',
+      }),
+    ];
+    const multiArgs = buildMuxArgs({
+      inputs: multiAudioInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', multiAudioInputs, 'side-by-side'),
+      output: 'multi_delayed_audio.mp4',
+      title: 'Multi Delayed Audio',
+      layout: 'side-by-side',
+    });
+    expect(multiArgs).toContain('-filter:a:0');
+    expect(multiArgs[multiArgs.indexOf('-filter:a:0') + 1]).toBe('aresample=async=1:first_pts=0');
+    expect(multiArgs).toContain('-filter:a:1');
+    expect(multiArgs[multiArgs.indexOf('-filter:a:1') + 1]).toBe(
+      'asetpts=PTS-STARTPTS,adelay=15000:all=1,aresample=async=1:first_pts=0',
+    );
+  });
+
+  it('guards against negative or corrupted start_time values while supporting shared wall-clock TS origins', () => {
+    // Corrupted negative (-5000) and multi-hour offset (20000) must not produce huge PTS shifts
+    const corruptedInputs: MuxInput[] = [
+      makeMockInput({
+        file: 'camera.mp4',
+        videoCodecs: ['h264'],
+        videoStartTime: '-5000',
+        audioCodecs: ['aac'],
+        audioStartTime: '0.0',
+      }),
+      makeMockInput({ file: 'slides.mp4', videoCodecs: ['h264'], videoStartTime: '20000' }),
+    ];
+    const corruptedArgs = buildMuxArgs({
+      inputs: corruptedInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', corruptedInputs, 'side-by-side'),
+      output: 'corrupted.mp4',
+      title: 'Corrupted Start Time',
+      layout: 'side-by-side',
+    });
+    const corruptedFilter = corruptedArgs[corruptedArgs.indexOf('-filter_complex') + 1]!;
+    expect(corruptedFilter).not.toContain('/TB');
+
+    // Valid MPEG-TS wall-clock PTS (10000s and 10030s) preserves the 30s relative offset
+    const wallClockInputs: MuxInput[] = [
+      makeMockInput({
+        file: 'camera.ts',
+        videoCodecs: ['h264'],
+        videoStartTime: '10000.0',
+        audioCodecs: ['aac'],
+        audioStartTime: '10000.0',
+      }),
+      makeMockInput({ file: 'slides.ts', videoCodecs: ['h264'], videoStartTime: '10030.0' }),
+    ];
+    const wallClockArgs = buildMuxArgs({
+      inputs: wallClockInputs,
+      subtitles: [],
+      choice: chooseContainer('auto', wallClockInputs, 'side-by-side'),
+      output: 'wallclock.mp4',
+      title: 'Wall Clock TS',
+      layout: 'side-by-side',
+    });
+    const wallClockFilter = wallClockArgs[wallClockArgs.indexOf('-filter_complex') + 1]!;
+    expect(wallClockFilter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30');
+    expect(wallClockFilter).toContain('[1:v:0]setpts=PTS-STARTPTS+30/TB,fps=30');
+  });
+
+  it('empirically composes delayed, mixed-rate (5fps/30fps), uneven-length feeds without truncation and passes verifyOutput', async () => {
+    const ffmpeg = findBinary('ffmpeg');
+    const ffprobe = findBinary('ffprobe');
+    if (!ffmpeg || !ffprobe) return;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-mux-mixed-cfr-'));
+    try {
+      const cameraPath = path.join(tmpDir, 'camera_30fps.mp4');
+      const slidesPath = path.join(tmpDir, 'slides_5fps_delayed.ts');
+
+      // 30fps camera + audio for 9 seconds starting at t=0
+      await runFfmpeg(
+        ffmpeg,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc=duration=9:size=640x360:rate=30',
+          '-f',
+          'lavfi',
+          '-i',
+          'sine=frequency=440:duration=9:sample_rate=44100',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '64k',
+          cameraPath,
+        ],
+        new AbortController().signal,
+      );
+
+      // 5fps slides starting ~2s late and lasting only 3s (ends well before 9s narration finishes)
+      await runFfmpeg(
+        ffmpeg,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc2=duration=3:size=640x360:rate=5',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-output_ts_offset',
+          '2',
+          slidesPath,
+        ],
+        new AbortController().signal,
+      );
+
+      const cameraProbe = await probe(ffprobe, cameraPath);
+      const slidesProbe = await probe(ffprobe, slidesPath);
+      const inputs: MuxInput[] = [
+        { file: cameraPath, kind: 'muxed', probe: cameraProbe, label: 'Presenter camera' },
+        { file: slidesPath, kind: 'video', probe: slidesProbe, label: 'Presentation slides' },
+      ];
+
+      for (const layout of ['side-by-side', 'pip'] as const) {
+        const outPath = path.join(tmpDir, `lecture_${layout}.mp4`);
+        const choice = chooseContainer('auto', inputs, layout);
+        const args = buildMuxArgs({
+          inputs,
+          subtitles: [],
+          choice,
+          output: outPath,
+          title: `Mixed CFR ${layout}`,
+          layout,
+        });
+
+        const res = await runFfmpeg(ffmpeg, args, new AbortController().signal);
+        expect(res.code).toBe(0);
+
+        // Full verification including start, midpoint, and near-end 3s decode windows
+        const verified = await verifyOutput(
+          { ffmpeg, ffprobe },
+          outPath,
+          { video: true, audio: true, durationSec: 9 },
+          new AbortController().signal,
+        );
+        const videoStream = verified.probe.streams.find((s) => s.codec_type === 'video');
+        expect(videoStream?.avg_frame_rate).toBe('30/1');
+        expect(Number(verified.probe.format.duration)).toBeGreaterThanOrEqual(8.5);
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
