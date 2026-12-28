@@ -550,4 +550,38 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(abortSpy).toHaveBeenCalledWith('shutdown');
     expect(() => manager.submit(makeRequest('too_late'))).toThrow('shutting down');
   });
+
+  it('cleans workDir before emitting completed even when async rm is slow', async () => {
+    const origRm = fs.promises.rm.bind(fs.promises);
+    const workDir = path.join(workRoot, 'slow_rm_complete');
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+      if (String(target) === workDir) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return origRm(target, options);
+    });
+
+    let existsAtCompleted: boolean | undefined;
+    const manager = new TaskManager({
+      workRoot,
+      ffmpeg: '',
+      ffprobe: '',
+      onUpdate: (info) => {
+        if (info.id === 'slow_rm_complete' && info.state === 'completed') {
+          existsAtCompleted = fs.existsSync(workDir);
+        }
+      },
+    });
+
+    manager.submit(makeRequest('slow_rm_complete', '/direct-ok.mp4'));
+    const deadline = Date.now() + 4000;
+    while (manager.get('slow_rm_complete')?.state !== 'completed' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(manager.get('slow_rm_complete')?.state).toBe('completed');
+    expect(existsAtCompleted).toBe(false);
+    expect(fs.existsSync(workDir)).toBe(false);
+    await manager.shutdown();
+  });
 });

@@ -91,6 +91,58 @@ jobs:
           test -f "apps/extension/dist/background.js"
           node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('apps/extension/dist/manifest.json'));const p=require('./package.json');if(m.version!==p.version){throw new Error('manifest version mismatch')}console.log('store build version:',m.version)"
 
+      - name: Verify standalone Linux companion package lifecycle (isolated HOME)
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          BUNDLE_DIR="$(mktemp -d)"
+          ISOLATED_HOME="$(mktemp -d)"
+          trap 'rm -rf "$BUNDLE_DIR" "$ISOLATED_HOME"' EXIT
+
+          unzip -q "release/VidDock-v${VERSION}-macos-installer.zip" -d "$BUNDLE_DIR"
+          test -f "$BUNDLE_DIR/scripts/install-host.mjs"
+          test -f "$BUNDLE_DIR/scripts/verify-installation.mjs"
+          test -f "$BUNDLE_DIR/scripts/uninstall-host.mjs"
+
+          mkdir -p "$ISOLATED_HOME/Downloads"
+          echo "keep" > "$ISOLATED_HOME/Downloads/keep-me.mp4"
+
+          # 1. Install into isolated HOME
+          HOME="$ISOLATED_HOME" node "$BUNDLE_DIR/scripts/install-host.mjs" \
+            --extension-id pknljchblnkgfmfcfdfkddedjofmjbkj --all-browsers
+
+          test -x "$ISOLATED_HOME/.local/share/viddock/host/viddock-host-launcher.sh"
+          test -f "$ISOLATED_HOME/.local/share/viddock/host/viddock-host.mjs"
+          test -f "$ISOLATED_HOME/.local/share/viddock/host/host.json"
+          test -f "$ISOLATED_HOME/.config/google-chrome/NativeMessagingHosts/com.viddock.host.json"
+          test -f "$ISOLATED_HOME/.config/chromium/NativeMessagingHosts/com.viddock.host.json"
+          test -f "$ISOLATED_HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.viddock.host.json"
+          test -f "$ISOLATED_HOME/.config/microsoft-edge/NativeMessagingHosts/com.viddock.host.json"
+          test ! -e "$ISOLATED_HOME/Library"
+
+          # 2. Verify standalone installation & live stdio handshake (no repo extension warning)
+          VERIFY_OUT="$(HOME="$ISOLATED_HOME" node "$BUNDLE_DIR/scripts/verify-installation.mjs")"
+          echo "$VERIFY_OUT"
+          echo "$VERIFY_OUT" | grep -q "Live stdio handshake successful"
+          if echo "$VERIFY_OUT" | grep -q "npm run build:extension"; then
+            echo "Unexpected repo-only extension warning in standalone bundle" >&2
+            exit 1
+          fi
+
+          # 3. Verify POSIX wrapper delegates cleanly on Linux
+          HOME="$ISOLATED_HOME" "$BUNDLE_DIR/scripts/verify-installation.sh"
+
+          # 4. Uninstall and verify full cleanup while preserving user downloads
+          UNINSTALL_OUT="$(HOME="$ISOLATED_HOME" node "$BUNDLE_DIR/scripts/uninstall-host.mjs")"
+          echo "$UNINSTALL_OUT"
+          echo "$UNINSTALL_OUT" | grep -q "Linux"
+          test ! -e "$ISOLATED_HOME/.local/share/viddock/host"
+          test ! -e "$ISOLATED_HOME/.config/google-chrome/NativeMessagingHosts/com.viddock.host.json"
+          test ! -e "$ISOLATED_HOME/.config/chromium/NativeMessagingHosts/com.viddock.host.json"
+          test ! -e "$ISOLATED_HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.viddock.host.json"
+          test ! -e "$ISOLATED_HOME/.config/microsoft-edge/NativeMessagingHosts/com.viddock.host.json"
+          test -f "$ISOLATED_HOME/Downloads/keep-me.mp4"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:

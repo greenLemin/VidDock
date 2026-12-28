@@ -4,6 +4,14 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$( cd -P "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+REPO_ROOT="$( cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd )"
+
+# On non-macOS POSIX systems (e.g. Linux), delegate to the cross-platform Node verifier.
+if [[ "$(uname -s)" != "Darwin" ]] && command -v node >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/verify-installation.mjs" ]]; then
+  exec node "$SCRIPT_DIR/verify-installation.mjs" "$@"
+fi
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -126,14 +134,13 @@ else
   echo -e "       ${YELLOW}Run './scripts/install-macos.sh' to register the companion host.${NC}"
 fi
 
-# 6. Built Extension Artifacts
-SCRIPT_DIR="$( cd -P "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
-REPO_ROOT="$( cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd )"
-
-if [[ -f "$REPO_ROOT/apps/extension/dist/manifest.json" && -f "$REPO_ROOT/apps/extension/dist/background.js" ]]; then
-  check_pass "Chrome unpacked extension bundle built: $REPO_ROOT/apps/extension/dist/"
-else
-  check_warn "Extension bundle not yet built. Run 'npm run build:extension'"
+# 6. Built Extension Artifacts (skip in standalone release bundles without apps/extension)
+if [[ -d "$REPO_ROOT/apps/extension" ]]; then
+  if [[ -f "$REPO_ROOT/apps/extension/dist/manifest.json" && -f "$REPO_ROOT/apps/extension/dist/background.js" ]]; then
+    check_pass "Chrome unpacked extension bundle built: $REPO_ROOT/apps/extension/dist/"
+  else
+    check_warn "Extension bundle not yet built. Run 'npm run build:extension'"
+  fi
 fi
 
 echo ""

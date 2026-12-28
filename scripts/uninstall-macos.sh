@@ -4,6 +4,13 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$( cd -P "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+
+# On non-macOS POSIX systems (e.g. Linux), delegate to the cross-platform Node uninstaller.
+if [[ "$(uname -s)" != "Darwin" ]] && command -v node >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/uninstall-host.mjs" ]]; then
+  exec node "$SCRIPT_DIR/uninstall-host.mjs" "$@"
+fi
+
 DRY_RUN=false
 KILL_PROCESSES=false
 VERBOSE=false
