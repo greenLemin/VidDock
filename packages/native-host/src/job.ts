@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
 import type { NativeDownloadRequest, TaskInfo, TaskProgress, TaskState } from '@viddock/shared';
-import { findBinary, probe, runFfmpeg } from './ffmpeg.ts';
+import { findBinary, isRealVideoStream, probe, runFfmpeg } from './ffmpeg.ts';
 import type { FfmpegResult } from './ffmpeg.ts';
 import { AbortedError, HttpClient, HttpError, sleep, verifiedDownloadedSize } from './http.ts';
 import { buildMuxArgs, chooseContainer } from './mux.ts';
@@ -530,7 +530,7 @@ export class DownloadJob {
     } else {
       inputs = await this.probeInputs(streams, ffprobe as string, procSignal);
       const embed = req.subtitleMode === 'embed' ? subs : [];
-      const choice = chooseContainer(req.container, inputs, req.layout);
+      const choice = chooseContainer(req.container, inputs, req.layout, embed.length > 0);
       if (choice.note) warnings.push(choice.note);
       ext = choice.ext;
       finalTmp = path.join(this.workDir, `output.${ext}`);
@@ -570,7 +570,7 @@ export class DownloadJob {
     this.setState('verifying');
     if (ffmpeg && ffprobe) {
       const p = inputs.length > 0 ? inputs : await this.probeInputs(streams, ffprobe, procSignal);
-      const expectVideo = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'video'));
+      const expectVideo = p.some((i) => i.probe.streams.some(isRealVideoStream));
       const expectAudio = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'));
       const v = await verifyOutput(
         { ffmpeg, ffprobe },

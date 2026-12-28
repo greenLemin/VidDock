@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { ProbeResult } from '../src/ffmpeg.ts';
+import { isRealVideoStream, type ProbeResult } from '../src/ffmpeg.ts';
 import { analyzeProbe, durationTolerance, mediaDuration, verifyOutput } from '../src/verify.ts';
 
 describe('packages/native-host: verify.ts', () => {
@@ -67,6 +67,41 @@ describe('packages/native-host: verify.ts', () => {
 
     const resAudioExpected = analyzeProbe(videoOnlyProbe, { video: true, audio: true });
     expect(resAudioExpected.errors).toContain('Output has no audio stream');
+  });
+
+  it('isRealVideoStream excludes attached_pic cover art streams', () => {
+    expect(isRealVideoStream({ index: 0, codec_type: 'video', codec_name: 'h264' })).toBe(true);
+    expect(
+      isRealVideoStream({ index: 0, codec_type: 'video', codec_name: 'h264', disposition: { attached_pic: 0 } }),
+    ).toBe(true);
+    expect(
+      isRealVideoStream({ index: 1, codec_type: 'video', codec_name: 'mjpeg', disposition: { attached_pic: 1 } }),
+    ).toBe(false);
+    expect(isRealVideoStream({ index: 0, codec_type: 'audio', codec_name: 'opus' })).toBe(false);
+  });
+
+  it('analyzeProbe ignores attached_pic streams for audio-only outputs and missing-video checks', () => {
+    const audioWithCoverProbe: ProbeResult = {
+      format: { duration: '180.0' },
+      streams: [
+        { index: 0, codec_type: 'audio', codec_name: 'aac', duration: '180.0', start_time: '0.000' },
+        {
+          index: 1,
+          codec_type: 'video',
+          codec_name: 'mjpeg',
+          duration: '0.04',
+          start_time: '0.000',
+          disposition: { attached_pic: 1 },
+        },
+      ],
+    };
+
+    const audioOnlyResult = analyzeProbe(audioWithCoverProbe, { video: false, audio: true, durationSec: 180 });
+    expect(audioOnlyResult.errors).toEqual([]);
+    expect(audioOnlyResult.warnings).toEqual([]);
+
+    const videoExpectedResult = analyzeProbe(audioWithCoverProbe, { video: true, audio: true, durationSec: 180 });
+    expect(videoExpectedResult.errors).toContain('Output has no video stream');
   });
 
   it('analyzeProbe distinguishes duration mismatch errors from skipped segment warnings', () => {

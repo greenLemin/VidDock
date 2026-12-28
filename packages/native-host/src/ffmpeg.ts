@@ -272,6 +272,14 @@ export interface ProbeStream {
   height?: number;
   start_time?: string;
   duration?: string;
+  disposition?: {
+    attached_pic?: number;
+  };
+}
+
+/** Returns true only for real video streams, excluding attached cover art (`attached_pic`). */
+export function isRealVideoStream(stream: ProbeStream): boolean {
+  return stream.codec_type === 'video' && !stream.disposition?.attached_pic;
 }
 
 export interface ProbeResult {

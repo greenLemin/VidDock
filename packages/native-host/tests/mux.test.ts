@@ -94,6 +94,47 @@ describe('chooseContainer', () => {
     const multiAudio = [makeMockInput({ file: 'a.mka', audioCodecs: ['aac', 'opus'] })];
     expect(chooseContainer('auto', multiAudio).ext).toBe('mka');
   });
+
+  it('keeps m4a for aac/alac and upgrades mp3/flac/ogg to mka with note when embedding subtitles', () => {
+    const aac = [makeMockInput({ file: 'a.aac', kind: 'audio', audioCodecs: ['aac'] })];
+    const aacChoice = chooseContainer('auto', aac, undefined, true);
+    expect(aacChoice.ext).toBe('m4a');
+    expect(aacChoice.format).toBe('mp4');
+    expect(aacChoice.note).toBeUndefined();
+
+    const alac = [makeMockInput({ file: 'a.m4a', kind: 'audio', audioCodecs: ['alac'] })];
+    const alacChoice = chooseContainer('auto', alac, undefined, true);
+    expect(alacChoice.ext).toBe('m4a');
+    expect(alacChoice.format).toBe('mp4');
+
+    const mp3 = [makeMockInput({ file: 'a.mp3', kind: 'audio', audioCodecs: ['mp3'] })];
+    expect(chooseContainer('auto', mp3, undefined, false).ext).toBe('mp3');
+    const mp3Sub = chooseContainer('auto', mp3, undefined, true);
+    expect(mp3Sub.ext).toBe('mka');
+    expect(mp3Sub.format).toBe('matroska');
+    expect(mp3Sub.note).toBeTruthy();
+
+    const flac = [makeMockInput({ file: 'a.flac', kind: 'audio', audioCodecs: ['flac'] })];
+    expect(chooseContainer('auto', flac, undefined, false).ext).toBe('flac');
+    const flacSub = chooseContainer('auto', flac, undefined, true);
+    expect(flacSub.ext).toBe('mka');
+    expect(flacSub.format).toBe('matroska');
+    expect(flacSub.note).toBeTruthy();
+
+    const opus = [makeMockInput({ file: 'a.opus', kind: 'audio', audioCodecs: ['opus'] })];
+    expect(chooseContainer('auto', opus, undefined, false).ext).toBe('ogg');
+    const opusSub = chooseContainer('auto', opus, undefined, true);
+    expect(opusSub.ext).toBe('mka');
+    expect(opusSub.format).toBe('matroska');
+    expect(opusSub.note).toBeTruthy();
+
+    const vorbis = [makeMockInput({ file: 'a.ogg', kind: 'audio', audioCodecs: ['vorbis'] })];
+    expect(chooseContainer('auto', vorbis, undefined, false).ext).toBe('ogg');
+    const vorbisSub = chooseContainer('auto', vorbis, undefined, true);
+    expect(vorbisSub.ext).toBe('mka');
+    expect(vorbisSub.format).toBe('matroska');
+    expect(vorbisSub.note).toBeTruthy();
+  });
 });
 
 describe('buildMuxArgs', () => {
@@ -285,6 +326,135 @@ describe('buildMuxArgs', () => {
     expect(pipFilter).toContain('[0:v:0]');
     expect(pipFilter).toContain('[0:v:1]');
     expect(pipFilter).not.toMatch(/\[0:v\]/);
+  });
+
+  it('selects m4a (-f mp4) and emits -c:s mov_text for AAC audio with embedded WebVTT subtitle', () => {
+    const inputs = [makeMockInput({ file: 'audio.aac', kind: 'audio', audioCodecs: ['aac'] })];
+    const subtitles = [{ file: 'subs/0.vtt', language: 'en', label: 'English' }];
+    const choice = chooseContainer('auto', inputs, undefined, subtitles.length > 0);
+    expect(choice.ext).toBe('m4a');
+    expect(choice.format).toBe('mp4');
+
+    const args = buildMuxArgs({
+      inputs,
+      subtitles,
+      choice,
+      output: 'out.m4a',
+      title: 'AAC With Subs',
+    });
+
+    const csIdx = args.indexOf('-c:s');
+    expect(csIdx).toBeGreaterThan(-1);
+    expect(args[csIdx + 1]).toBe('mov_text');
+    expect(args).not.toContain('srt');
+
+    const fmtIdx = args.indexOf('-f');
+    expect(args[fmtIdx + 1]).toBe('mp4');
+    expect(args).toContain('-c');
+    expect(args).toContain('copy');
+  });
+
+  it('selects mka (-f matroska) with note and emits -c:s srt for Opus audio with embedded WebVTT subtitle', () => {
+    const inputs = [makeMockInput({ file: 'audio.opus', kind: 'audio', audioCodecs: ['opus'] })];
+    const subtitles = [{ file: 'subs/0.vtt', language: 'en', label: 'English' }];
+    const choice = chooseContainer('auto', inputs, undefined, subtitles.length > 0);
+    expect(choice.ext).toBe('mka');
+    expect(choice.format).toBe('matroska');
+    expect(choice.note).toBeTruthy();
+
+    const args = buildMuxArgs({
+      inputs,
+      subtitles,
+      choice,
+      output: 'out.mka',
+      title: 'Opus With Subs',
+    });
+
+    const csIdx = args.indexOf('-c:s');
+    expect(csIdx).toBeGreaterThan(-1);
+    expect(args[csIdx + 1]).toBe('srt');
+
+    const fmtIdx = args.indexOf('-f');
+    expect(args[fmtIdx + 1]).toBe('matroska');
+    expect(args).toContain('-c');
+    expect(args).toContain('copy');
+  });
+
+  it('selects ogg and excludes -map 0:v? for Opus audio with mjpeg attached_pic cover art', () => {
+    const opusWithCover: MuxInput = {
+      file: 'track.opus',
+      kind: 'audio',
+      probe: {
+        format: { duration: '180.0' },
+        streams: [
+          { index: 0, codec_type: 'audio', codec_name: 'opus' },
+          {
+            index: 1,
+            codec_type: 'video',
+            codec_name: 'mjpeg',
+            width: 500,
+            height: 500,
+            disposition: { attached_pic: 1 },
+          },
+        ],
+      },
+    };
+
+    const choice = chooseContainer('auto', [opusWithCover]);
+    expect(choice.ext).toBe('ogg');
+    expect(choice.format).toBe('ogg');
+
+    const args = buildMuxArgs({
+      inputs: [opusWithCover],
+      subtitles: [],
+      choice,
+      output: 'out.ogg',
+      title: 'Opus With Cover Art',
+    });
+
+    expect(args).not.toContain('0:v?');
+    expect(args).toContain('0:a?');
+    expect(args).toContain('-c');
+    expect(args).toContain('copy');
+  });
+
+  it('excludes -map 0:v? for audio-only webm with attached_pic but preserves it for m4a', () => {
+    const audioWithCover: MuxInput = {
+      file: 'track.m4a',
+      kind: 'audio',
+      probe: {
+        format: { duration: '120.0' },
+        streams: [
+          { index: 0, codec_type: 'audio', codec_name: 'aac' },
+          {
+            index: 1,
+            codec_type: 'video',
+            codec_name: 'png',
+            disposition: { attached_pic: 1 },
+          },
+        ],
+      },
+    };
+
+    const webmArgs = buildMuxArgs({
+      inputs: [audioWithCover],
+      subtitles: [],
+      choice: { ext: 'webm', format: 'webm' },
+      output: 'out.webm',
+      title: 'WebM Audio Cover Art',
+    });
+    expect(webmArgs).not.toContain('0:v?');
+    expect(webmArgs).toContain('0:a?');
+
+    const m4aArgs = buildMuxArgs({
+      inputs: [audioWithCover],
+      subtitles: [],
+      choice: { ext: 'm4a', format: 'mp4' },
+      output: 'out.m4a',
+      title: 'M4A Audio Cover Art',
+    });
+    expect(m4aArgs).toContain('0:v?');
+    expect(m4aArgs).toContain('0:a?');
   });
 });
 

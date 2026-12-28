@@ -1,4 +1,5 @@
 import type { Container, DualStreamLayout } from '@viddock/shared';
+import { isRealVideoStream } from './ffmpeg.ts';
 import type { ProbeResult } from './ffmpeg.ts';
 
 export interface MuxInput {
@@ -46,12 +47,7 @@ export function collectCodecs(inputs: MuxInput[]) {
   const audio: string[] = [];
   for (const i of inputs) {
     for (const s of i.probe.streams) {
-      if (
-        s.codec_type === 'video' &&
-        s.codec_name &&
-        !(s as { disposition?: { attached_pic?: number } }).disposition?.attached_pic
-      )
-        video.push(s.codec_name);
+      if (isRealVideoStream(s) && s.codec_name) video.push(s.codec_name);
       else if (s.codec_type === 'audio' && s.codec_name) audio.push(s.codec_name);
     }
   }
@@ -63,6 +59,7 @@ export function chooseContainer(
   pref: Container | 'm4a',
   inputs: MuxInput[],
   layout?: DualStreamLayout,
+  hasSubtitles = false,
 ): ContainerChoice {
   const { video, audio } = collectCodecs(inputs);
   const isDualComposite = (layout === 'side-by-side' || layout === 'pip') && video.length >= 2;
@@ -80,9 +77,21 @@ export function chooseContainer(
         : choice('mka', `Saved as MKA: ${badAudio.join(', ') || 'codecs'} cannot be stored in M4A without transcoding`);
     }
     if (single && (a === 'aac' || a === 'alac')) return choice('m4a');
-    if (single && a === 'mp3') return choice('mp3');
-    if (single && a === 'flac') return choice('flac');
-    if (single && (a === 'opus' || a === 'vorbis')) return choice('ogg');
+    if (single && a === 'mp3') {
+      return hasSubtitles
+        ? choice('mka', 'Saved as MKA: MP3 container does not support embedded subtitles')
+        : choice('mp3');
+    }
+    if (single && a === 'flac') {
+      return hasSubtitles
+        ? choice('mka', 'Saved as MKA: FLAC container does not support embedded subtitles')
+        : choice('flac');
+    }
+    if (single && (a === 'opus' || a === 'vorbis')) {
+      return hasSubtitles
+        ? choice('mka', 'Saved as MKA: OGG container does not support embedded subtitles')
+        : choice('ogg');
+    }
     return choice('mka', audio.length > 1 ? 'Multiple audio streams stored in Matroska audio' : undefined);
   }
   const mp4Ok = effectiveVideo.every((c) => MP4_VIDEO.has(c)) && audio.every((c) => MP4_AUDIO.has(c));
@@ -145,7 +154,7 @@ export function buildMuxArgs(opts: {
     let videoStreamIndex = 0;
     let audioStreamIndex = 0;
     input.probe.streams.forEach((s) => {
-      if (s.codec_type === 'video' && !(s as { disposition?: { attached_pic?: number } }).disposition?.attached_pic) {
+      if (isRealVideoStream(s)) {
         videoStreams.push({
           inputIndex,
           streamIndex: s.index,
@@ -245,15 +254,18 @@ export function buildMuxArgs(opts: {
       args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '22', '-pix_fmt', 'yuv420p');
     }
   } else {
+    const omitCoverArtVideo = videoStreams.length === 0 && (c.ext === 'ogg' || c.ext === 'webm');
     inputs.forEach((_i, idx) => {
-      args.push('-map', `${idx}:v?`, '-map', `${idx}:a?`);
+      if (!omitCoverArtVideo) args.push('-map', `${idx}:v?`);
+      args.push('-map', `${idx}:a?`);
     });
     args.push('-c', 'copy');
   }
 
   subtitles.forEach((_s, k) => args.push('-map', `${inputs.length + k}:0`));
   if (subtitles.length > 0) {
-    args.push('-c:s', c.ext === 'mp4' ? 'mov_text' : c.ext === 'webm' ? 'webvtt' : 'srt');
+    const subCodec = c.ext === 'mp4' || c.ext === 'm4a' ? 'mov_text' : c.ext === 'webm' ? 'webvtt' : 'srt';
+    args.push('-c:s', subCodec);
     subtitles.forEach((s, k) => {
       const lang = safeLang(s.language);
       if (lang) args.push(`-metadata:s:s:${k}`, `language=${lang}`);

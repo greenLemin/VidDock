@@ -755,7 +755,7 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
     const liveDir = path.join(fixtureDir, 'live-dur-c2');
     fs.mkdirSync(liveDir, { recursive: true });
 
-    let timer: NodeJS.Timeout | undefined;
+    let playlistUpdated = false;
     try {
       const segSource = path.join(fixtureDir, 'hls/v120/seg000.ts');
       fs.copyFileSync(segSource, path.join(liveDir, 'seg0.ts'));
@@ -799,37 +799,35 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
         },
         {
           workRoot: path.join(tmpDir, 'work'),
-          onUpdate: () => {},
+          onUpdate: (info) => {
+            if (playlistUpdated || info.state !== 'downloading') return;
+            playlistUpdated = true;
+            // Once initial planning has read seg0..seg1, advance the sliding window so the next
+            // poll cycle adds seg2 and seg3 to satisfy the 4.0s duration limit deterministically.
+            try {
+              fs.writeFileSync(
+                playlistPath,
+                [
+                  '#EXTM3U',
+                  '#EXT-X-VERSION:3',
+                  '#EXT-X-TARGETDURATION:0.2',
+                  '#EXT-X-MEDIA-SEQUENCE:1',
+                  '#EXTINF:1.0,',
+                  'seg1.ts',
+                  '#EXTINF:1.0,',
+                  'seg2.ts',
+                  '#EXTINF:1.0,',
+                  'seg3.ts',
+                ].join('\n') + '\n',
+              );
+            } catch {
+              // ignore if cleaned up
+            }
+          },
         },
       );
 
-      const runPromise = job.run();
-
-      // At 50ms, sliding window advances, adding seg2 and seg3 to satisfy the 4.0s duration limit
-      timer = setTimeout(() => {
-        try {
-          fs.writeFileSync(
-            playlistPath,
-            [
-              '#EXTM3U',
-              '#EXT-X-VERSION:3',
-              '#EXT-X-TARGETDURATION:0.2',
-              '#EXT-X-MEDIA-SEQUENCE:1',
-              '#EXTINF:1.0,',
-              'seg1.ts',
-              '#EXTINF:1.0,',
-              'seg2.ts',
-              '#EXTINF:1.0,',
-              'seg3.ts',
-            ].join('\n') + '\n',
-          );
-        } catch {
-          // ignore if cleaned up
-        }
-      }, 50);
-
-      await runPromise;
-      if (timer) clearTimeout(timer);
+      await job.run();
 
       expect(job.state).toBe('completed');
       expect(fs.existsSync(job.info.outputPath!)).toBe(true);
@@ -839,7 +837,6 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
       const dur = parseFloat(pr.format.duration || '0');
       expect(dur).toBeGreaterThanOrEqual(3.5);
     } finally {
-      if (timer) clearTimeout(timer);
       fs.rmSync(liveDir, { recursive: true, force: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1056,7 +1053,7 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
     const liveDir = path.join(fixtureDir, 'live-dur-c6');
     fs.mkdirSync(liveDir, { recursive: true });
 
-    let timer: NodeJS.Timeout | undefined;
+    let playlistUpdated = false;
     try {
       const segSource = path.join(fixtureDir, 'hls/v120/seg000.ts');
       for (let i = 0; i < 8; i++) {
@@ -1092,27 +1089,30 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
         },
         {
           workRoot: path.join(tmpDir, 'work'),
-          onUpdate: () => {},
+          onUpdate: (info) => {
+            if (playlistUpdated || info.state !== 'downloading') return;
+            playlistUpdated = true;
+            // Once initial planning has read seg0..seg5, advance the sliding window so the next
+            // poll cycle adds seg6 and seg7 (total duration reaching 4.0s) deterministically.
+            try {
+              const updateLines = [
+                '#EXTM3U',
+                '#EXT-X-VERSION:3',
+                '#EXT-X-TARGETDURATION:0.2',
+                '#EXT-X-MEDIA-SEQUENCE:2',
+              ];
+              for (let i = 2; i < 8; i++) {
+                updateLines.push('#EXTINF:0.5,', `seg${i}.ts`);
+              }
+              fs.writeFileSync(playlistPath, updateLines.join('\n') + '\n');
+            } catch {
+              // ignore if cleaned up
+            }
+          },
         },
       );
 
-      const runPromise = job.run();
-
-      // At 50ms, playlist updates to slide window, adding seg6 and seg7 (total duration reaching 4.0s)
-      timer = setTimeout(() => {
-        try {
-          const updateLines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:0.2', '#EXT-X-MEDIA-SEQUENCE:2'];
-          for (let i = 2; i < 8; i++) {
-            updateLines.push('#EXTINF:0.5,', `seg${i}.ts`);
-          }
-          fs.writeFileSync(playlistPath, updateLines.join('\n') + '\n');
-        } catch {
-          // ignore if cleaned up
-        }
-      }, 50);
-
-      await runPromise;
-      if (timer) clearTimeout(timer);
+      await job.run();
 
       expect(job.state).toBe('completed');
       expect(fs.existsSync(job.info.outputPath!)).toBe(true);
@@ -1122,7 +1122,6 @@ describe('TASK-P1-01 & TASK-P2-03: Multi-Period DASH & Rolling Live Stream Recor
       const dur = parseFloat(pr.format.duration || '0');
       expect(dur).toBeGreaterThanOrEqual(3.5);
     } finally {
-      if (timer) clearTimeout(timer);
       fs.rmSync(liveDir, { recursive: true, force: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
