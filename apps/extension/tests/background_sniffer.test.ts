@@ -154,6 +154,210 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
     expect(IS_AAC_SEGMENT.test('https://example.com/CHUNK-001.aac')).toBe(true);
   });
 
+  it('keeps an unrelated standalone HLS media playlist when another HLS master exists on the tab', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(12);
+
+    const heroMaster = ['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720', '720p.m3u8'].join('\n');
+    const standaloneMedia = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.0,',
+      'seg-001.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('hero-master.m3u8')) return new Response(heroMaster, { status: 200 });
+        if (url.includes('lecture-standalone.m3u8')) return new Response(standaloneMedia, { status: 200 });
+        return new Response('', { status: 404 });
+      }),
+    );
+
+    sniffer.onBeforeRequest({
+      tabId: 12,
+      url: 'https://hero.cdn.example.com/hero-master.m3u8',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    sniffer.onBeforeRequest({
+      tabId: 12,
+      url: 'https://lectures.uni.edu/lecture-standalone.m3u8',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const items = await mediaStore.getTabMedia(12);
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.url)).toEqual(
+      expect.arrayContaining([
+        'https://hero.cdn.example.com/hero-master.m3u8',
+        'https://lectures.uni.edu/lecture-standalone.m3u8',
+      ]),
+    );
+  });
+
+  it('suppresses referenced variant, audio, and subtitle playlists even with rotated volatile query params', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(13);
+
+    const masterPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio-en.m3u8?token=old-audio&expires=1700000000"',
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English CC",LANGUAGE="en",URI="subs-en.m3u8?sig=old-sub"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,AUDIO="audio",SUBTITLES="subs"',
+      '720p.m3u8?token=old-video&expires=1700000000',
+    ].join('\n');
+    const mediaPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.0,',
+      'seg-001.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('hero-master.m3u8')) return new Response(masterPlaylist, { status: 200 });
+        return new Response(mediaPlaylist, { status: 200 });
+      }),
+    );
+
+    sniffer.onBeforeRequest({
+      tabId: 13,
+      url: 'https://hero.cdn.example.com/hero-master.m3u8?token=master-1',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Variant, audio rendition, and subtitle playlist arrive with rotated volatile query params.
+    for (const childUrl of [
+      'https://hero.cdn.example.com/720p.m3u8?token=new-video&expires=1800000000',
+      'https://hero.cdn.example.com/audio-en.m3u8?token=new-audio&expires=1800000000',
+      'https://hero.cdn.example.com/subs-en.m3u8?sig=new-sub',
+    ]) {
+      sniffer.onBeforeRequest({
+        tabId: 13,
+        url: childUrl,
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const items = await mediaStore.getTabMedia(13);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.url).toBe('https://hero.cdn.example.com/hero-master.m3u8?token=master-1');
+  });
+
+  it('evicts only referenced variant, audio, and subtitle children when the master arrives later', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(14);
+
+    const masterPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio-en.m3u8?token=master-audio"',
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English CC",LANGUAGE="en",URI="subs-en.m3u8?sig=master-sub"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,AUDIO="audio",SUBTITLES="subs"',
+      '720p.m3u8?token=master-video',
+    ].join('\n');
+    const mediaPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.0,',
+      'seg-001.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('hero-master.m3u8')) return new Response(masterPlaylist, { status: 200 });
+        return new Response(mediaPlaylist, { status: 200 });
+      }),
+    );
+
+    // Child playlists + unrelated standalone playlist arrive before the master.
+    for (const url of [
+      'https://hero.cdn.example.com/720p.m3u8?token=early-video',
+      'https://hero.cdn.example.com/audio-en.m3u8?token=early-audio',
+      'https://hero.cdn.example.com/subs-en.m3u8?sig=early-sub',
+      'https://lectures.uni.edu/lecture-standalone.m3u8',
+    ]) {
+      sniffer.onBeforeRequest({
+        tabId: 14,
+        url,
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    expect(await mediaStore.getTabMedia(14)).toHaveLength(4);
+
+    sniffer.onBeforeRequest({
+      tabId: 14,
+      url: 'https://hero.cdn.example.com/hero-master.m3u8',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const items = await mediaStore.getTabMedia(14);
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.url)).toEqual(
+      expect.arrayContaining([
+        'https://hero.cdn.example.com/hero-master.m3u8',
+        'https://lectures.uni.edu/lecture-standalone.m3u8',
+      ]),
+    );
+  });
+
+  it('does not suppress unrelated media playlists when a master fetch fails and falls back to Default', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(15);
+
+    const standaloneMedia = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:6.0,',
+      'seg-001.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('hero-master.m3u8')) throw new Error('network timeout');
+        return new Response(standaloneMedia, { status: 200 });
+      }),
+    );
+
+    sniffer.onBeforeRequest({
+      tabId: 15,
+      url: 'https://hero.cdn.example.com/hero-master.m3u8',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    sniffer.onBeforeRequest({
+      tabId: 15,
+      url: 'https://lectures.uni.edu/lecture-standalone.m3u8',
+    } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const items = await mediaStore.getTabMedia(15);
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.url)).toEqual(
+      expect.arrayContaining([
+        'https://hero.cdn.example.com/hero-master.m3u8',
+        'https://lectures.uni.edu/lecture-standalone.m3u8',
+      ]),
+    );
+  });
+
   it('parses total byte size from valid Content-Range headers and rejects unknown or invalid totals', () => {
     expect(parseContentRangeTotal('bytes 0-65535/52428800')).toBe(52428800);
     expect(parseContentRangeTotal('bytes */52428800')).toBe(52428800);
