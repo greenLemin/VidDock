@@ -509,6 +509,7 @@ export class HttpClient {
       onBytes?: (n: number) => void;
       onTotal?: (total: number) => void;
       transform?: (b: Buffer) => Buffer;
+      createTransform?: () => Transform;
     } = {},
   ): Promise<number> {
     const cached = await verifiedDownloadedSize(dest, target.url);
@@ -517,6 +518,7 @@ export class HttpClient {
     const part = `${dest}.part`;
     const partMeta = `${part}.meta`;
     const destMeta = `${dest}.meta`;
+    const hasTransform = opts.createTransform !== undefined || opts.transform !== undefined;
     let counted = 0;
     const add = (n: number) => {
       counted += n;
@@ -530,7 +532,7 @@ export class HttpClient {
       for (let restart = 0; ; restart++) {
         let offset = 0;
         let resumeMeta: FileMeta | undefined;
-        if (opts.resume && !target.range && !opts.transform) {
+        if (opts.resume && !target.range && !hasTransform) {
           const resumed = await resumablePart(part, partMeta, target.url);
           offset = resumed.offset;
           resumeMeta = resumed.meta;
@@ -667,9 +669,20 @@ export class HttpClient {
             throw new HttpError('Resume offset exceeds the resource size', res.status, 'TRUNCATED', true, 0);
           }
 
+          let xform: Transform | undefined;
+          if (opts.createTransform) {
+            try {
+              xform = opts.createTransform();
+            } catch (e) {
+              await res.body.cancel().catch(() => {});
+              await removeFiles(part, partMeta);
+              throw e;
+            }
+          }
+
           await writeMeta(partMeta, {
             url: target.url,
-            transform: opts.transform !== undefined,
+            transform: hasTransform,
             sizeAtStart: offset,
             totalBytes:
               append || !target.range
@@ -679,26 +692,53 @@ export class HttpClient {
             lastModified: responseLastModified,
           });
 
+          let received = append ? offset : 0;
           const counter = new Transform({
             transform(chunk: Buffer, _enc, cb) {
               ctx.touch();
+              received += chunk.length;
               add(chunk.length);
               cb(null, chunk);
             },
           });
           const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
           try {
-            await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal: ctx.signal });
+            if (xform) {
+              await pipeline(Readable.fromWeb(res.body as never), counter, xform, out, { signal: ctx.signal });
+            } else {
+              await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal: ctx.signal });
+            }
           } catch (e) {
+            if (ctx.jobSignal.aborted) throw new AbortedError(String(ctx.jobSignal.reason ?? 'aborted'));
+            if (e instanceof AbortedError) throw e;
+            if ((e as { code?: string }).code === 'ENOSPC') {
+              await removeFiles(part, partMeta);
+              throw new HttpError('Disk is full', undefined, 'DISK_FULL', false);
+            }
+            if (ctx.timedOut()) throw this.transferFailure(e, ctx);
+            if (xform && isCryptoError(e)) {
+              if (expected !== undefined && received !== expected) {
+                if (!append) await removeFiles(part, partMeta);
+                throw new HttpError(
+                  `Incomplete response (${received}/${expected} bytes)`,
+                  undefined,
+                  'TRUNCATED',
+                  true,
+                );
+              }
+              await removeFiles(part, partMeta);
+              throw new HttpError(`Segment decryption failed: ${(e as Error).message}`, undefined, 'DECRYPT', false);
+            }
             const failure = this.transferFailure(e, ctx);
-            if (failure instanceof HttpError && failure.code === 'DISK_FULL') await removeFiles(part, partMeta);
+            if (failure instanceof HttpError && (failure.code === 'DISK_FULL' || failure.code === 'DECRYPT')) {
+              await removeFiles(part, partMeta);
+            }
             throw failure;
           }
 
-          const size = (await fs.promises.stat(part)).size;
-          if (expected !== undefined && size !== expected) {
+          if (expected !== undefined && received !== expected) {
             if (!append) await removeFiles(part, partMeta);
-            throw new HttpError(`Incomplete response (${size}/${expected} bytes)`, undefined, 'TRUNCATED', true);
+            throw new HttpError(`Incomplete response (${received}/${expected} bytes)`, undefined, 'TRUNCATED', true);
           }
           if (opts.transform) {
             const transformed = opts.transform(await fs.promises.readFile(part));
@@ -720,6 +760,12 @@ export class HttpClient {
       }
     });
   }
+}
+
+function isCryptoError(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const err = e as { code?: unknown; opensslErrorStack?: unknown };
+  return (typeof err.code === 'string' && err.code.startsWith('ERR_OSSL_')) || err.opensslErrorStack !== undefined;
 }
 
 function classifyFsError(e: unknown): string {

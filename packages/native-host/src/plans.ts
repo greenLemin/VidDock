@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Transform } from 'node:stream';
 import { areCodecsCompatible, isAudioUrlOrMime, parseHls, parseMpd, pickQuality, sortQualities } from '@viddock/shared';
 import type {
   DashPeriod,
@@ -555,6 +556,15 @@ export async function planTrack(track: NativeTrack, ctx: PlanContext): Promise<T
       return planDash(track, ctx);
     case 'direct':
       return planDirect(track, ctx);
+  }
+}
+
+/** Create a streaming AES-128-CBC decipher transform for an HLS segment. */
+export function createDecryptStream(key: Buffer, iv: Buffer): Transform {
+  try {
+    return crypto.createDecipheriv('aes-128-cbc', key, iv);
+  } catch (e) {
+    throw new HttpError(`Segment decryption failed: ${(e as Error).message}`, undefined, 'DECRYPT', false);
   }
 }
 

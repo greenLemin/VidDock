@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import {
   assembleStream,
   assertDownloadableHls,
+  createDecryptStream,
   decryptSegment,
   defaultIv,
   hexIv,
@@ -81,6 +83,28 @@ describe('packages/native-host: plans.ts', () => {
     // Corrupted ciphertext/key
     const badKey = crypto.randomBytes(16);
     expect(() => decryptSegment(ciphertext, badKey, iv)).toThrow();
+  });
+
+  it('createDecryptStream streams AES-128-CBC decryption matching decryptSegment and validates key/IV', async () => {
+    const key = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(16);
+    const plaintext = Buffer.from('VidDock streaming AES-128-CBC segment payload across multiple chunks');
+
+    const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+
+    const stream = createDecryptStream(key, iv);
+    const chunks: Buffer[] = [];
+    const src = Readable.from([ciphertext.subarray(0, 17), ciphertext.subarray(17, 41), ciphertext.subarray(41)]);
+    for await (const chunk of src.pipe(stream)) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const streamed = Buffer.concat(chunks);
+    expect(streamed.equals(plaintext)).toBe(true);
+    expect(streamed.equals(decryptSegment(ciphertext, key, iv))).toBe(true);
+
+    // Invalid key length throws non-retryable DECRYPT HttpError
+    expect(() => createDecryptStream(Buffer.alloc(8), iv)).toThrow(/Segment decryption failed/);
   });
 
   it('assertDownloadableHls checks DRM and empty segments', () => {
