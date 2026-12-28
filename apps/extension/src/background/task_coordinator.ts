@@ -1080,6 +1080,7 @@ export class TaskCoordinator {
     }
 
     if (action === 'start' || action === 'force-start' || action === 'retry') {
+      if (this.generationChanged(taskId, entryGeneration)) return;
       this.chromeSamples.delete(taskId);
 
       if (task.engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
@@ -1186,9 +1187,14 @@ export class TaskCoordinator {
    * Restart a Chrome-backed task. The generation captured before queueing aborts the restart if a
    * Cancel/Remove landed while credentials or persistence were being prepared.
    */
-  private async restartChromeTask(task: DownloadTask, generation: number): Promise<void> {
+  private async restartChromeTask(
+    task: DownloadTask,
+    generation: number,
+    options: { allowInitialPreparing?: boolean } = {},
+  ): Promise<void> {
     if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
     if (typeof chrome === 'undefined' || !chrome.downloads) return;
+    if (task.state === 'downloading' || (task.state === 'preparing' && !options.allowInitialPreparing)) return;
 
     const previousDownloadId = task.chromeDownloadId;
     if (previousDownloadId !== undefined) this.chromeDeltaBuffer.delete(previousDownloadId);
@@ -1207,6 +1213,15 @@ export class TaskCoordinator {
 
     this.broadcastTaskUpdate(task);
     this.syncActiveBadges();
+
+    if (previousDownloadId !== undefined) {
+      try {
+        await chrome.downloads.cancel(previousDownloadId);
+      } catch {
+        // Benign when Chrome already removed, finished, or cancelled the prior download.
+      }
+      if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+    }
 
     // Keep the same template-derived filename on retry (title alone would lose the template,
     // quality and site placeholders) and the original file extension.
@@ -1474,7 +1489,9 @@ export class TaskCoordinator {
     const generation = this.taskGeneration(task.id);
     this.broadcastTaskUpdate(task);
     this.syncActiveBadges();
-    await this.queueTaskOperation(task.id, () => this.restartChromeTask(task, generation));
+    await this.queueTaskOperation(task.id, () =>
+      this.restartChromeTask(task, generation, { allowInitialPreparing: true }),
+    );
     return sanitizeTaskForUi(task);
   }
 

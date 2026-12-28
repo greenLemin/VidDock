@@ -589,6 +589,70 @@ describe('Dashboard third pass: re-download, accessible names, empty states', ()
     expect(button.textContent).toBe('Download again');
   });
 
+  it('disables Retry and Start Now buttons while in-flight, emits one taskAction, and re-enables on settlement', async () => {
+    const controller = new DashboardController();
+    const createCard = (task: DownloadTask) =>
+      (controller as unknown as { createTaskCard: (task: DownloadTask) => FakeElement }).createTaskCard(task);
+
+    // Retry button (resolves)
+    let resolveRetry!: (value: unknown) => void;
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRetry = resolve;
+        }),
+    );
+
+    const failedCard = createCard(makeTask({ id: 'fail-1', state: 'failed' }));
+    const retryBtn = failedCard.querySelector('.btn-retry')!;
+    expect(retryBtn.disabled).toBe(false);
+
+    retryBtn.click();
+    retryBtn.click();
+    expect(retryBtn.disabled).toBe(true);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'taskAction', taskId: 'fail-1', action: 'retry' });
+
+    resolveRetry({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(retryBtn.disabled).toBe(false);
+
+    // Subsequent click after settlement sends again
+    retryBtn.click();
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    resolveRetry({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(retryBtn.disabled).toBe(false);
+
+    // Start Now button (rejects and still re-enables)
+    sendSpy.mockClear();
+    let rejectStart!: (reason?: unknown) => void;
+    sendSpy.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    );
+
+    const queuedCard = createCard(makeTask({ id: 'queued-1', state: 'queued' }));
+    const startBtn = queuedCard.querySelector('.btn-start')!;
+    expect(startBtn.disabled).toBe(false);
+
+    startBtn.click();
+    startBtn.click();
+    expect(startBtn.disabled).toBe(true);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledWith({ type: 'taskAction', taskId: 'queued-1', action: 'force-start' });
+
+    rejectStart(new Error('Background unavailable'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(startBtn.disabled).toBe(false);
+    controller.dispose();
+  });
+
   it('includes the task title in repeated action accessible names', () => {
     const controller = new DashboardController();
     const card = (controller as unknown as { createTaskCard: (task: DownloadTask) => FakeElement }).createTaskCard(
