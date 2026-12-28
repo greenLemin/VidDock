@@ -1,4 +1,4 @@
-import type { BgRequest, BgResponse, ContentReport, PopupState } from '@viddock/shared';
+import type { BgRequest, BgResponse, ContentReport, OffscreenEvent, PopupState } from '@viddock/shared';
 import { lifecycle } from './lifecycle.ts';
 import { mediaStore } from './media_store.ts';
 import { nativeClient } from './native_client.ts';
@@ -209,10 +209,53 @@ export function handleUiPortConnection(port: chrome.runtime.Port): void {
 }
 
 export function handleRuntimeMessage(
-  message: BgRequest | ContentReport,
+  message: BgRequest | ContentReport | OffscreenEvent,
   sender: chrome.runtime.MessageSender,
   sendResponse: (res: BgResponse | { ok: true } | { ok: false; error: string }) => void,
 ): boolean {
+  // 0. Ignore messages targeted exclusively at the offscreen document.
+  if (message && typeof message === 'object' && (message as { target?: string }).target === 'offscreen') {
+    return false;
+  }
+
+  // 0b. Offscreen Document HLS Events (trusted extension page only)
+  if (
+    message &&
+    typeof message === 'object' &&
+    'type' in message &&
+    typeof message.type === 'string' &&
+    message.type.startsWith('offscreen.hls.')
+  ) {
+    if (!isTrustedExtensionPageSender(sender)) {
+      sendResponse({ ok: false, error: 'Rejected offscreen event from an untrusted sender' });
+      return false;
+    }
+    const event = message as OffscreenEvent;
+    (async () => {
+      try {
+        await taskCoordinator.init();
+        switch (event.type) {
+          case 'offscreen.hls.progress':
+            taskCoordinator.handleOffscreenHlsProgress(event);
+            break;
+          case 'offscreen.hls.ready':
+            await taskCoordinator.handleOffscreenHlsReady(event);
+            break;
+          case 'offscreen.hls.failed':
+            await taskCoordinator.handleOffscreenHlsFailed(event);
+            break;
+          case 'offscreen.hls.cancelled':
+            await taskCoordinator.handleOffscreenHlsCancelled(event);
+            break;
+        }
+        sendResponse({ ok: true });
+      } catch (err: unknown) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+    return true;
+  }
+
   // 1. Content Script Reports (domMedia, mediasiteOptions, MEDIA_DETECTED)
   if (
     message &&

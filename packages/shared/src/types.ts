@@ -157,6 +157,18 @@ export interface TaskInfo {
   updatedAt: number;
 }
 
+/** Non-secret metadata retained for browser-only offscreen HLS tasks (used for retry/redownload). */
+export interface BrowserHlsMetadata {
+  /** Selected variant playlist URL (if master playlist). Redacted on terminal persistence. */
+  variantUrl?: string;
+  /** Selected audio-only playlist URL (if audio-only). Redacted on terminal persistence. */
+  audioUrl?: string;
+  /** True when the user requested an audio-only HLS rendition. */
+  audioOnly?: boolean;
+  /** Sanitized base file name without extension. */
+  fileName?: string;
+}
+
 /** A task as tracked by the extension (may be backed by Chrome downloads or the native host). */
 export interface DownloadTask extends TaskInfo {
   engine: 'chrome' | 'native';
@@ -170,6 +182,8 @@ export interface DownloadTask extends TaskInfo {
   chromeDownloadId?: number;
   /** Request stored for resume/retry (never includes credentials). */
   request?: NativeDownloadRequest;
+  /** Metadata for browser-only offscreen HLS tasks (never includes cookies, keys, or segment URLs). */
+  browserHls?: BrowserHlsMetadata;
   /** Set to true when an active download was interrupted by host disconnect or service worker restart. */
   interrupted?: boolean;
 }

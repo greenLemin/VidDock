@@ -1,5 +1,5 @@
 /** Extension-internal messaging (popup / manager <-> service worker, content scripts -> service worker). */
-import type { DownloadTask, DualStreamLayout, LiveMode, MediaItem, Settings } from './types.ts';
+import type { DownloadTask, DualStreamLayout, LiveMode, MediaItem, Settings, TaskProgress } from './types.ts';
 
 export interface NativeStatus {
   connected: boolean;
@@ -124,3 +124,83 @@ export interface MediasiteReport {
 }
 
 export type ContentReport = DomMediaReport | MediasiteReport | MediaDetectedReport;
+
+/** Commands sent from the background service worker to the MV3 offscreen document. */
+export interface OffscreenHlsStartCommand {
+  target: 'offscreen';
+  type: 'offscreen.hls.start';
+  taskId: string;
+  runId: string;
+  url: string;
+  variantUrl?: string;
+  audioUrl?: string;
+  audioOnly?: boolean;
+  fileName: string;
+  options: {
+    segmentConcurrency: number;
+    maxRetries: number;
+    retryBaseMs: number;
+  };
+}
+
+export interface OffscreenHlsCancelCommand {
+  target: 'offscreen';
+  type: 'offscreen.hls.cancel';
+  taskId: string;
+  runId?: string;
+}
+
+export interface OffscreenHlsCleanupCommand {
+  target: 'offscreen';
+  type: 'offscreen.hls.cleanup';
+  taskId: string;
+  runId?: string;
+}
+
+export interface OffscreenHlsListActiveCommand {
+  target: 'offscreen';
+  type: 'offscreen.hls.listActive';
+}
+
+export type OffscreenCommand =
+  OffscreenHlsStartCommand | OffscreenHlsCancelCommand | OffscreenHlsCleanupCommand | OffscreenHlsListActiveCommand;
+
+/** Events sent from the MV3 offscreen document back to the background service worker. */
+export interface OffscreenHlsProgressEvent {
+  target: 'background';
+  type: 'offscreen.hls.progress';
+  taskId: string;
+  runId: string;
+  state: 'preparing' | 'downloading';
+  progress: TaskProgress;
+}
+
+export interface OffscreenHlsReadyEvent {
+  target: 'background';
+  type: 'offscreen.hls.ready';
+  taskId: string;
+  runId: string;
+  blobUrl: string;
+  ext: string;
+  outputBytes: number;
+  segmentsTotal: number;
+}
+
+export interface OffscreenHlsFailedEvent {
+  target: 'background';
+  type: 'offscreen.hls.failed';
+  taskId: string;
+  runId: string;
+  error: string;
+  errorCode: string;
+}
+
+export interface OffscreenHlsCancelledEvent {
+  target: 'background';
+  type: 'offscreen.hls.cancelled';
+  taskId: string;
+  runId: string;
+}
+
+export type OffscreenEvent =
+  OffscreenHlsProgressEvent | OffscreenHlsReadyEvent | OffscreenHlsFailedEvent | OffscreenHlsCancelledEvent;

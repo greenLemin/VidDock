@@ -2,6 +2,7 @@ export * from './types.ts';
 export * from './url.ts';
 export * from './filename.ts';
 export * from './hls.ts';
+export * from './hls_browser.ts';
 export * from './dash.ts';
 export * from './quality.ts';
 export * from './util.ts';

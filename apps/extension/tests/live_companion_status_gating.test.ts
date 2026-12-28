@@ -541,16 +541,16 @@ describe('PopupController offline batch gating and truthful downloadAll outcomes
     };
   }
 
-  it('excludes companion-only streams from batch download offline while keeping direct Chrome downloads eligible', async () => {
+  it('excludes companion-only streams from batch download offline while keeping browser-eligible downloads available', async () => {
     const doc = setupPopupDom();
     const controller = new PopupController();
     const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true, data: { taskId: 't1' } });
 
-    // 2 HLS + 1 Mediasite presentation while companion is offline -> 0 downloadable
+    // Live HLS + DASH + Mediasite presentation while companion is offline -> 0 downloadable
     (controller as unknown as { state: PopupState }).state = makePopupState({
       native: { connected: false, error: 'Offline' },
       items: [
-        makeMediaItem({ id: 'hls-1', kind: 'hls' }),
+        makeMediaItem({ id: 'hls-live', kind: 'hls', isLive: true }),
         makeMediaItem({ id: 'dash-1', kind: 'dash' }),
         makeMediaItem({ id: 'ms-1', kind: 'hls', source: 'mediasite', groupId: 'pres-1' }),
       ],
@@ -565,7 +565,8 @@ describe('PopupController offline batch gating and truthful downloadAll outcomes
     await controller.downloadAll();
     expect(sendSpy).not.toHaveBeenCalled();
 
-    // 2 direct non-live MP4s + 1 HLS while offline with directViaChrome: true -> only the 2 direct items eligible
+    // 2 direct non-live MP4s + 1 browser-eligible VOD HLS + 1 split-audio HLS + 1 direct live while offline
+    // -> the 2 direct items and the VOD HLS item are eligible; live and split-audio HLS remain gated
     (controller as unknown as { state: PopupState }).state = makePopupState({
       native: { connected: false, error: 'Offline' },
       settings: { ...DEFAULT_SETTINGS, directViaChrome: true },
@@ -573,12 +574,17 @@ describe('PopupController offline batch gating and truthful downloadAll outcomes
         makeMediaItem({ id: 'direct-1', kind: 'direct', url: 'https://example.edu/1.mp4' }),
         makeMediaItem({ id: 'direct-2', kind: 'direct', url: 'https://example.edu/2.mp4' }),
         makeMediaItem({ id: 'direct-live', kind: 'direct', isLive: true, url: 'https://example.edu/live.mp4' }),
-        makeMediaItem({ id: 'hls-2', kind: 'hls' }),
+        makeMediaItem({ id: 'hls-vod', kind: 'hls' }),
+        makeMediaItem({
+          id: 'hls-split',
+          kind: 'hls',
+          audioTracks: [{ id: 'a0', label: 'English', ref: 'https://example.edu/audio.m3u8' }],
+        }),
       ],
     });
     (controller as unknown as { renderMediaList: () => void }).renderMediaList();
 
-    expect(controller.getDownloadableIds()).toEqual(['direct-1', 'direct-2']);
+    expect(controller.getDownloadableIds()).toEqual(['direct-1', 'direct-2', 'hls-vod']);
     expect(btnDownloadAll.classList.contains('hidden')).toBe(false);
     expect(btnDownloadAll.disabled).toBe(false);
 

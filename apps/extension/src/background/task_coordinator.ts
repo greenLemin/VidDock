@@ -1,4 +1,5 @@
 import type {
+  BrowserHlsMetadata,
   ClearableTaskScope,
   DownloadTask,
   DualStreamLayout,
@@ -7,6 +8,10 @@ import type {
   NativeStatus,
   NativeSubtitle,
   NativeTrack,
+  OffscreenHlsCancelledEvent,
+  OffscreenHlsFailedEvent,
+  OffscreenHlsProgressEvent,
+  OffscreenHlsReadyEvent,
   Settings,
   StartDownloadParams,
   StorageStatus,
@@ -15,6 +20,7 @@ import type {
 import {
   DEFAULT_SETTINGS,
   applyFilenameTemplate,
+  assessBrowserHlsEligibility,
   canTransition,
   emptyProgress,
   isActive,
@@ -25,6 +31,7 @@ import {
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
 import { mediaStore } from './media_store.ts';
 import { type NativeClient, nativeClient } from './native_client.ts';
+import { type OffscreenHlsBridge, offscreenManager } from './offscreen_manager.ts';
 
 const CHROME_POLL_INTERVAL_MS = 750;
 const MAX_BUFFERED_DELTAS_PER_ID = 64;
@@ -34,8 +41,8 @@ const HOST_RUN_CLEANUP_TIMEOUT_MS = 1500;
 export class HostNotInstalledError extends Error {
   readonly code = 'HOST_NOT_INSTALLED';
 
-  constructor() {
-    super('Install the VidDock companion to download HLS, DASH, and Mediasite streams.');
+  constructor(message = 'Install the VidDock companion to download HLS, DASH, and Mediasite streams.') {
+    super(message);
     this.name = 'HostNotInstalledError';
   }
 }
@@ -56,6 +63,8 @@ export interface TaskCoordinatorOptions {
   terminalTaskCap?: number;
   /** Maximum age (ms) of a terminal task record before it is pruned. */
   terminalTaskMaxAgeMs?: number;
+  /** Optional offscreen bridge override (used by tests). */
+  offscreen?: OffscreenHlsBridge;
 }
 
 /** New extension-side task id. Must satisfy the protocol's TASK_ID pattern. */
@@ -142,6 +151,10 @@ export function sanitizeTerminalTaskForStorage(task: DownloadTask): DownloadTask
     if (copy.request.headers?.referer) {
       copy.request.headers.referer = redactUrlCredentials(copy.request.headers.referer);
     }
+  }
+  if (copy.browserHls) {
+    if (copy.browserHls.variantUrl) copy.browserHls.variantUrl = redactUrlCredentials(copy.browserHls.variantUrl);
+    if (copy.browserHls.audioUrl) copy.browserHls.audioUrl = redactUrlCredentials(copy.browserHls.audioUrl);
   }
   return copy;
 }
@@ -272,6 +285,7 @@ export class TaskCoordinator {
   /** chrome.storage.local write health, surfaced to UI snapshots so data-loss is not silent. */
   private storageHealthy = true;
   private persistWarning: string | undefined;
+  private readonly offscreen: OffscreenHlsBridge;
 
   constructor(
     private client: NativeClient = nativeClient,
@@ -279,6 +293,7 @@ export class TaskCoordinator {
   ) {
     this.terminalTaskCap = Math.max(1, options.terminalTaskCap ?? DEFAULT_TERMINAL_TASK_CAP);
     this.terminalTaskMaxAgeMs = Math.max(1, options.terminalTaskMaxAgeMs ?? DEFAULT_TERMINAL_TASK_MAX_AGE_MS);
+    this.offscreen = options.offscreen ?? offscreenManager;
     this.client.onTaskUpdate?.((taskInfo) => this.handleNativeTaskUpdate(taskInfo));
     this.client.onStatusChange?.((status) => this.handleNativeStatus(status));
   }
@@ -509,13 +524,27 @@ export class TaskCoordinator {
 
     const audioOnly =
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
+    const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
     const canUseChrome = item.kind === 'direct' && !audioOnly && this.settings.directViaChrome;
+    const browserHlsCheck = assessBrowserHlsEligibility(item, {
+      qualityId: params.qualityId,
+      audioId: params.audioId,
+      audioOnly,
+      allowSeparateFeed: layout === 'separate',
+    });
+    const canUseBrowserHls = !this.nativeConnected && this.offscreen.isAvailable() && browserHlsCheck.eligible;
     const nativeStatus = this.client.getStatus?.();
-    if (!canUseChrome && !this.nativeConnected && nativeStatus?.error) {
+    if (!canUseChrome && !canUseBrowserHls && !this.nativeConnected && nativeStatus?.error) {
+      if (item.kind === 'hls' && browserHlsCheck.reason === 'split-audio') {
+        throw new HostNotInstalledError(
+          'This HLS stream has separate video and audio tracks. Install the VidDock companion for audio-video muxing.',
+        );
+      }
+      if (item.isLive) {
+        throw new HostNotInstalledError('Install the VidDock companion to record live streams.');
+      }
       throw new HostNotInstalledError();
     }
-
-    const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
 
     if (item.groupId) {
       const tabMedia = await mediaStore.getTabMedia(item.tabId);
@@ -757,8 +786,29 @@ export class TaskCoordinator {
       site: siteFromPageUrl(item.pageUrl),
     });
 
-    // Determine engine
+    // Determine engine: companion takes precedence when connected so users get lossless remuxing.
     const isDirect = item.kind === 'direct';
+    const browserHlsEligible =
+      !this.nativeConnected &&
+      this.offscreen.isAvailable() &&
+      assessBrowserHlsEligibility(item, {
+        qualityId: params.qualityId,
+        audioId: params.audioId,
+        audioOnly: isAudioOnly,
+        allowSeparateFeed: layout === 'separate',
+      }).eligible;
+
+    if (browserHlsEligible) {
+      const primaryAudio = isAudioOnly ? selectedAudioTrack(item, params.audioId) : undefined;
+      const browserHls: BrowserHlsMetadata = {
+        variantUrl: !isAudioOnly ? hlsVariantUrl(item, selectedQuality?.ref) : undefined,
+        audioUrl: isAudioOnly ? absoluteAudioUrl(item, primaryAudio?.ref) : undefined,
+        audioOnly: isAudioOnly || undefined,
+        fileName: safeBaseName,
+      };
+      return this.startBrowserHlsDownload(item, qualityLabel, browserHls);
+    }
+
     const engine: 'chrome' | 'native' = !isAudioOnly && isDirect && this.settings.directViaChrome ? 'chrome' : 'native';
 
     if (engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
@@ -989,6 +1039,326 @@ export class TaskCoordinator {
     return { taskId };
   }
 
+  private isBrowserHlsTask(task: Pick<DownloadTask, 'engine' | 'kind'>): boolean {
+    return task.engine === 'chrome' && task.kind === 'hls';
+  }
+
+  private async startBrowserHlsDownload(
+    item: MediaItem,
+    qualityLabel: string,
+    browserHls: BrowserHlsMetadata,
+  ): Promise<{ taskId: string }> {
+    const taskId = createTaskId();
+    const runId = createRunId();
+
+    const task: DownloadTask = {
+      id: taskId,
+      runId,
+      engine: 'chrome',
+      kind: 'hls',
+      title: item.title,
+      sourceUrl: item.url,
+      pageUrl: item.pageUrl || '',
+      qualityLabel,
+      thumbnail: item.thumbnail,
+      state: 'preparing',
+      progress: emptyProgress(),
+      browserHls,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    this.tasks.set(taskId, task);
+    const generation = this.taskGeneration(taskId);
+    this.broadcastTaskUpdate(task);
+    this.syncActiveBadges();
+
+    await this.queueTaskOperation(taskId, async () => {
+      await this.persistTasks();
+      if (this.startInvalidated(taskId, generation)) return;
+
+      try {
+        await this.offscreen.startJob({
+          target: 'offscreen',
+          type: 'offscreen.hls.start',
+          taskId,
+          runId,
+          url: item.url,
+          variantUrl: browserHls.variantUrl,
+          audioUrl: browserHls.audioUrl,
+          audioOnly: browserHls.audioOnly,
+          fileName: browserHls.fileName || sanitizeFilename(item.title),
+          options: {
+            segmentConcurrency: this.settings.segmentConcurrency,
+            maxRetries: this.settings.maxRetries,
+            retryBaseMs: this.settings.retryBaseMs,
+          },
+        });
+      } catch (err: unknown) {
+        if (!this.startInvalidated(taskId, generation)) {
+          task.state = 'failed';
+          task.error = err instanceof Error ? err.message : String(err);
+          task.errorCode = 'OFFSCREEN_START_FAILED';
+        }
+        task.updatedAt = Date.now();
+        await this.persistTasks();
+        this.broadcastTaskUpdate(task);
+        this.syncActiveBadges();
+      }
+    });
+
+    return { taskId };
+  }
+
+  private async restartBrowserHlsTask(task: DownloadTask, generation: number): Promise<void> {
+    if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+    if (!this.offscreen.isAvailable()) {
+      task.state = 'failed';
+      task.error = 'Browser HLS download engine is unavailable.';
+      task.errorCode = 'OFFSCREEN_UNAVAILABLE';
+      task.updatedAt = Date.now();
+      await this.persistTasks();
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+      return;
+    }
+
+    const previousDownloadId = task.chromeDownloadId;
+    if (previousDownloadId !== undefined) this.chromeDeltaBuffer.delete(previousDownloadId);
+    const previousRunId = task.runId;
+    const runId = createRunId();
+    task.runId = runId;
+    task.chromeDownloadId = undefined;
+    task.state = 'preparing';
+    task.error = undefined;
+    task.errorCode = undefined;
+    task.interrupted = false;
+    task.progress = emptyProgress();
+    task.updatedAt = Date.now();
+
+    if (previousRunId) {
+      await this.offscreen.cancelJob(task.id, previousRunId).catch(() => {});
+    }
+    if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+
+    await this.persistTasks();
+    if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
+
+    this.broadcastTaskUpdate(task);
+    this.syncActiveBadges();
+
+    const safeBaseName =
+      task.browserHls?.fileName ||
+      applyFilenameTemplate(this.settings.filenameTemplate, {
+        title: task.title,
+        quality: task.qualityLabel || 'Default',
+        id: task.id,
+        site: siteFromPageUrl(task.pageUrl),
+      });
+
+    this.cancelledByUser.delete(task.id);
+    try {
+      await this.offscreen.startJob({
+        target: 'offscreen',
+        type: 'offscreen.hls.start',
+        taskId: task.id,
+        runId,
+        url: task.sourceUrl,
+        variantUrl: task.browserHls?.variantUrl,
+        audioUrl: task.browserHls?.audioUrl,
+        audioOnly: task.browserHls?.audioOnly,
+        fileName: safeBaseName,
+        options: {
+          segmentConcurrency: this.settings.segmentConcurrency,
+          maxRetries: this.settings.maxRetries,
+          retryBaseMs: this.settings.retryBaseMs,
+        },
+      });
+    } catch (err: unknown) {
+      if (!this.generationChanged(task.id, generation)) {
+        task.state = 'failed';
+        task.error = err instanceof Error ? err.message : String(err);
+        task.errorCode = 'OFFSCREEN_START_FAILED';
+      }
+      task.updatedAt = Date.now();
+      await this.persistTasks();
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+    }
+  }
+
+  private async redownloadBrowserHlsTask(source: DownloadTask): Promise<DownloadTask> {
+    if (!this.offscreen.isAvailable()) {
+      throw new Error('Browser HLS downloads are unavailable; cannot re-download this task');
+    }
+
+    const taskId = createTaskId();
+    const runId = createRunId();
+    const task: DownloadTask = {
+      id: taskId,
+      runId,
+      engine: 'chrome',
+      kind: 'hls',
+      title: source.title,
+      sourceUrl: source.sourceUrl,
+      pageUrl: source.pageUrl,
+      qualityLabel: source.qualityLabel,
+      thumbnail: source.thumbnail,
+      state: 'preparing',
+      progress: emptyProgress(),
+      browserHls: source.browserHls ? { ...source.browserHls } : undefined,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    this.tasks.set(task.id, task);
+    const generation = this.taskGeneration(task.id);
+    this.broadcastTaskUpdate(task);
+    this.syncActiveBadges();
+    await this.queueTaskOperation(task.id, () => this.restartBrowserHlsTask(task, generation));
+    return sanitizeTaskForUi(task);
+  }
+
+  handleOffscreenHlsProgress(event: OffscreenHlsProgressEvent): void {
+    const task = this.tasks.get(event.taskId);
+    if (!task || !this.isBrowserHlsTask(task)) return;
+    if (this.cancelledByUser.has(task.id) || isTerminal(task.state)) return;
+    if (task.runId !== undefined && task.runId !== event.runId) return;
+
+    const prevState = task.state;
+    // Allow recovery from 'queued' after an MV3 service worker idle/restart while offscreen kept running.
+    if (task.state === 'queued' || canTransition(task.state, event.state)) {
+      task.state = event.state;
+    }
+    task.interrupted = false;
+    task.progress = event.progress;
+    task.updatedAt = Date.now();
+
+    if (prevState === task.state) {
+      this.schedulePersistTasks();
+    } else {
+      void this.persistTasks();
+    }
+    this.broadcastTaskUpdate(task);
+    if (prevState !== task.state) {
+      this.syncActiveBadges();
+    }
+  }
+
+  async handleOffscreenHlsReady(event: OffscreenHlsReadyEvent): Promise<void> {
+    const task = this.tasks.get(event.taskId);
+    if (
+      !task ||
+      !this.isBrowserHlsTask(task) ||
+      this.cancelledByUser.has(event.taskId) ||
+      isTerminal(task.state) ||
+      (task.runId !== undefined && task.runId !== event.runId)
+    ) {
+      await this.offscreen.cleanupJob(event.taskId, event.runId).catch(() => {});
+      return;
+    }
+
+    const generation = this.taskGeneration(task.id);
+    const baseName = sanitizeFilename(
+      task.browserHls?.fileName ||
+        applyFilenameTemplate(this.settings.filenameTemplate, {
+          title: task.title,
+          quality: task.qualityLabel || 'Default',
+          id: task.id,
+          site: siteFromPageUrl(task.pageUrl),
+        }),
+    );
+    const safeExt = event.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'ts';
+    const finalFileName = `${baseName}.${safeExt}`;
+
+    if (typeof chrome === 'undefined' || !chrome.downloads?.download) {
+      task.state = 'failed';
+      task.error = 'Chrome downloads API is unavailable.';
+      task.errorCode = 'CHROME_DOWNLOADS_UNAVAILABLE';
+      task.updatedAt = Date.now();
+      await this.persistTasks();
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+      await this.offscreen.cleanupJob(event.taskId, event.runId).catch(() => {});
+      return;
+    }
+
+    try {
+      const downloadId = await chrome.downloads.download({
+        url: event.blobUrl,
+        filename: finalFileName,
+        saveAs: false,
+      });
+
+      if (
+        this.tasks.get(task.id) !== task ||
+        this.startInvalidated(task.id, generation) ||
+        (task.runId !== undefined && task.runId !== event.runId)
+      ) {
+        await chrome.downloads.cancel(downloadId).catch(() => {});
+        await this.offscreen.cleanupJob(event.taskId, event.runId).catch(() => {});
+        return;
+      }
+
+      task.chromeDownloadId = downloadId;
+      task.outputBytes = event.outputBytes;
+      task.progress.bytesDownloaded = event.outputBytes;
+      task.progress.totalBytes = event.outputBytes;
+      task.progress.segmentsDone = event.segmentsTotal;
+      task.progress.segmentsTotal = event.segmentsTotal;
+      task.progress.percent = Math.min(99, Math.max(task.progress.percent || 0, 99));
+      task.progress.stage = 'saving';
+      task.state = 'downloading';
+      task.interrupted = false;
+      task.updatedAt = Date.now();
+
+      this.flushChromeDeltas(task);
+      await this.persistTasks();
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+      this.updateChromePolling();
+    } catch (err: unknown) {
+      await this.offscreen.cleanupJob(event.taskId, event.runId).catch(() => {});
+      if (!this.startInvalidated(task.id, generation) && !isTerminal(task.state)) {
+        task.state = 'failed';
+        task.error = err instanceof Error ? err.message : String(err);
+        task.errorCode = 'CHROME_DOWNLOAD_FAILED';
+        task.progress.bytesPerSec = 0;
+        task.progress.etaMs = undefined;
+        task.updatedAt = Date.now();
+        await this.persistTasks();
+        this.broadcastTaskUpdate(task);
+        this.syncActiveBadges();
+        this.notifyUser(task);
+      }
+    }
+  }
+
+  async handleOffscreenHlsFailed(event: OffscreenHlsFailedEvent): Promise<void> {
+    await this.offscreen.markTaskInactive(event.taskId).catch(() => {});
+    const task = this.tasks.get(event.taskId);
+    if (!task || !this.isBrowserHlsTask(task)) return;
+    if (this.cancelledByUser.has(task.id) || isTerminal(task.state)) return;
+    if (task.runId !== undefined && task.runId !== event.runId) return;
+
+    task.state = 'failed';
+    task.error = event.error;
+    task.errorCode = event.errorCode;
+    task.interrupted = false;
+    task.progress.bytesPerSec = 0;
+    task.progress.etaMs = undefined;
+    task.updatedAt = Date.now();
+
+    await this.persistTasks();
+    this.broadcastTaskUpdate(task);
+    this.syncActiveBadges();
+    this.notifyUser(task);
+  }
+
+  async handleOffscreenHlsCancelled(event: OffscreenHlsCancelledEvent): Promise<void> {
+    await this.offscreen.markTaskInactive(event.taskId).catch(() => {});
+  }
+
   private chromeExtension(item: { url: string; mimeType?: string }): string {
     let ext = 'mp4';
     try {
@@ -1063,8 +1433,13 @@ export class TaskCoordinator {
       this.bumpTaskGeneration(taskId);
       if (task.engine === 'native') {
         this.client.sendRequest({ type: 'download.remove', taskId }).catch(() => {});
-      } else if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
-        chrome.downloads.erase({ id: task.chromeDownloadId }).catch(() => {});
+      } else {
+        if (this.isBrowserHlsTask(task)) {
+          void this.offscreen.cancelJob(taskId, task.runId).catch(() => {});
+        }
+        if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
+          chrome.downloads.erase({ id: task.chromeDownloadId }).catch(() => {});
+        }
       }
       this.cancelledByUser.delete(taskId);
       this.chromeSamples.delete(taskId);
@@ -1082,6 +1457,11 @@ export class TaskCoordinator {
 
     if (action === 'start' || action === 'force-start' || action === 'retry') {
       this.chromeSamples.delete(taskId);
+
+      if (this.isBrowserHlsTask(task)) {
+        await this.queueTaskOperation(taskId, () => this.restartBrowserHlsTask(task, entryGeneration));
+        return;
+      }
 
       if (task.engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
         await this.queueTaskOperation(taskId, () => this.restartChromeTask(task, entryGeneration));
@@ -1118,8 +1498,13 @@ export class TaskCoordinator {
       this.nativeStartsPending.delete(taskId);
       if (task.engine === 'native') {
         this.client.sendRequest({ type: 'download.cancel', taskId }).catch(() => {});
-      } else if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
-        chrome.downloads.cancel(task.chromeDownloadId).catch(() => {});
+      } else {
+        if (this.isBrowserHlsTask(task)) {
+          void this.offscreen.cancelJob(taskId, task.runId).catch(() => {});
+        }
+        if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
+          chrome.downloads.cancel(task.chromeDownloadId).catch(() => {});
+        }
       }
       task.state = 'cancelled';
       if (task.progress) {
@@ -1405,6 +1790,9 @@ export class TaskCoordinator {
       throw new Error('Only completed, failed or cancelled tasks can be re-downloaded');
     }
 
+    if (this.isBrowserHlsTask(source)) {
+      return this.redownloadBrowserHlsTask(source);
+    }
     if (source.engine === 'chrome') {
       return this.redownloadChromeTask(source);
     }
@@ -1484,8 +1872,13 @@ export class TaskCoordinator {
     this.bumpTaskGeneration(id);
     if (task.engine === 'native') {
       this.client.sendRequest({ type: 'download.remove', taskId: id }).catch(() => {});
-    } else if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
-      chrome.downloads.erase({ id: task.chromeDownloadId }).catch(() => {});
+    } else {
+      if (this.isBrowserHlsTask(task)) {
+        void this.offscreen.cleanupJob(id, task.runId).catch(() => {});
+      }
+      if (task.chromeDownloadId && typeof chrome !== 'undefined' && chrome.downloads) {
+        chrome.downloads.erase({ id: task.chromeDownloadId }).catch(() => {});
+      }
     }
     this.cancelledByUser.delete(id);
     this.chromeSamples.delete(id);
@@ -1805,6 +2198,9 @@ export class TaskCoordinator {
     this.syncActiveBadges();
     if (isTerminal(task.state)) {
       this.chromeSamples.delete(task.id);
+      if (this.isBrowserHlsTask(task)) {
+        void this.offscreen.cleanupJob(task.id, task.runId).catch(() => {});
+      }
       this.updateChromePolling();
       if (prevState !== task.state && (task.state === 'completed' || task.state === 'failed')) {
         this.notifyUser(task);
@@ -1891,17 +2287,38 @@ export class TaskCoordinator {
 
   /** Reconcile persisted Chrome tasks with the browser's download manager after a SW restart. */
   private async reconcileChromeTasks(): Promise<void> {
-    if (typeof chrome === 'undefined' || typeof chrome.downloads?.search !== 'function') return;
+    const hasDownloadsSearch = typeof chrome !== 'undefined' && typeof chrome.downloads?.search === 'function';
 
     let changed = false;
+    let activeOffscreen: Map<string, string> | null = null;
     for (const task of this.tasks.values()) {
       if (task.engine !== 'chrome' || isTerminal(task.state) || this.cancelledByUser.has(task.id)) continue;
 
       if (task.chromeDownloadId === undefined) {
+        if (this.isBrowserHlsTask(task)) {
+          if (activeOffscreen === null) {
+            const list = await this.offscreen.listActiveTasks().catch(() => []);
+            activeOffscreen = new Map(list.map((entry) => [entry.taskId, entry.runId]));
+          }
+          const activeRunId = activeOffscreen.get(task.id);
+          if (activeRunId && (!task.runId || task.runId === activeRunId)) {
+            task.state = 'downloading';
+            task.interrupted = false;
+            task.updatedAt = Date.now();
+            changed = true;
+            continue;
+          }
+          this.failMissingChromeTask(task, 'Browser HLS download was interrupted by a browser restart.');
+          changed = true;
+          continue;
+        }
+        if (!hasDownloadsSearch) continue;
         this.failMissingChromeTask(task, 'Chrome download was not started before the service worker restarted.');
         changed = true;
         continue;
       }
+
+      if (!hasDownloadsSearch) continue;
 
       try {
         const [item] = await chrome.downloads.search({ id: task.chromeDownloadId });
@@ -2054,6 +2471,9 @@ export class TaskCoordinator {
     }
     if (isTerminal(task.state)) {
       this.chromeSamples.delete(task.id);
+      if (this.isBrowserHlsTask(task)) {
+        void this.offscreen.cleanupJob(task.id, task.runId).catch(() => {});
+      }
       this.updateChromePolling();
       if (notify && prevState !== task.state && (task.state === 'completed' || task.state === 'failed')) {
         this.notifyUser(task);
