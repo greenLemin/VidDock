@@ -759,10 +759,15 @@ async function verifyPopupLoading(page) {
 async function verifyPopupErrorRecovery(page) {
   const banner = page.locator('#popup-error-banner');
   const retry = page.locator('#btn-popup-retry');
+  const assertive = page.locator('#viddock-announcer-assertive');
   record(
-    'popup error: accessible alert banner visible when getState fails',
-    (await banner.isVisible()) && (await banner.getAttribute('role')) === 'alert',
-    `role=${await banner.getAttribute('role')}`,
+    'popup error: visible error banner and assertive live-region alert when getState fails',
+    (await banner.isVisible()) &&
+      (await banner.getAttribute('role')) === null &&
+      (await assertive.getAttribute('role')) === 'alert' &&
+      (await assertive.getAttribute('aria-live')) === 'assertive' &&
+      ((await assertive.textContent()) || '').includes('Could not load VidDock'),
+    `bannerRole=${await banner.getAttribute('role')} announcer="${(await assertive.textContent())?.trim()}"`,
   );
   record(
     'popup error: Retry action is visible and at least 24x24px',
@@ -786,10 +791,15 @@ async function verifyPopupErrorRecovery(page) {
 async function verifyDashboardErrorRecovery(page) {
   const banner = page.locator('#dashboard-error-banner');
   const retry = page.locator('#btn-dashboard-retry');
+  const assertive = page.locator('#viddock-announcer-assertive');
   record(
-    'dashboard error: accessible alert banner visible when getState fails',
-    (await banner.isVisible()) && (await banner.getAttribute('role')) === 'alert',
-    `role=${await banner.getAttribute('role')}`,
+    'dashboard error: visible error banner and assertive live-region alert when getState fails',
+    (await banner.isVisible()) &&
+      (await banner.getAttribute('role')) === null &&
+      (await assertive.getAttribute('role')) === 'alert' &&
+      (await assertive.getAttribute('aria-live')) === 'assertive' &&
+      ((await assertive.textContent()) || '').includes('Could not load downloads'),
+    `bannerRole=${await banner.getAttribute('role')} announcer="${(await assertive.textContent())?.trim()}"`,
   );
 
   await page.evaluate(() => {
@@ -990,10 +1000,14 @@ async function verifySettingsControls(page) {
   });
   await page.waitForTimeout(150);
   const saveError = page.locator('#settings-save-error');
+  const assertive = page.locator('#viddock-announcer-assertive');
   record(
     'settings: failed save shows an accessible alert and reverts the control',
     (await saveError.isVisible()) &&
-      (await saveError.getAttribute('role')) === 'alert' &&
+      (await saveError.getAttribute('role')) === null &&
+      (await assertive.getAttribute('role')) === 'alert' &&
+      (await assertive.getAttribute('aria-live')) === 'assertive' &&
+      ((await assertive.textContent()) || '').includes('Background service unavailable') &&
       ((await page.locator('#settings-save-error-text').textContent()) || '').includes(
         'Background service unavailable',
       ) &&
@@ -1001,7 +1015,7 @@ async function verifySettingsControls(page) {
       (await page.locator('#settings-save-toast').isHidden()),
     `checked=${await notif.isChecked()} expected=${notifBefore} text="${(
       await page.locator('#settings-save-error-text').textContent()
-    )?.trim()}"`,
+    )?.trim()}" announcer="${(await assertive.textContent())?.trim()}"`,
   );
 
   await page.evaluate(() => {
@@ -1019,9 +1033,14 @@ async function verifySettingsControls(page) {
   record(
     'settings: Test Connection failure shows an accessible visible alert',
     (await testError.isVisible()) &&
-      (await testError.getAttribute('role')) === 'alert' &&
+      (await testError.getAttribute('role')) === null &&
+      (await assertive.getAttribute('role')) === 'alert' &&
+      (await assertive.getAttribute('aria-live')) === 'assertive' &&
+      ((await assertive.textContent()) || '').includes('Companion unreachable') &&
       ((await page.locator('#companion-test-error-text').textContent()) || '').includes('Companion unreachable'),
-    `text="${(await page.locator('#companion-test-error-text').textContent())?.trim()}"`,
+    `text="${(await page.locator('#companion-test-error-text').textContent())?.trim()}" announcer="${(
+      await assertive.textContent()
+    )?.trim()}"`,
   );
 
   await verifySwitchOffContrast(page, 'light');

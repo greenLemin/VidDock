@@ -28,6 +28,9 @@ vi.mock('../src/ffmpeg.ts', async (importOriginal) => {
   return { ...actual, findBinary: vi.fn(actual.findBinary), binaryVersion: vi.fn(actual.binaryVersion) };
 });
 
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
 const ROOT = path.join(os.tmpdir(), `viddock-third-pass-${process.pid}-${Date.now()}`);
 fs.mkdirSync(ROOT, { recursive: true });
 
@@ -168,7 +171,7 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+describe.skipIf(!ffmpegBin || !ffprobeBin)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
   let fixture: EncryptedHlsFixture;
   beforeAll(() => {
     fixture = createEncryptedFmp4Fixture();
