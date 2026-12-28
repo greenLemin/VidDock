@@ -339,7 +339,7 @@
   transition: width 0.25s ease;
 }
 
-.progress-fill:not(.success):not(.failed) {
+.progress-fill:not(.success):not(.failed):not(.paused):not(.queued):not(.cancelled) {
   background-image: linear-gradient(
     115deg,
     rgba(255, 255, 255, 0) 0%,
@@ -360,7 +360,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .progress-fill:not(.success):not(.failed) {
+  .progress-fill:not(.success):not(.failed):not(.paused):not(.queued):not(.cancelled) {
     animation: none;
     background-image: none;
   }
@@ -374,9 +374,18 @@
   background: var(--status-red);
 }
 
+.progress-fill.paused {
+  background: var(--status-orange);
+}
+
+.progress-fill.queued,
+.progress-fill.cancelled {
+  background: var(--text-tertiary);
+}
+
 /* Indeterminate progress (live/unknown-total captures). The track keeps the
    progressbar role but hides aria-valuenow; the fill is an animated stripe. */
-.progress-track.indeterminate .progress-fill {
+.progress-track.indeterminate .progress-fill:not(.paused):not(.queued):not(.cancelled) {
   width: 100%;
   background-image: linear-gradient(
     90deg,
@@ -387,6 +396,15 @@
   background-size: 50% 100%;
   background-repeat: no-repeat;
   animation: progress-indeterminate 1.4s infinite linear;
+}
+
+.progress-track.indeterminate .progress-fill.paused,
+.progress-track.indeterminate .progress-fill.queued,
+.progress-track.indeterminate .progress-fill.cancelled {
+  width: 100%;
+  opacity: 0.5;
+  animation: none;
+  background-image: none;
 }
 
 @keyframes progress-indeterminate {
