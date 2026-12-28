@@ -196,4 +196,206 @@ describe('NativeClient reconnect hardening', () => {
 
     client.disconnect();
   });
+
+  it('captures hello.node in NativeStatus during handshake', async () => {
+    const client = new NativeClient();
+    const port = mockEnv.getNativePort()!;
+
+    port.simulateReceive({
+      type: 'reply',
+      id: port.messagesSent[0]?.id || '',
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION,
+        version: '1.1.0',
+        node: 'v22.18.0',
+        platform: 'darwin',
+        ffmpeg: 'ffmpeg version 7.1',
+        ffprobe: 'ffprobe version 7.1',
+        defaultOutputDir: '/tmp',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(client.getStatus()).toMatchObject({
+      connected: true,
+      protocol: PROTOCOL_VERSION,
+      version: '1.1.0',
+      node: 'v22.18.0',
+      ffmpeg: 'ffmpeg version 7.1',
+      ffprobe: 'ffprobe version 7.1',
+    });
+
+    client.disconnect();
+  });
+
+  it('runDiagnostics clears latched protocol mismatch via reconnectNow, completes handshake, and refreshes status', async () => {
+    const connectSpy = vi.spyOn(mockEnv.mockChrome.runtime, 'connectNative');
+    const client = new NativeClient();
+    const firstPort = mockEnv.getNativePort()!;
+
+    // Latch protocol mismatch on initial handshake.
+    firstPort.simulateReceive({
+      type: 'reply',
+      id: firstPort.messagesSent[0]?.id || '',
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION - 1,
+        version: '0.9.0',
+        platform: 'linux',
+        defaultOutputDir: '/tmp',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getStatus().connected).toBe(false);
+    expect(client.getStatus().error).toContain('incompatible');
+
+    // Start runDiagnostics after user upgrades the host.
+    const diagPromise = client.runDiagnostics();
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+
+    const secondPort = mockEnv.getNativePort()!;
+    expect(secondPort).not.toBe(firstPort);
+    expect(secondPort.messagesSent[0]?.type).toBe('hello');
+
+    // Complete handshake on the upgraded host.
+    secondPort.simulateReceive({
+      type: 'reply',
+      id: secondPort.messagesSent[0]?.id || '',
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION,
+        version: '1.1.0',
+        node: 'v22.18.0',
+        platform: 'linux',
+        defaultOutputDir: '/tmp',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // After handshake, runDiagnostics sends { type: 'diagnostics' }.
+    const diagMsg = secondPort.messagesSent.find((m) => m.type === 'diagnostics');
+    expect(diagMsg).toBeDefined();
+
+    secondPort.simulateReceive({
+      type: 'reply',
+      id: diagMsg!.id,
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION,
+        version: '1.1.0',
+        node: 'v22.18.0',
+        platform: 'linux',
+        ffmpeg: 'ffmpeg version 7.1',
+        ffprobe: 'ffprobe version 7.1',
+        defaultOutputDir: '/tmp',
+        tasks: 0,
+      },
+    });
+
+    const diagResult = await diagPromise;
+    expect(diagResult.ffmpeg).toBe('ffmpeg version 7.1');
+    expect(client.getStatus()).toMatchObject({
+      connected: true,
+      protocol: PROTOCOL_VERSION,
+      version: '1.1.0',
+      node: 'v22.18.0',
+      ffmpeg: 'ffmpeg version 7.1',
+      ffprobe: 'ffprobe version 7.1',
+      error: undefined,
+    });
+
+    client.disconnect();
+  });
+
+  it('runDiagnostics reuses an active compatible port without tearing it down and broadcasts refreshed status', async () => {
+    const connectSpy = vi.spyOn(mockEnv.mockChrome.runtime, 'connectNative');
+    const client = new NativeClient();
+    const port = mockEnv.getNativePort()!;
+
+    // Initial handshake succeeds without ffmpeg installed yet.
+    port.simulateReceive({
+      type: 'reply',
+      id: port.messagesSent[0]?.id || '',
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION,
+        version: '1.0.0',
+        node: 'v22.18.0',
+        platform: 'darwin',
+        defaultOutputDir: '/Users/test/Downloads',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getStatus().connected).toBe(true);
+    expect(client.getStatus().ffmpeg).toBeUndefined();
+
+    const statusUpdates: ReturnType<NativeClient['getStatus']>[] = [];
+    client.onStatusChange((s) => statusUpdates.push(s));
+
+    // User installs ffmpeg and clicks Test Connection -> runDiagnostics().
+    const diagPromise = client.runDiagnostics();
+    // Port must NOT be reconnected/torn down.
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(mockEnv.getNativePort()).toBe(port);
+
+    const diagMsg = port.messagesSent.find((m) => m.type === 'diagnostics');
+    expect(diagMsg).toBeDefined();
+
+    port.simulateReceive({
+      type: 'reply',
+      id: diagMsg!.id,
+      ok: true,
+      data: {
+        protocol: PROTOCOL_VERSION,
+        version: '1.0.0',
+        node: 'v22.18.0',
+        platform: 'darwin',
+        ffmpeg: 'ffmpeg version 7.1',
+        ffprobe: 'ffprobe version 7.1',
+        defaultOutputDir: '/Users/test/Downloads',
+        tasks: 1,
+      },
+    });
+
+    await diagPromise;
+    expect(client.getStatus().ffmpeg).toBe('ffmpeg version 7.1');
+    expect(client.getStatus().ffprobe).toBe('ffprobe version 7.1');
+    expect(statusUpdates.length).toBe(1);
+    expect(statusUpdates[0]?.ffmpeg).toBe('ffmpeg version 7.1');
+    expect(statusUpdates[0]?.node).toBe('v22.18.0');
+
+    client.disconnect();
+  });
+
+  it('runDiagnostics rejects with the protocol mismatch error if the host is still incompatible', async () => {
+    const client = new NativeClient();
+    const firstPort = mockEnv.getNativePort()!;
+
+    firstPort.simulateReceive({
+      type: 'reply',
+      id: firstPort.messagesSent[0]?.id || '',
+      ok: true,
+      data: { protocol: PROTOCOL_VERSION - 1, version: '0.9.0', platform: 'linux', defaultOutputDir: '/tmp' },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const diagPromise = client.runDiagnostics();
+    const rejection = expect(diagPromise).rejects.toThrow(/incompatible/);
+
+    const secondPort = mockEnv.getNativePort()!;
+    secondPort.simulateReceive({
+      type: 'reply',
+      id: secondPort.messagesSent[0]?.id || '',
+      ok: true,
+      data: { protocol: PROTOCOL_VERSION - 1, version: '0.9.0', platform: 'linux', defaultOutputDir: '/tmp' },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await rejection;
+
+    expect(client.getStatus().connected).toBe(false);
+    expect(client.getStatus().error).toContain('incompatible');
+
+    client.disconnect();
+  });
 });

@@ -418,4 +418,80 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('caches hello keepalives but refreshes binary discovery on diagnostics and updates the cache', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-diag-refresh-'));
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server = new HostServer(input, output, { home: tmpHome });
+
+    interface HelloReply {
+      type?: string;
+      id?: string;
+      ok?: boolean;
+      data?: {
+        protocol?: number;
+        version?: string;
+        node?: string;
+        ffmpeg?: string;
+        ffprobe?: string;
+        tasks?: number;
+      };
+    }
+
+    const replies: HelloReply[] = [];
+    const decoder = new MessageDecoder(
+      (msg) => replies.push(msg as HelloReply),
+      () => {},
+    );
+    output.on('data', (chunk) => decoder.push(chunk));
+
+    let probeCount = 0;
+    const computeHelloSpy = vi
+      .spyOn(server as unknown as { computeHello: () => Promise<Record<string, unknown>> }, 'computeHello')
+      .mockImplementation(async () => {
+        probeCount++;
+        return {
+          protocol: 3,
+          version: '1.0.0',
+          platform: process.platform,
+          node: process.version,
+          ffmpeg: probeCount === 1 ? undefined : 'ffmpeg version 7.1-installed',
+          ffprobe: probeCount === 1 ? undefined : 'ffprobe version 7.1-installed',
+          defaultOutputDir: tmpHome,
+        };
+      });
+
+    try {
+      // First hello runs computeHello() and caches missing ffmpeg/ffprobe.
+      await server.handle({ id: 'h1', type: 'hello' });
+      expect(computeHelloSpy).toHaveBeenCalledTimes(1);
+      expect(replies.find((r) => r.id === 'h1')?.data?.ffmpeg).toBeUndefined();
+
+      // Keepalive hello serves cached value without re-probing.
+      await server.handle({ id: 'h2', type: 'hello' });
+      expect(computeHelloSpy).toHaveBeenCalledTimes(1);
+      expect(replies.find((r) => r.id === 'h2')?.data?.ffmpeg).toBeUndefined();
+
+      // Diagnostics bypasses helloCache, re-probes binaries, and updates the cache.
+      await server.handle({ id: 'd1', type: 'diagnostics' });
+      expect(computeHelloSpy).toHaveBeenCalledTimes(2);
+      const diagReply = replies.find((r) => r.id === 'd1');
+      expect(diagReply?.ok).toBe(true);
+      expect(diagReply?.data?.ffmpeg).toBe('ffmpeg version 7.1-installed');
+      expect(diagReply?.data?.ffprobe).toBe('ffprobe version 7.1-installed');
+      expect(diagReply?.data?.node).toBe(process.version);
+      expect(diagReply?.data?.tasks).toBe(0);
+
+      // Subsequent hello keepalive serves the refreshed cache without spawning probes.
+      await server.handle({ id: 'h3', type: 'hello' });
+      expect(computeHelloSpy).toHaveBeenCalledTimes(2);
+      expect(replies.find((r) => r.id === 'h3')?.data?.ffmpeg).toBe('ffmpeg version 7.1-installed');
+      expect(replies.find((r) => r.id === 'h3')?.data?.ffprobe).toBe('ffprobe version 7.1-installed');
+    } finally {
+      await server.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

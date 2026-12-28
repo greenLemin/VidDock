@@ -143,6 +143,7 @@ export function setupChromeMock() {
   const mockChrome = {
     runtime: {
       lastError: undefined as { message?: string } | undefined,
+      getManifest: () => ({ version: '1.1.0' }),
       getURL: (p: string) => `chrome-extension://viddock-extension/${p}`,
       connectNative: (_hostName: string) => {
         nativePortInstance = createMockPort('native-companion');
