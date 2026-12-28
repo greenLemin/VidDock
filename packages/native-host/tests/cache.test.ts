@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -33,7 +35,7 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     expect(DEFAULT_WORK_DIR_MAX_AGE_MS).toBe(24 * 3600 * 1000);
   });
 
-  it('pruneWorkDirs removes directories older than 24 hours while preserving active and recent ones', () => {
+  it('pruneWorkDirs removes directories older than 24 hours while preserving active and recent ones', async () => {
     const staleDir = path.join(workRoot, 'task_stale');
     const recentDir = path.join(workRoot, 'task_recent');
     const keptDir = path.join(workRoot, 'task_kept');
@@ -51,7 +53,7 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     fs.utimesSync(recentDir, twoHoursAgo, twoHoursAgo);
     fs.utimesSync(keptDir, fortyEightHoursAgo, fortyEightHoursAgo);
 
-    const removed = pruneWorkDirs(workRoot, new Set(['task_kept']));
+    const removed = await pruneWorkDirs(workRoot, new Set(['task_kept']));
 
     expect(removed).toBe(1);
     expect(fs.existsSync(staleDir)).toBe(false);
@@ -59,7 +61,7 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     expect(fs.existsSync(keptDir)).toBe(true);
   });
 
-  it('getWorkDirCacheInfo accurately measures total directory size and count', () => {
+  it('getWorkDirCacheInfo accurately measures total directory size and count', async () => {
     const taskDir1 = path.join(workRoot, 'task_1');
     const taskDir2 = path.join(workRoot, 'task_2');
     fs.mkdirSync(taskDir1);
@@ -69,12 +71,12 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     fs.writeFileSync(path.join(taskDir1, 'part_002.ts'), Buffer.alloc(2048));
     fs.writeFileSync(path.join(taskDir2, 'audio.aac'), Buffer.alloc(4096));
 
-    const info = getWorkDirCacheInfo(workRoot);
+    const info = await getWorkDirCacheInfo(workRoot);
     expect(info.bytes).toBe(1024 + 2048 + 4096);
     expect(info.dirCount).toBe(2);
   });
 
-  it('clearInactiveWorkDirs purges only inactive task directories and calculates freed bytes', () => {
+  it('clearInactiveWorkDirs purges only inactive task directories and calculates freed bytes', async () => {
     const activeDir = path.join(workRoot, 'active_task');
     const staleDir = path.join(workRoot, 'dead_task');
     fs.mkdirSync(activeDir);
@@ -83,7 +85,7 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     fs.writeFileSync(path.join(activeDir, 'active.ts'), Buffer.alloc(3000));
     fs.writeFileSync(path.join(staleDir, 'dead.ts'), Buffer.alloc(5000));
 
-    const result = clearInactiveWorkDirs(workRoot, new Set(['active_task']));
+    const result = await clearInactiveWorkDirs(workRoot, new Set(['active_task']));
 
     expect(result.removed).toBe(1);
     expect(result.freedBytes).toBe(5000);
@@ -91,9 +93,23 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     expect(fs.existsSync(activeDir)).toBe(true);
   });
 
-  it('TaskManager getCacheInfo and clearCache preserve in-flight jobs', () => {
+  it('TaskManager getCacheInfo and clearCache preserve in-flight jobs', async () => {
+    const sockets = new Set<Socket>();
+    const server = http.createServer((_req, _res) => {
+      // Intentionally keep the response open so job_running stays in-flight across async cache calls.
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+
     const manager = new TaskManager({
+      ffmpeg: 'ffmpeg',
+      ffprobe: 'ffprobe',
       workRoot,
+      shutdownGraceMs: 0,
       onUpdate: () => {},
     });
 
@@ -104,28 +120,34 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     fs.writeFileSync(path.join(activeFolder, 'seg.ts'), Buffer.alloc(1000));
     fs.writeFileSync(path.join(completedFolder, 'old.ts'), Buffer.alloc(2000));
 
-    // Submit a job that remains non-terminal
-    manager.submit({
-      taskId: 'job_running',
-      title: 'Active Job',
-      fileName: 'active',
-      container: 'mp4',
-      tracks: [{ type: 'direct', url: 'https://example.com/v.mp4' }],
-      subtitles: [],
-      subtitleMode: 'none',
-      headers: {},
-      options: { segmentConcurrency: 2, maxRetries: 2, retryBaseMs: 500 },
-    });
+    try {
+      // Submit a job that remains non-terminal while awaiting async cache operations
+      manager.submit({
+        taskId: 'job_running',
+        title: 'Active Job',
+        fileName: 'active',
+        container: 'mp4',
+        tracks: [{ type: 'direct', url: `http://127.0.0.1:${port}/v.mp4` }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { segmentConcurrency: 2, maxRetries: 2, retryBaseMs: 500 },
+      });
 
-    const info = manager.getCacheInfo();
-    expect(info.bytes).toBe(3000);
-    expect(info.dirCount).toBe(2);
+      const info = await manager.getCacheInfo();
+      expect(info.bytes).toBe(3000);
+      expect(info.dirCount).toBe(2);
 
-    const cleared = manager.clearCache();
-    expect(cleared.removed).toBe(1);
-    expect(cleared.freedBytes).toBe(2000);
-    expect(fs.existsSync(completedFolder)).toBe(false);
-    expect(fs.existsSync(activeFolder)).toBe(true);
+      const cleared = await manager.clearCache();
+      expect(cleared.removed).toBe(1);
+      expect(cleared.freedBytes).toBe(2000);
+      expect(fs.existsSync(completedFolder)).toBe(false);
+      expect(fs.existsSync(activeFolder)).toBe(true);
+    } finally {
+      await manager.shutdown();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('HostServer replies to cache.info and cache.clear RPC requests via stdio framing', async () => {
@@ -175,20 +197,20 @@ describe('TASK-P2-02: Work Directory Cache Management & 24h Pruning', () => {
     stdin.end();
   });
 
-  it('handles edge cases in cache directory calculation and pruning', () => {
+  it('handles edge cases in cache directory calculation and pruning', async () => {
     // Non-existent directory
     const missingRoot = path.join(tempRoot, 'missing-dir-1234');
-    expect(getWorkDirCacheInfo(missingRoot)).toEqual({ bytes: 0, dirCount: 0 });
-    expect(clearInactiveWorkDirs(missingRoot, new Set())).toEqual({ removed: 0, freedBytes: 0 });
-    expect(pruneWorkDirs(missingRoot, new Set())).toBe(0);
+    expect(await getWorkDirCacheInfo(missingRoot)).toEqual({ bytes: 0, dirCount: 0 });
+    expect(await clearInactiveWorkDirs(missingRoot, new Set())).toEqual({ removed: 0, freedBytes: 0 });
+    expect(await pruneWorkDirs(missingRoot, new Set())).toBe(0);
 
     // Loose file in workRoot
     fs.writeFileSync(path.join(workRoot, 'loose_file.tmp'), Buffer.alloc(1024));
-    const info = getWorkDirCacheInfo(workRoot);
+    const info = await getWorkDirCacheInfo(workRoot);
     expect(info.bytes).toBe(1024);
     expect(info.dirCount).toBe(0);
 
-    const clearRes = clearInactiveWorkDirs(workRoot, new Set());
+    const clearRes = await clearInactiveWorkDirs(workRoot, new Set());
     expect(clearRes.removed).toBe(1);
     expect(clearRes.freedBytes).toBe(1024);
   });

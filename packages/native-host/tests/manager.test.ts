@@ -385,6 +385,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     manager.remove('job_b');
     expect(findTask(manager, 'job_b')).toBeUndefined();
     expect(abortCalls.some((c) => c.id === 'job_b' && c.reason === 'cancel')).toBe(true);
+    await manager.shutdown();
     expect(fs.existsSync(jobBDir)).toBe(false);
   });
 
@@ -433,7 +434,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(findTask(manager, 'vod_pause')?.state).toBe('paused');
   });
 
-  it('cancel removes the work dir synchronously so an immediate retry keeps its files', async () => {
+  it('cancel serializes async work dir cleanup so an immediate retry keeps its files', async () => {
     let runs = 0;
     let firstStarted!: () => void;
     const firstRunStarted = new Promise<void>((resolve) => {
@@ -468,8 +469,6 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(fs.existsSync(path.join(dir, 'run-1'))).toBe(true);
 
     manager.cancel('cancel_retry');
-    expect(fs.existsSync(dir)).toBe(false);
-    expect(rmSpy).not.toHaveBeenCalled();
 
     manager.submit(makeRequest('cancel_retry', '/direct-ok.mp4', 'run_2'));
     const deadline = Date.now() + 3000;
@@ -479,7 +478,8 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(findTask(manager, 'cancel_retry')?.state).toBe('completed');
     expect(runs).toBe(2);
     expect(fs.existsSync(path.join(dir, 'run-2'))).toBe(true);
-    expect(rmSpy).not.toHaveBeenCalled();
+    expect(rmSpy).toHaveBeenCalled();
+    await manager.shutdown();
   });
 
   it('aborts active jobs with shutdown reason during manager.shutdown()', async () => {
