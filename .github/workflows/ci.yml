@@ -151,6 +151,14 @@ jobs:
           node-version: 22
           cache: 'npm'
 
+      - name: Install FFmpeg
+        run: choco install ffmpeg -y
+
+      - name: Verify FFmpeg
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
       - name: Install dependencies
         run: npm ci
 
@@ -163,11 +171,11 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npm run test:unit
-
       - name: Build extension & host
         run: npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
 
       - name: Build release packages
         run: npm run package
