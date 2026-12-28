@@ -189,7 +189,7 @@ describe('buildMuxArgs', () => {
     const filter = args[fcIndex + 1];
     expect(filter).toContain('overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
     expect(filter).toContain('fps=30');
-    expect(filter).toContain('scale=iw/3.5:-2');
+    expect(filter).toContain('scale=320:-2');
 
     expect(args).toContain('-map');
     expect(args).toContain('[v]');
@@ -255,7 +255,7 @@ describe('buildMuxArgs', () => {
     const fcIndex = args.indexOf('-filter_complex');
     const filter = args[fcIndex + 1];
     expect(filter).toContain('scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
-    expect(filter).toContain('scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('scale=320:-2,setsar=1[pip]');
     expect(filter).toContain('overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
@@ -504,7 +504,7 @@ describe('dual-stream live remuxing integration', () => {
     const filter = args[fcIndex + 1]!;
     // Slides (input 1) must be scaled as [main], camera (input 0) must be scaled as [pip]
     expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
-    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=320:-2,setsar=1[pip]');
     expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
@@ -559,7 +559,7 @@ describe('dual-stream live remuxing integration', () => {
     const filter = args[fcIndex + 1]!;
     // Input 1 (Secondary video / slides) must be [main], Input 0 (Primary video / camera) must be [pip]
     expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
-    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=iw/3.5:-2,setsar=1[pip]');
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=320:-2,setsar=1[pip]');
     expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
@@ -724,6 +724,180 @@ describe('dual-stream live remuxing integration', () => {
     expect(args).toContain('aac');
     expect(args).toContain('-b:a');
     expect(args).toContain('192k');
+  });
+
+  it('MS-10: selects only presenter camera audio (1:a) as Primary in PiP when both slides and camera carry audio', () => {
+    const inputs = [
+      makeMockInput({ file: 'slides_screen.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] }),
+      makeMockInput({ file: 'presenter_camera.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] }),
+    ];
+
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_ms10.mp4',
+      title: 'MS-10 PiP Audio Selection',
+      layout: 'pip',
+    });
+
+    const mappedAudio: string[] = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === '-map' && args[i + 1]!.includes(':a')) {
+        mappedAudio.push(args[i + 1]!);
+      }
+    }
+    expect(mappedAudio).toEqual(['1:a']);
+    expect(args).toContain('-metadata:s:a:0');
+    expect(args).toContain('title=Primary');
+    expect(args).not.toContain('-metadata:s:a:1');
+  });
+
+  it('prefers decoupled audio over presenter camera audio in PiP and maps only that single track', () => {
+    const inputs = [
+      makeMockInput({ file: 'slides_screen.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] }),
+      makeMockInput({ file: 'presenter_camera.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] }),
+      makeMockInput({ file: 'lecture_mic.m4a', kind: 'audio', audioCodecs: ['aac'] }),
+    ];
+
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_decoupled_audio.mp4',
+      title: 'PiP Decoupled Audio',
+      layout: 'pip',
+    });
+
+    const mappedAudio: string[] = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === '-map' && args[i + 1]!.includes(':a')) {
+        mappedAudio.push(args[i + 1]!);
+      }
+    }
+    expect(mappedAudio).toEqual(['2:a']);
+    expect(args).toContain('-metadata:s:a:0');
+    expect(args).toContain('title=Primary');
+    expect(args).not.toContain('-metadata:s:a:1');
+  });
+
+  it('MS-12: scales 1920x1080 camera inset to even width 320 relative to 1280x720 slides canvas in PiP', () => {
+    const slidesInput: MuxInput = {
+      file: 'slides_720p.mp4',
+      kind: 'muxed',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [
+          { index: 0, codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 },
+          { index: 1, codec_type: 'audio', codec_name: 'aac' },
+        ],
+      },
+    };
+    const cameraInput: MuxInput = {
+      file: 'camera_1080p.mp4',
+      kind: 'muxed',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [
+          { index: 0, codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 },
+          { index: 1, codec_type: 'audio', codec_name: 'aac' },
+        ],
+      },
+    };
+
+    const inputs = [slidesInput, cameraInput];
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_ms12.mp4',
+      title: 'MS-12 PiP Inset Scaling',
+      layout: 'pip',
+    });
+
+    const filter = args[args.indexOf('-filter_complex') + 1]!;
+    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=320:-2,setsar=1[pip]');
+    expect(filter).toContain('[0:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main]');
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
+  });
+
+  it('falls back to even expression scale=trunc(iw/4/2)*2:-2 when main canvas width is missing in PiP', () => {
+    const slidesInput: MuxInput = {
+      file: 'slides_unknown_dim.mp4',
+      kind: 'video',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [{ index: 0, codec_type: 'video', codec_name: 'h264' }],
+      },
+    };
+    const cameraInput: MuxInput = {
+      file: 'camera_1080p.mp4',
+      kind: 'muxed',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [
+          { index: 0, codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 },
+          { index: 1, codec_type: 'audio', codec_name: 'aac' },
+        ],
+      },
+    };
+
+    const inputs = [slidesInput, cameraInput];
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_missing_width.mp4',
+      title: 'PiP Missing Width Fallback',
+      layout: 'pip',
+    });
+
+    const filter = args[args.indexOf('-filter_complex') + 1]!;
+    expect(filter).toContain('[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=trunc(iw/4/2)*2:-2,setsar=1[pip]');
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
+  });
+
+  it('caps inset height with even dimensions when overlaying a portrait camera on a landscape slide canvas in PiP', () => {
+    const slidesInput: MuxInput = {
+      file: 'slides_720p.mp4',
+      kind: 'video',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 }],
+      },
+    };
+    const portraitCameraInput: MuxInput = {
+      file: 'camera_portrait.mp4',
+      kind: 'muxed',
+      probe: {
+        format: { duration: '60.0' },
+        streams: [
+          { index: 0, codec_type: 'video', codec_name: 'h264', width: 1080, height: 1920 },
+          { index: 1, codec_type: 'audio', codec_name: 'aac' },
+        ],
+      },
+    };
+
+    const inputs = [slidesInput, portraitCameraInput];
+    const choice = chooseContainer('auto', inputs, 'pip');
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'pip_portrait_cam.mp4',
+      title: 'PiP Portrait Camera Cap',
+      layout: 'pip',
+    });
+
+    const filter = args[args.indexOf('-filter_complex') + 1]!;
+    expect(filter).toContain(
+      '[1:v:0]setpts=PTS-STARTPTS,fps=30,scale=320:180:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[pip]',
+    );
+    expect(filter).toContain('[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]');
   });
 
   it('TASK-P2-01: empirically normalizes dual-stream feeds with delayed camera/audio start (<0.1s offset)', async () => {
