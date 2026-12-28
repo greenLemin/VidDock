@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Shared zero-dependency helper for VidDock companion installers.
  *
