@@ -188,6 +188,37 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(statesSeen).toContain('completed');
   });
 
+  it('removes workDir before emitting completed state even when async fs.promises.rm is slow', async () => {
+    const origRm = fs.promises.rm.bind(fs.promises);
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (...args) => {
+      await new Promise((r) => setTimeout(r, 40));
+      return origRm(...args);
+    });
+
+    const workDirPath = path.join(workRoot, 'slow_rm_1');
+    let workDirExistsAtCompleted: boolean | undefined;
+    const manager = new TaskManager({
+      workRoot,
+      ffmpeg: '',
+      ffprobe: '',
+      onUpdate: (info) => {
+        if (info.id === 'slow_rm_1' && info.state === 'completed') {
+          workDirExistsAtCompleted = fs.existsSync(workDirPath);
+        }
+      },
+    });
+
+    manager.submit(makeRequest('slow_rm_1', '/direct-ok.mp4'));
+    const deadline = Date.now() + 4000;
+    while (manager.get('slow_rm_1')?.state !== 'completed' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(manager.get('slow_rm_1')?.state).toBe('completed');
+    expect(workDirExistsAtCompleted).toBe(false);
+    expect(fs.existsSync(workDirPath)).toBe(false);
+  });
+
   it('echoes the request runId on every task update', async () => {
     const updates: TaskInfo[] = [];
     const manager = new TaskManager({
