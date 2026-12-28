@@ -137,6 +137,66 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
+export interface ManualUrlInvalidEntry {
+  raw: string;
+  error: string;
+}
+
+export interface ManualUrlParseResult {
+  validUrls: string[];
+  invalidEntries: ManualUrlInvalidEntry[];
+}
+
+/**
+ * Split single- or multi-line manual URL input, enforcing http:/https: schemes and
+ * rejecting malformed URLs or unsafe schemes (javascript:, file:, blob:, data:, ...).
+ */
+export function parseManualUrls(raw: string): ManualUrlParseResult {
+  const validUrls: string[] = [];
+  const invalidEntries: ManualUrlInvalidEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(line);
+    } catch {
+      invalidEntries.push({
+        raw: line,
+        error: `Invalid URL "${line}". Enter a full http:// or https:// URL.`,
+      });
+      continue;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      invalidEntries.push({
+        raw: line,
+        error: `Unsupported URL scheme "${parsed.protocol}". Only http:// and https:// URLs are supported.`,
+      });
+      continue;
+    }
+
+    if (!parsed.hostname) {
+      invalidEntries.push({
+        raw: line,
+        error: `Invalid URL "${line}". Hostname is missing.`,
+      });
+      continue;
+    }
+
+    const normalized = parsed.toString();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      validUrls.push(normalized);
+    }
+  }
+
+  return { validUrls, invalidEntries };
+}
+
 export function parseUrl(value: string, base?: string): URL | undefined {
   try {
     return new URL(value, base);

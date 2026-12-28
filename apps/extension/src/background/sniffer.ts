@@ -145,7 +145,7 @@ export function parseContentRangeTotal(header: string | null | undefined): numbe
   return Number.isFinite(total) && total > 0 ? total : undefined;
 }
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
   timeoutMs = MANIFEST_FETCH_TIMEOUT_MS,

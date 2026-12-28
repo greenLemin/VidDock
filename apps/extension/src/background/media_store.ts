@@ -256,7 +256,14 @@ export class TabMediaStore {
     const key = dedupeKey(item.url);
 
     // Ensure deterministic, selector-safe, tab-scoped ID derived from dedupeKey.
-    const prefix = item.source === 'dom' ? 'dom' : item.source === 'mediasite' ? 'ms' : 'media';
+    const prefix =
+      item.source === 'dom'
+        ? 'dom'
+        : item.source === 'mediasite'
+          ? 'ms'
+          : item.source === 'manual'
+            ? 'manual'
+            : 'media';
     if (!isSafeMediaId(item.id) || item.id.includes('undefined') || /^(media|dom)_\d+_/.test(item.id)) {
       item.id = tabScopedMediaId(prefix, tabId, key);
     }
@@ -345,6 +352,9 @@ export class TabMediaStore {
     if (incoming.kind !== 'direct' && existing.kind === 'direct') {
       existing.kind = incoming.kind;
     }
+    if (incoming.source === 'manual' && existing.source !== 'mediasite') {
+      existing.source = 'manual';
+    }
     if (incoming.isLive) existing.isLive = true;
     existing.hasVideo = existing.hasVideo || incoming.hasVideo;
     existing.hasAudio = existing.hasAudio || incoming.hasAudio;
@@ -398,7 +408,14 @@ export class TabMediaStore {
   }
 
   private migrateLegacyId(item: StoredMediaItem): boolean {
-    const prefix = item.source === 'dom' ? 'dom' : item.source === 'mediasite' ? 'ms' : 'media';
+    const prefix =
+      item.source === 'dom'
+        ? 'dom'
+        : item.source === 'mediasite'
+          ? 'ms'
+          : item.source === 'manual'
+            ? 'manual'
+            : 'media';
     const key = dedupeKey(item.url);
     if (!isSafeMediaId(item.id)) {
       item.id = tabScopedMediaId(prefix, item.tabId, key);

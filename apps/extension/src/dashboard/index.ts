@@ -1,5 +1,5 @@
-import type { BgResponse, DownloadTask, NativeStatus, PopupState } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import type { BgResponse, DownloadTask, ManualUrlResult, NativeStatus, PopupState } from '@viddock/shared';
+import { isActive, parseManualUrls } from '@viddock/shared';
 import {
   computeReconnectDelay,
   formatBytes,
@@ -273,6 +273,7 @@ export class DashboardController {
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private manualUrlSubmitting = false;
   private nativeStatus: NativeStatus | null = null;
   private lastCompanionAnnouncement = '';
 
@@ -443,6 +444,134 @@ export class DashboardController {
     document.getElementById('btn-dashboard-retry')?.addEventListener('click', () => {
       void this.retryLoad();
     });
+
+    // Inline URL Paste Bar
+    const urlForm = document.getElementById('dashboard-url-form');
+    const urlInput = document.getElementById('dashboard-url-input') as HTMLTextAreaElement | null;
+    urlForm?.addEventListener('submit', (e: Event) => {
+      e.preventDefault?.();
+      void this.submitManualUrls();
+    });
+    urlInput?.addEventListener('keydown', (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Enter' && !ke.shiftKey) {
+        ke.preventDefault?.();
+        void this.submitManualUrls();
+      }
+    });
+
+    // Global Cmd+V / Ctrl+V paste shortcut when focus is not inside an editable field
+    document.addEventListener('paste', (e: Event) => {
+      const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      const targetEl = e.target as HTMLElement | null;
+      const isEditable = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        const tag = el.tagName?.toLowerCase();
+        return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+      };
+      if (isEditable(activeEl) || isEditable(targetEl)) return;
+
+      const ce = e as ClipboardEvent;
+      const pasted = ce.clipboardData?.getData?.('text/plain')?.trim() ?? '';
+      if (!pasted) return;
+      ce.preventDefault?.();
+      if (urlInput) {
+        urlInput.value = pasted;
+      }
+      void this.submitManualUrls(pasted);
+    });
+  }
+
+  private setManualUrlFeedback(message: string | null, tone: 'success' | 'error' = 'success'): void {
+    const feedback = document.getElementById('dashboard-url-feedback');
+    if (!feedback) return;
+    if (!message) {
+      feedback.textContent = '';
+      feedback.className = 'url-paste-feedback hidden';
+      feedback.setAttribute('role', 'status');
+      return;
+    }
+    feedback.textContent = message;
+    feedback.className = `url-paste-feedback ${tone === 'error' ? 'url-paste-feedback-error' : 'url-paste-feedback-success'}`;
+    feedback.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  }
+
+  private setManualUrlBusy(busy: boolean): void {
+    this.manualUrlSubmitting = busy;
+    const submitBtn = document.getElementById('btn-dashboard-url-queue') as HTMLButtonElement | null;
+    const input = document.getElementById('dashboard-url-input') as HTMLTextAreaElement | null;
+    if (submitBtn) {
+      submitBtn.disabled = busy;
+      submitBtn.textContent = busy ? 'Queueing…' : 'Queue';
+      submitBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
+    if (input) {
+      input.disabled = busy;
+    }
+  }
+
+  async submitManualUrls(rawOverride?: string): Promise<void> {
+    if (this.manualUrlSubmitting) return;
+    const input = document.getElementById('dashboard-url-input') as HTMLTextAreaElement | null;
+    const raw = (rawOverride ?? input?.value ?? '').trim();
+
+    if (!raw) {
+      this.setManualUrlFeedback('Paste one or more http:// or https:// stream URLs to queue.', 'error');
+      return;
+    }
+
+    const parsed = parseManualUrls(raw);
+    if (parsed.validUrls.length === 0) {
+      const firstErr = parsed.invalidEntries[0]?.error || 'Enter a valid http:// or https:// URL.';
+      this.setManualUrlFeedback(firstErr, 'error');
+      return;
+    }
+
+    this.setManualUrlBusy(true);
+    this.setManualUrlFeedback(null);
+
+    try {
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<{ results: ManualUrlResult[] }>>({
+        type: 'queueManualUrls',
+        urls: parsed.validUrls,
+      });
+
+      if (!res || !res.ok) {
+        this.setManualUrlFeedback(res && !res.ok ? res.error : 'Could not queue pasted URLs.', 'error');
+        return;
+      }
+
+      const results = res.data?.results ?? [];
+      const queuedCount = results.filter((r) => r.ok).length;
+      const failedResults = results.filter((r) => !r.ok);
+      const allErrors = [
+        ...parsed.invalidEntries.map((entry) => entry.error),
+        ...failedResults.map((entry) => entry.error || `Failed to queue ${entry.url}`),
+      ];
+
+      if (queuedCount > 0) {
+        void this.refreshTasks();
+      }
+
+      if (allErrors.length === 0) {
+        if (input) input.value = '';
+        this.setManualUrlFeedback(`Queued ${queuedCount} download${queuedCount === 1 ? '' : 's'}.`, 'success');
+      } else if (queuedCount > 0) {
+        if (input) {
+          input.value = [...parsed.invalidEntries.map((e) => e.raw), ...failedResults.map((r) => r.url)].join('\n');
+        }
+        this.setManualUrlFeedback(
+          `Queued ${queuedCount} download${queuedCount === 1 ? '' : 's'}. ${allErrors.length} failed: ${allErrors[0]}`,
+          'error',
+        );
+      } else {
+        this.setManualUrlFeedback(allErrors[0] || 'Could not queue pasted URLs.', 'error');
+      }
+    } catch (err: unknown) {
+      this.setManualUrlFeedback(describeUiError(err), 'error');
+    } finally {
+      this.setManualUrlBusy(false);
+    }
   }
 
   private connectStreamingPort(): void {

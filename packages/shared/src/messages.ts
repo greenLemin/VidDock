@@ -27,6 +27,14 @@ export interface StartDownloadParams {
   liveDurationSeconds?: number;
 }
 
+export interface ManualUrlResult {
+  url: string;
+  ok: boolean;
+  item?: MediaItem;
+  taskId?: string;
+  error?: string;
+}
+
 /** Terminal task states that history-clear requests may target individually. */
 export type ClearableTaskScope = 'completed' | 'failed' | 'cancelled';
 
@@ -34,6 +42,8 @@ export type BgRequest =
   | { type: 'getState'; tabId?: number }
   | { type: 'refresh'; tabId: number }
   | { type: 'startDownload'; params: StartDownloadParams }
+  | { type: 'resolveManualUrl'; url: string; tabId?: number }
+  | { type: 'queueManualUrls'; urls: string[]; tabId?: number }
   | {
       type: 'taskAction';
       taskId: string;

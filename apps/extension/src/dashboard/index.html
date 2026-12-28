@@ -85,6 +85,31 @@
 
       <!-- Controls Toolbar -->
       <div class="dashboard-toolbar">
+        <!-- Inline URL Paste Bar -->
+        <form id="dashboard-url-form" class="dashboard-url-bar" novalidate>
+          <div class="dashboard-url-row">
+            <textarea
+              id="dashboard-url-input"
+              class="glass-input dashboard-url-input"
+              rows="1"
+              placeholder="Paste one or more stream URLs (.m3u8, .mpd, .mp4) — one per line…"
+              aria-label="Paste one or more stream URLs to queue"
+              aria-describedby="dashboard-url-feedback"
+              spellcheck="false"
+              autocomplete="off"
+            ></textarea>
+            <button
+              id="btn-dashboard-url-queue"
+              type="submit"
+              class="btn-primary btn-sm dashboard-url-btn"
+              aria-label="Queue pasted stream URLs"
+            >
+              Queue
+            </button>
+          </div>
+          <div id="dashboard-url-feedback" class="url-paste-feedback hidden" role="status" aria-live="polite"></div>
+        </form>
+
         <!-- Filter Segmented Tabs -->
         <div id="filter-tabs" class="segmented-control" role="tablist" aria-label="Filter downloads by status">
           <button
