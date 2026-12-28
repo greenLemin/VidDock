@@ -126,28 +126,28 @@ export function parseContentRange(value: string | null | undefined): ContentRang
   };
 }
 
-function readMeta(file: string): FileMeta | undefined {
+async function readMeta(file: string): Promise<FileMeta | undefined> {
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as FileMeta;
+    const parsed = JSON.parse(await fs.promises.readFile(file, 'utf8')) as FileMeta;
     return parsed && typeof parsed === 'object' ? parsed : undefined;
   } catch {
     return undefined;
   }
 }
 
-function writeMeta(file: string, meta: FileMeta): void {
+async function writeMeta(file: string, meta: FileMeta): Promise<void> {
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(meta), { mode: 0o600 });
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(file, JSON.stringify(meta), { mode: 0o600 });
   } catch {
     /* best-effort integrity sidecar; cache entries without one are re-downloaded */
   }
 }
 
-function removeFiles(...files: string[]): void {
+async function removeFiles(...files: string[]): Promise<void> {
   for (const file of files) {
     try {
-      fs.rmSync(file, { force: true });
+      await fs.promises.rm(file, { force: true });
     } catch {
       /* ignore */
     }
@@ -158,35 +158,38 @@ function removeFiles(...files: string[]): void {
  * Return the size of a completed cached download only when its sidecar proves the file is intact
  * for this URL. Anything unverifiable is removed so callers re-download instead of trusting it.
  */
-export function verifiedDownloadedSize(dest: string, url: string): number | undefined {
-  if (!fs.existsSync(dest)) return undefined;
+export async function verifiedDownloadedSize(dest: string, url: string): Promise<number | undefined> {
   let size: number;
   try {
-    size = fs.statSync(dest).size;
+    size = (await fs.promises.stat(dest)).size;
   } catch {
     return undefined;
   }
-  const meta = readMeta(`${dest}.meta`);
+  const meta = await readMeta(`${dest}.meta`);
   if (size <= 0 || !meta || meta.size !== size || meta.url !== url) {
-    removeFiles(dest, `${dest}.meta`);
+    await removeFiles(dest, `${dest}.meta`);
     return undefined;
   }
   return size;
 }
 
-function resumablePart(part: string, metaFile: string, url: string): { offset: number; meta?: FileMeta } {
-  if (!fs.existsSync(part)) {
-    removeFiles(metaFile);
-    return { offset: 0 };
-  }
+async function resumablePart(
+  part: string,
+  metaFile: string,
+  url: string,
+): Promise<{ offset: number; meta?: FileMeta }> {
   let size: number;
   try {
-    size = fs.statSync(part).size;
-  } catch {
-    removeFiles(part, metaFile);
+    size = (await fs.promises.stat(part)).size;
+  } catch (e) {
+    if ((e as { code?: string }).code === 'ENOENT') {
+      await removeFiles(metaFile);
+    } else {
+      await removeFiles(part, metaFile);
+    }
     return { offset: 0 };
   }
-  const meta = readMeta(metaFile);
+  const meta = await readMeta(metaFile);
   const valid =
     size > 0 &&
     !!meta &&
@@ -195,7 +198,7 @@ function resumablePart(part: string, metaFile: string, url: string): { offset: n
     (meta.totalBytes === undefined || (Number.isFinite(meta.totalBytes) && size <= meta.totalBytes)) &&
     (meta.sizeAtStart === undefined || size >= meta.sizeAtStart);
   if (!valid) {
-    removeFiles(part, metaFile);
+    await removeFiles(part, metaFile);
     return { offset: 0 };
   }
   return { offset: size, meta };
@@ -508,7 +511,7 @@ export class HttpClient {
       transform?: (b: Buffer) => Buffer;
     } = {},
   ): Promise<number> {
-    const cached = verifiedDownloadedSize(dest, target.url);
+    const cached = await verifiedDownloadedSize(dest, target.url);
     if (cached !== undefined) return cached;
 
     const part = `${dest}.part`;
@@ -528,13 +531,13 @@ export class HttpClient {
         let offset = 0;
         let resumeMeta: FileMeta | undefined;
         if (opts.resume && !target.range && !opts.transform) {
-          const resumed = resumablePart(part, partMeta, target.url);
+          const resumed = await resumablePart(part, partMeta, target.url);
           offset = resumed.offset;
           resumeMeta = resumed.meta;
         } else {
-          removeFiles(part, partMeta);
+          await removeFiles(part, partMeta);
         }
-        if (fs.existsSync(dest)) removeFiles(dest, destMeta);
+        await removeFiles(dest, destMeta);
 
         const ctx = this.downloadContext(signal);
         try {
@@ -544,7 +547,7 @@ export class HttpClient {
             await res.body?.cancel();
             if (res.status === 416 && offset > 0) {
               // Range not satisfiable: the partial file is stale or already complete.
-              removeFiles(part, partMeta);
+              await removeFiles(part, partMeta);
               if (restart < 2) continue;
               throw new HttpError('Resume rejected; restarting', 416, 'HTTP_416', true, 0);
             }
@@ -582,12 +585,12 @@ export class HttpClient {
             if (res.status === 206) {
               if (!contentRange) {
                 await res.body?.cancel();
-                removeFiles(part, partMeta);
+                await removeFiles(part, partMeta);
                 throw new HttpError('Resume response has no Content-Range', res.status, 'BAD_RANGE', false);
               }
               if (contentRange.start !== offset) {
                 await res.body?.cancel();
-                removeFiles(part, partMeta);
+                await removeFiles(part, partMeta);
                 throw new HttpError(
                   `Resume range mismatch (server returned ${contentRange.start}, expected ${offset})`,
                   res.status,
@@ -605,7 +608,7 @@ export class HttpClient {
                 resumeMeta.lastModified !== responseLastModified;
               if (changedTotal || changedEtag || changedLastModified) {
                 await res.body?.cancel();
-                removeFiles(part, partMeta);
+                await removeFiles(part, partMeta);
                 if (restart < 2) continue;
                 throw new HttpError(
                   'Remote content changed while resuming; restarting',
@@ -619,10 +622,10 @@ export class HttpClient {
             } else if (res.status === 200) {
               offset = 0; // server ignored Range (or If-Range failed): rewrite from scratch
               resumeMeta = undefined;
-              removeFiles(partMeta);
+              await removeFiles(partMeta);
             } else {
               await res.body?.cancel();
-              removeFiles(part, partMeta);
+              await removeFiles(part, partMeta);
               throw new HttpError(`Unexpected resume status ${res.status}`, res.status, 'BAD_RANGE', true, 0);
             }
           } else if (res.status === 206) {
@@ -660,11 +663,11 @@ export class HttpClient {
           if (!res.body) throw new HttpError('Empty response body', res.status, 'EMPTY', true);
           if (append && expected !== undefined && offset > expected) {
             await res.body.cancel();
-            removeFiles(part, partMeta);
+            await removeFiles(part, partMeta);
             throw new HttpError('Resume offset exceeds the resource size', res.status, 'TRUNCATED', true, 0);
           }
 
-          writeMeta(partMeta, {
+          await writeMeta(partMeta, {
             url: target.url,
             transform: opts.transform !== undefined,
             sizeAtStart: offset,
@@ -688,23 +691,23 @@ export class HttpClient {
             await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal: ctx.signal });
           } catch (e) {
             const failure = this.transferFailure(e, ctx);
-            if (failure instanceof HttpError && failure.code === 'DISK_FULL') removeFiles(part, partMeta);
+            if (failure instanceof HttpError && failure.code === 'DISK_FULL') await removeFiles(part, partMeta);
             throw failure;
           }
 
-          const size = fs.statSync(part).size;
+          const size = (await fs.promises.stat(part)).size;
           if (expected !== undefined && size !== expected) {
-            if (!append) removeFiles(part, partMeta);
+            if (!append) await removeFiles(part, partMeta);
             throw new HttpError(`Incomplete response (${size}/${expected} bytes)`, undefined, 'TRUNCATED', true);
           }
           if (opts.transform) {
             const transformed = opts.transform(await fs.promises.readFile(part));
             await fs.promises.writeFile(part, transformed);
           }
-          removeFiles(partMeta);
-          fs.renameSync(part, dest);
-          const finalSize = fs.statSync(dest).size;
-          writeMeta(destMeta, {
+          await removeFiles(partMeta);
+          await fs.promises.rename(part, dest);
+          const finalSize = (await fs.promises.stat(dest)).size;
+          await writeMeta(destMeta, {
             size: finalSize,
             url: target.url,
             etag: responseEtag,
