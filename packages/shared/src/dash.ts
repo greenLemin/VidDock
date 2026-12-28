@@ -82,6 +82,15 @@ function parseTimescale(raw: unknown, context: string): number {
   return value;
 }
 
+function parsePresentationTimeOffset(raw: unknown, context: string): number {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    rejectManifest(`${context} @presentationTimeOffset must be a non-negative finite number (got ${String(raw)})`);
+  }
+  return value;
+}
+
 function pushSegment(
   out: DashRepresentation,
   budget: DashBudget,
@@ -233,11 +242,17 @@ function buildRepresentation(
     const startNumber = Number(tpl['@_startNumber'] ?? 1);
     const timeline = tpl.SegmentTimeline;
     if (timeline) {
+      const presentationTimeOffset = parsePresentationTimeOffset(
+        tpl['@_presentationTimeOffset'],
+        `Representation ${id} SegmentTemplate`,
+      );
       let time = 0;
       let number = startNumber;
       let firstSegmentSec: number | undefined;
       let timelineDurationSec = 0;
-      for (const s of arr(timeline.S)) {
+      const sElements = arr(timeline.S);
+      for (let i = 0; i < sElements.length; i++) {
+        const s = sElements[i];
         if (s['@_t'] !== undefined) {
           time = Number(s['@_t']);
           if (!Number.isFinite(time)) {
@@ -261,10 +276,25 @@ function buildRepresentation(
         }
         let count: number;
         if (rawRepeat < 0) {
-          if (!Number.isFinite(periodDuration) || periodDuration <= 0) {
-            rejectManifest(`Representation ${id} SegmentTimeline @r<0 requires a determinable period duration`);
+          const nextS = sElements[i + 1];
+          if (nextS !== undefined) {
+            const rawNextT = nextS['@_t'];
+            if (rawNextT === undefined || rawNextT === null || rawNextT === '') {
+              rejectManifest(`Representation ${id} SegmentTimeline non-final @r<0 requires next S @t`);
+            }
+            const nextT = Number(rawNextT);
+            if (!Number.isFinite(nextT)) {
+              rejectManifest(
+                `Representation ${id} SegmentTimeline @t must be a finite number (got ${String(rawNextT)})`,
+              );
+            }
+            count = Math.ceil((nextT - time) / d);
+          } else {
+            if (!Number.isFinite(periodDuration) || periodDuration <= 0) {
+              rejectManifest(`Representation ${id} SegmentTimeline @r<0 requires a determinable period duration`);
+            }
+            count = Math.ceil((presentationTimeOffset + periodDuration * timescale - time) / d);
           }
-          count = Math.ceil((periodDuration * timescale - time) / d);
           if (!Number.isFinite(count)) {
             rejectManifest(`Representation ${id} SegmentTimeline expands to a non-finite segment count`);
           }
