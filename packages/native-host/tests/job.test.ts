@@ -366,7 +366,7 @@ seg_init_0.ts
     }
   });
 
-  it('DownloadJob rejects missing segment exceeding tolerance rate (2/5 = 40% > 2%)', async () => {
+  it.skipIf(!ffmpegBin)('DownloadJob rejects missing segment exceeding tolerance rate (2/5 = 40% > 2%)', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-fail-'));
     process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
 
@@ -408,7 +408,7 @@ seg_init_0.ts
     }
   });
 
-  it('DownloadJob fails immediately when initialization segment is missing (HTTP 404)', async () => {
+  it.skipIf(!ffmpegBin)('DownloadJob fails immediately when initialization segment is missing (HTTP 404)', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-init-'));
     process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
 
