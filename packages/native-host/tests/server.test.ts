@@ -117,6 +117,8 @@ describe('packages/native-host: server.ts & framing.ts', () => {
 
     expect(isInside(path.join(os.homedir(), 'Downloads'), os.homedir())).toBe(true);
     expect(isInside('C:\\Windows\\System32', os.homedir())).toBe(false);
+    expect(isInside(process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc', os.homedir())).toBe(false);
+    expect(isInside('relative/path', os.homedir())).toBe(false);
 
     // Relative path check
     expect(() => resolveOutputDir('relative/path')).toThrow('Output directory must be an absolute path');
