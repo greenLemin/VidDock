@@ -109,6 +109,58 @@ export function chooseContainer(
   }
 }
 
+const MIN_TARGET_FPS = 24;
+const MAX_TARGET_FPS = 60;
+const DEFAULT_TARGET_FPS = 30;
+/** Allow full 33-bit 90kHz MPEG-TS PTS range (~95,443s) while rejecting corrupted timestamps. */
+const MAX_VALID_START_SEC = 100_000;
+/** Cap relative stream offset so abnormal container timestamps never introduce multi-hour shifts. */
+const MAX_RELATIVE_OFFSET_SEC = 3600;
+
+function parseStartTime(streamStart?: string, formatStart?: string): number | undefined {
+  for (const raw of [streamStart, formatStart]) {
+    if (raw === undefined || raw === '' || raw === 'N/A') continue;
+    const val = Number(raw);
+    if (!Number.isFinite(val)) continue;
+    // Small negative start_time (e.g. AAC priming delay) clamps cleanly to 0;
+    // large negative or absurdly huge timestamps are treated as corrupted.
+    if (val < -1 || val > MAX_VALID_START_SEC) continue;
+    return Math.max(0, val);
+  }
+  return undefined;
+}
+
+function parseFrameRate(raw?: string): number | undefined {
+  if (!raw || raw === 'N/A') return undefined;
+  let rate: number;
+  if (raw.includes('/')) {
+    const parts = raw.split('/');
+    if (parts.length !== 2) return undefined;
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num <= 0 || den <= 0) return undefined;
+    rate = num / den;
+  } else {
+    rate = Number(raw);
+  }
+  if (!Number.isFinite(rate) || rate < 0.5 || rate > 240) return undefined;
+  return rate;
+}
+
+function resolveTargetFps(streams: { frameRate?: number }[]): number {
+  const rates = streams.map((s) => s.frameRate).filter((r): r is number => r !== undefined);
+  if (rates.length === 0) return DEFAULT_TARGET_FPS;
+  const maxRate = Math.max(...rates);
+  return Math.min(MAX_TARGET_FPS, Math.max(MIN_TARGET_FPS, Math.round(maxRate)));
+}
+
+function computeRelativeOffset(streamStart: number | undefined, originStart: number): number {
+  if (streamStart === undefined) return 0;
+  const delta = streamStart - originStart;
+  if (!Number.isFinite(delta) || delta < 0.001 || delta > MAX_RELATIVE_OFFSET_SEC) return 0;
+  return Number(delta.toFixed(3));
+}
+
 function safeLang(l: string | undefined): string | undefined {
   const s = (l ?? '')
     .toLowerCase()
@@ -138,12 +190,15 @@ export function buildMuxArgs(opts: {
     codecName?: string;
     width?: number;
     height?: number;
+    startTime?: number;
+    frameRate?: number;
   }
   const videoStreams: StreamRef[] = [];
   const audioStreams: StreamRef[] = [];
   inputs.forEach((input, inputIndex) => {
     let videoStreamIndex = 0;
     let audioStreamIndex = 0;
+    const formatStart = input.probe.format?.start_time;
     input.probe.streams.forEach((s) => {
       if (s.codec_type === 'video' && !(s as { disposition?: { attached_pic?: number } }).disposition?.attached_pic) {
         videoStreams.push({
@@ -153,6 +208,8 @@ export function buildMuxArgs(opts: {
           codecName: s.codec_name,
           width: s.width,
           height: s.height,
+          startTime: parseStartTime(s.start_time, formatStart),
+          frameRate: parseFrameRate(s.avg_frame_rate) ?? parseFrameRate(s.r_frame_rate),
         });
       } else if (s.codec_type === 'audio') {
         audioStreams.push({
@@ -160,6 +217,7 @@ export function buildMuxArgs(opts: {
           streamIndex: s.index,
           audioIndex: audioStreamIndex++,
           codecName: s.codec_name,
+          startTime: parseStartTime(s.start_time, formatStart),
         });
       }
     });
@@ -196,34 +254,7 @@ export function buildMuxArgs(opts: {
       v1 = sorted[0]!;
     }
 
-    const v0Ref = `${v0.inputIndex}:v:${v0.videoIndex}`;
-    const v1Ref = `${v1.inputIndex}:v:${v1.videoIndex}`;
-    if (layout === 'side-by-side') {
-      const filter =
-        `[${v0Ref}]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left];` +
-        `[${v1Ref}]setpts=PTS-STARTPTS,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right];` +
-        `[left][right]hstack=inputs=2[v]`;
-      args.push('-filter_complex', filter);
-    } else {
-      let pipScale = 'scale=trunc(iw/4/2)*2:-2';
-      if (v0.width && v0.width > 0) {
-        const mainWidth = Math.floor(v0.width / 2) * 2;
-        const insetWidth = Math.max(2, Math.floor((mainWidth * 0.25) / 2) * 2);
-        if (v0.height && v0.height > 0 && v1.width && v1.height && v0.width > v0.height && v1.height > v1.width) {
-          const mainHeight = Math.floor(v0.height / 2) * 2;
-          const maxInsetHeight = Math.max(2, Math.floor((mainHeight * 0.25) / 2) * 2);
-          pipScale = `scale=${insetWidth}:${maxInsetHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2`;
-        } else {
-          pipScale = `scale=${insetWidth}:-2`;
-        }
-      }
-      const filter =
-        `[${v1Ref}]setpts=PTS-STARTPTS,${pipScale},setsar=1[pip];` +
-        `[${v0Ref}]setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main];` +
-        `[main][pip]overlay=W-w-24:H-h-24[v]`;
-      args.push('-filter_complex', filter);
-    }
-    args.push('-map', '[v]');
+    const orderedAudio: StreamRef[] = [];
     if (audioStreams.length > 0) {
       const presenterInputIndex = layout === 'pip' ? v1.inputIndex : v0.inputIndex;
       let primaryAudioIndex = audioStreams.findIndex((a) => {
@@ -239,8 +270,52 @@ export function buildMuxArgs(opts: {
       }
       const primaryAudio = audioStreams[primaryAudioIndex]!;
       const secondaryAudio = layout === 'pip' ? [] : audioStreams.filter((_, idx) => idx !== primaryAudioIndex);
-      const orderedAudio = [primaryAudio, ...secondaryAudio];
+      orderedAudio.push(primaryAudio, ...secondaryAudio);
+    }
 
+    const validStarts = [v0, v1, ...orderedAudio].map((s) => s.startTime).filter((t): t is number => t !== undefined);
+    const originStart = validStarts.length > 0 ? Math.min(...validStarts) : 0;
+
+    const v0Delta = computeRelativeOffset(v0.startTime, originStart);
+    const v1Delta = computeRelativeOffset(v1.startTime, originStart);
+    const v0Setpts = v0Delta > 0 ? `setpts=PTS-STARTPTS+${v0Delta}/TB` : 'setpts=PTS-STARTPTS';
+    const v1Setpts = v1Delta > 0 ? `setpts=PTS-STARTPTS+${v1Delta}/TB` : 'setpts=PTS-STARTPTS';
+    const targetFps = resolveTargetFps([v0, v1]);
+    // Pad leading [0, delta) frames on delayed inputs so hstack/overlay framesync
+    // emits from t=0 instead of holding/dropping the earlier stream until t=delta.
+    const v0Fps = v0Delta > 0 ? `fps=${targetFps}:start_time=0` : `fps=${targetFps}`;
+    const v1Fps = v1Delta > 0 ? `fps=${targetFps}:start_time=0` : `fps=${targetFps}`;
+
+    const v0Ref = `${v0.inputIndex}:v:${v0.videoIndex}`;
+    const v1Ref = `${v1.inputIndex}:v:${v1.videoIndex}`;
+    if (layout === 'side-by-side') {
+      const filter =
+        `[${v0Ref}]${v0Setpts},${v0Fps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[left];` +
+        `[${v1Ref}]${v1Setpts},${v1Fps},scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[right];` +
+        `[left][right]hstack=inputs=2:shortest=0[v]`;
+      args.push('-filter_complex', filter);
+    } else {
+      let pipScale = 'scale=trunc(iw/4/2)*2:-2';
+      if (v0.width && v0.width > 0) {
+        const mainWidth = Math.floor(v0.width / 2) * 2;
+        const insetWidth = Math.max(2, Math.floor((mainWidth * 0.25) / 2) * 2);
+        if (v0.height && v0.height > 0 && v1.width && v1.height && v0.width > v0.height && v1.height > v1.width) {
+          const mainHeight = Math.floor(v0.height / 2) * 2;
+          const maxInsetHeight = Math.max(2, Math.floor((mainHeight * 0.25) / 2) * 2);
+          pipScale = `scale=${insetWidth}:${maxInsetHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2`;
+        } else {
+          pipScale = `scale=${insetWidth}:-2`;
+        }
+      }
+      const filter =
+        `[${v1Ref}]${v1Setpts},${v1Fps},${pipScale},setsar=1[pip];` +
+        `[${v0Ref}]${v0Setpts},${v0Fps},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[main];` +
+        `[main][pip]overlay=W-w-24:H-h-24:shortest=0:eof_action=repeat[v]`;
+      args.push('-filter_complex', filter);
+    }
+    args.push('-map', '[v]');
+    if (orderedAudio.length > 0) {
+      const audioFilters: string[] = [];
       orderedAudio.forEach((a, k) => {
         const inputAudioCount = audioStreams.filter((x) => x.inputIndex === a.inputIndex).length;
         const ref = inputAudioCount > 1 ? `${a.inputIndex}:a:${a.audioIndex ?? 0}` : `${a.inputIndex}:a`;
@@ -249,9 +324,24 @@ export function buildMuxArgs(opts: {
         const inp = inputs[a.inputIndex];
         const title = inp?.label && !/video|type\s*\d/i.test(inp.label) ? inp.label : defaultTitle;
         args.push(`-metadata:s:a:${k}`, `title=${title.replace(/[\r\n]/g, ' ').slice(0, 100)}`);
+
+        const aDelta = computeRelativeOffset(a.startTime, originStart);
+        const delayMs = Math.round(aDelta * 1000);
+        audioFilters.push(
+          delayMs > 0
+            ? `asetpts=PTS-STARTPTS,adelay=${delayMs}:all=1,aresample=async=1:first_pts=0`
+            : 'aresample=async=1:first_pts=0',
+        );
       });
 
-      args.push('-af', 'aresample=async=1:first_pts=0');
+      const allSameAudioFilter = audioFilters.every((f) => f === audioFilters[0]);
+      if (allSameAudioFilter) {
+        args.push('-af', audioFilters[0]!);
+      } else {
+        audioFilters.forEach((f, k) => {
+          args.push(`-filter:a:${k}`, f);
+        });
+      }
       if (c.ext === 'webm') {
         args.push('-c:a', 'libopus', '-b:a', '128k');
       } else {
