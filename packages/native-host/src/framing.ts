@@ -116,6 +116,67 @@ export function isInside(child: string, parent: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripTrailingSeparators(p: string): string {
+  return p.replace(/[/\\]+$/, '');
+}
+
+function isFilesystemRoot(p: string): boolean {
+  const normalized = stripTrailingSeparators(p);
+  if (!normalized) return true;
+  return stripTrailingSeparators(path.parse(p).root) === normalized;
+}
+
+/**
+ * Strip local filesystem roots (scratch root, app home, user home, and generic absolute home
+ * prefixes) from error strings before they leave the native host.
+ */
+export function redactLocalPaths(text: string, opts: { workRoot?: string } = {}): string {
+  if (!text) return text;
+  const entries: { prefix: string; replacement: string }[] = [];
+  const seen = new Set<string>();
+
+  const addRoot = (raw: string | undefined, replacement: string) => {
+    if (!raw) return;
+    const candidates = [raw, path.resolve(raw), safeRealpath(raw)];
+    for (const c of candidates) {
+      const cleaned = stripTrailingSeparators(c);
+      if (!cleaned || isFilesystemRoot(c)) continue;
+      const key = process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({ prefix: cleaned, replacement });
+    }
+  };
+
+  addRoot(opts.workRoot, '<work>');
+  const homeDir = appHome();
+  addRoot(path.join(homeDir, 'work-v2'), '<work>');
+  addRoot(homeDir, '<work>');
+  addRoot(os.homedir(), '<home>');
+
+  entries.sort((a, b) => b.prefix.length - a.prefix.length);
+
+  let out = text;
+  const flags = process.platform === 'win32' ? 'gi' : 'g';
+  for (const { prefix, replacement } of entries) {
+    const pattern = escapeRegExp(prefix).replace(/[/\\]+/g, '[/\\\\]+');
+    const re = new RegExp(`${pattern}(?=$|[/\\\\:'"\\s,;)\\]}])`, flags);
+    out = out.replace(re, replacement);
+  }
+
+  // Fallback for absolute user home prefixes (Windows <drive>:\Users\<user> before POSIX /Users/<user>, /home/<user>)
+  // Avoid matching URL paths like https://example.com/home/page by checking the preceding character.
+  out = out.replace(/(?<![A-Za-z0-9._-])[A-Za-z]:[/\\]Users[/\\][^/\\\s:'",;)\]}]+/gi, '<home>');
+  out = out.replace(/(?<![A-Za-z0-9._-])\/(?:private\/)?Users\/[^/\s:'",;)\]}]+/g, '<home>');
+  out = out.replace(/(?<![A-Za-z0-9._-])\/home\/[^/\s:'",;)\]}]+/g, '<home>');
+
+  return out;
+}
+
 export class PathError extends Error {
   readonly code = 'PATH_ERROR';
 }
@@ -143,7 +204,7 @@ export function resolveOutputDir(requested: string | undefined): string {
     fs.mkdirSync(real, { recursive: true });
     fs.accessSync(real, fs.constants.W_OK);
   } catch (e) {
-    throw new PathError(`Cannot write to output directory: ${(e as Error).message}`);
+    throw new PathError(`Cannot write to output directory: ${redactLocalPaths((e as Error).message)}`);
   }
   return real;
 }

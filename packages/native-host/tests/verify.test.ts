@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ProbeResult } from '../src/ffmpeg.ts';
+import { UserFacingError } from '../src/plans.ts';
 import { analyzeProbe, durationTolerance, mediaDuration, verifyOutput } from '../src/verify.ts';
 
 describe('packages/native-host: verify.ts', () => {
@@ -170,4 +171,57 @@ describe('packages/native-host: verify.ts', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'verifyOutput redacts local paths and usernames from decode error stderr while preserving VERIFY_FAILED',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-verify-redact-'));
+      const workRoot = path.join(tmpDir, 'work-v2');
+      const taskDir = path.join(workRoot, 'task1');
+      fs.mkdirSync(taskDir, { recursive: true, mode: 0o700 });
+      const sampleFile = path.join(taskDir, 'output.mp4');
+      fs.writeFileSync(sampleFile, Buffer.alloc(64, 1));
+
+      const fakeFfprobe = path.join(tmpDir, 'fake-ffprobe.sh');
+      fs.writeFileSync(
+        fakeFfprobe,
+        '#!/bin/sh\necho \'{"format":{"duration":"2.0","size":"64"},"streams":[{"index":0,"codec_type":"video","duration":"2.0"},{"index":1,"codec_type":"audio","duration":"2.0"}]}\'\n',
+        { mode: 0o755 },
+      );
+
+      const fakeFfmpeg = path.join(tmpDir, 'fake-ffmpeg.sh');
+      fs.writeFileSync(
+        fakeFfmpeg,
+        `#!/bin/sh\necho "[mov,mp4 @ 0x1] ${sampleFile}: Invalid data in ${os.homedir()}/Downloads and /Users/alice/private.mp4" >&2\nexit 1\n`,
+        { mode: 0o755 },
+      );
+
+      const signal = new AbortController().signal;
+      try {
+        let caught: unknown;
+        try {
+          await verifyOutput(
+            { ffmpeg: fakeFfmpeg, ffprobe: fakeFfprobe },
+            sampleFile,
+            { video: true, audio: true, durationSec: 2 },
+            signal,
+            workRoot,
+          );
+        } catch (e) {
+          caught = e;
+        }
+        expect(caught).toBeInstanceOf(UserFacingError);
+        expect((caught as UserFacingError).code).toBe('VERIFY_FAILED');
+        const msg = (caught as UserFacingError).message;
+        expect(msg).toContain('Decode test failed at 0s:');
+        expect(msg).toContain('<work>');
+        expect(msg).toContain('<home>');
+        expect(msg).not.toContain(workRoot);
+        expect(msg).not.toContain(os.homedir());
+        expect(msg).not.toContain('alice');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

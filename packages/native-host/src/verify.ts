@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { runFfmpeg, probe } from './ffmpeg.ts';
 import type { ProbeResult } from './ffmpeg.ts';
+import { redactLocalPaths } from './framing.ts';
 import { UserFacingError } from './plans.ts';
 
 export interface VerifyExpectations {
@@ -67,6 +68,7 @@ export async function verifyOutput(
   file: string,
   expect: VerifyExpectations,
   signal: AbortSignal,
+  workRoot?: string,
 ): Promise<{ warnings: string[]; probe: ProbeResult }> {
   let size = 0;
   try {
@@ -95,10 +97,8 @@ export async function verifyOutput(
       signal,
     );
     if (r.code !== 0 || r.stderr.trim().length > 0) {
-      throw new UserFacingError(
-        `Decode test failed at ${ss.toFixed(0)}s: ${r.stderr.trim().split('\n')[0] ?? 'unknown error'}`,
-        'VERIFY_FAILED',
-      );
+      const detail = redactLocalPaths(r.stderr.trim().split('\n')[0] ?? 'unknown error', { workRoot });
+      throw new UserFacingError(`Decode test failed at ${ss.toFixed(0)}s: ${detail}`, 'VERIFY_FAILED');
     }
   }
   return { warnings, probe: p };

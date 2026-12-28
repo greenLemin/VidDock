@@ -137,7 +137,7 @@ function readMeta(file: string): FileMeta | undefined {
 
 function writeMeta(file: string, meta: FileMeta): void {
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, JSON.stringify(meta), { mode: 0o600 });
   } catch {
     /* best-effort integrity sidecar; cache entries without one are re-downloaded */
@@ -683,7 +683,7 @@ export class HttpClient {
               cb(null, chunk);
             },
           });
-          const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
+          const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w', mode: 0o600 });
           try {
             await pipeline(Readable.fromWeb(res.body as never), counter, out, { signal: ctx.signal });
           } catch (e) {
@@ -699,7 +699,7 @@ export class HttpClient {
           }
           if (opts.transform) {
             const transformed = opts.transform(await fs.promises.readFile(part));
-            await fs.promises.writeFile(part, transformed);
+            await fs.promises.writeFile(part, transformed, { mode: 0o600 });
           }
           removeFiles(partMeta);
           fs.renameSync(part, dest);

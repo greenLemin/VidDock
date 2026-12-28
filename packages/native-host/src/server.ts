@@ -93,6 +93,13 @@ export class HostServer {
     // segments; the old `work` directory is left for the user/cache tooling, never silently mixed.
     this.workRoot = path.join(home, 'work-v2');
     fs.mkdirSync(this.workRoot, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(this.workRoot, 0o700);
+      } catch {
+        /* best-effort hardening on restrictive filesystems */
+      }
+    }
     this.exec = opts.execFile ?? defaultExecFile;
     this.shutdownFallbackMs = Math.max(1, opts.shutdownFallbackMs ?? 8000);
     this.flushTimeoutMs = Math.max(1, opts.flushTimeoutMs ?? 2000);

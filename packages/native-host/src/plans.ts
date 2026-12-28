@@ -114,7 +114,7 @@ async function planHlsMedia(url: string, kind: StreamPlan['kind'], id: string, c
     throw new UserFacingError('Expected a media playlist but found a master playlist', 'BAD_PLAYLIST');
   assertDownloadableHls(pl);
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`, id);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const parts: Part[] = [];
   let lastMap = '';
   let idx = 0;
@@ -354,7 +354,7 @@ function dashStream(
   liveOpts?: { isLive?: boolean; pollUrl?: string; targetDuration?: number },
 ): StreamPlan {
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`, id);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, 'stream.mp4');
   if (reps.length === 1 && reps[0]!.singleFile) {
     return {
@@ -529,7 +529,7 @@ function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: PlanCo
   const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
   const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `direct.${safeExt}`);
   return {
     label: track.label,
@@ -582,7 +582,7 @@ export async function assembleStream(stream: StreamPlan): Promise<AssembleResult
   let assembledParts = 0;
   let skippedParts = 0;
   try {
-    outHandle = await fs.promises.open(tmp, 'w');
+    outHandle = await fs.promises.open(tmp, 'w', 0o600);
     for (const part of stream.parts) {
       if (!fs.existsSync(part.dest) || fs.statSync(part.dest).size === 0) {
         skippedParts++;
