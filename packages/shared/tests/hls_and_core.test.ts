@@ -650,6 +650,7 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
     periodAttrs?: string;
     mpdAttrs?: string;
     timescale?: number;
+    templateAttrs?: string;
     timeline: string;
     media?: string;
   }): string {
@@ -657,6 +658,7 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
       periodAttrs = 'duration="PT30S"',
       mpdAttrs = 'type="static" mediaPresentationDuration="PT30S"',
       timescale = 1000,
+      templateAttrs = '',
       timeline,
       media = 'seg-$Number$-$Time$.m4s',
     } = options;
@@ -665,7 +667,7 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
   <Period id="1" ${periodAttrs}>
     <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
       <Representation id="v1" bandwidth="1000000">
-        <SegmentTemplate timescale="${timescale}" media="${media}" startNumber="1">
+        <SegmentTemplate timescale="${timescale}" ${templateAttrs} media="${media}" startNumber="1">
           <SegmentTimeline>${timeline}</SegmentTimeline>
         </SegmentTemplate>
       </Representation>
@@ -789,5 +791,125 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
       (_v, i) => chunkRep(i),
     ).join('')}</AdaptationSet></Period></MPD>`;
     expect(() => parseMpd(tooManySegments, 'https://example.com/manifest.mpd')).toThrow(/total segments/);
+  });
+
+  it('bounds final negative @r using @presentationTimeOffset + periodDuration * timescale', () => {
+    const parsed = parseMpd(
+      timelineMpd({
+        mpdAttrs: 'type="static" mediaPresentationDuration="PT12S"',
+        periodAttrs: '',
+        timescale: 90000,
+        templateAttrs: 'presentationTimeOffset="9000000"',
+        media: 'seg-$Time$.m4s',
+        timeline: '<S t="9000000" d="360000" r="-1"/>',
+      }),
+      'https://example.com/dash/manifest.mpd',
+    );
+    const rep = parsed.periods[0]!.adaptations[0]!.representations[0]!;
+    expect(rep.segments.map((segment) => segment.url)).toEqual([
+      'https://example.com/dash/seg-9000000.m4s',
+      'https://example.com/dash/seg-9360000.m4s',
+      'https://example.com/dash/seg-9720000.m4s',
+    ]);
+    expect(rep.segments.map((segment) => segment.duration)).toEqual([4, 4, 4]);
+    expect(rep.timelineStartSec).toBe(100);
+    expect(rep.timelineDurationSec).toBe(12);
+  });
+
+  it('bounds non-final negative @r by the next S element @t without duplicating trailing segments', () => {
+    const parsed = parseMpd(
+      timelineMpd({
+        mpdAttrs: 'type="static" mediaPresentationDuration="PT20S"',
+        periodAttrs: '',
+        timescale: 1000,
+        media: 'seg-$Time$.m4s',
+        timeline: '<S t="0" d="4000" r="-1"/><S t="12000" d="4000" r="1"/>',
+      }),
+      'https://example.com/dash/manifest.mpd',
+    );
+    const rep = parsed.periods[0]!.adaptations[0]!.representations[0]!;
+    expect(rep.segments.map((segment) => segment.url)).toEqual([
+      'https://example.com/dash/seg-0.m4s',
+      'https://example.com/dash/seg-4000.m4s',
+      'https://example.com/dash/seg-8000.m4s',
+      'https://example.com/dash/seg-12000.m4s',
+      'https://example.com/dash/seg-16000.m4s',
+    ]);
+    expect(rep.segments.map((segment) => segment.duration)).toEqual([4, 4, 4, 4, 4]);
+  });
+
+  it('handles negative @r boundary cases and rejects invalid @presentationTimeOffset or unbounded non-final @r', () => {
+    // Non-final r="-1" followed by S without @t has no defined upper bound
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          mpdAttrs: 'type="static" mediaPresentationDuration="PT20S"',
+          periodAttrs: '',
+          timeline: '<S t="0" d="4000" r="-1"/><S d="4000"/>',
+        }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/non-final @r<0 requires next S @t/);
+
+    // Non-final r="-1" with nextT <= time clamps to 0 segments for that entry
+    const clampedNonFinal = parseMpd(
+      timelineMpd({
+        mpdAttrs: 'type="static" mediaPresentationDuration="PT20S"',
+        periodAttrs: '',
+        media: 'seg-$Time$.m4s',
+        timeline: '<S t="12000" d="4000" r="-1"/><S t="12000" d="4000"/>',
+      }),
+      'https://example.com/dash/manifest.mpd',
+    );
+    expect(
+      clampedNonFinal.periods[0]!.adaptations[0]!.representations[0]!.segments.map((segment) => segment.url),
+    ).toEqual(['https://example.com/dash/seg-12000.m4s']);
+
+    // Final r="-1" with time >= presentationTimeOffset + periodDuration * timescale clamps to 0 segments
+    const clampedFinal = parseMpd(
+      timelineMpd({
+        mpdAttrs: 'type="static" mediaPresentationDuration="PT12S"',
+        periodAttrs: '',
+        timescale: 1000,
+        templateAttrs: 'presentationTimeOffset="10000"',
+        media: 'seg-$Time$.m4s',
+        timeline: '<S t="25000" d="4000" r="-1"/>',
+      }),
+      'https://example.com/dash/manifest.mpd',
+    );
+    expect(clampedFinal.periods[0]!.adaptations[0]!.representations[0]!.segments).toEqual([]);
+
+    // Non-final r="-1" still enforces maxSegmentsPerRepresentation
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          mpdAttrs: 'type="static" mediaPresentationDuration="PT20S"',
+          periodAttrs: '',
+          timeline: `<S t="0" d="1" r="-1"/><S t="${DASH_LIMITS.maxSegmentsPerRepresentation + 1}" d="1000"/>`,
+        }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/would expand to/);
+
+    // Invalid @presentationTimeOffset is rejected
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          templateAttrs: 'presentationTimeOffset="-1"',
+          timeline: '<S t="0" d="4000" r="-1"/>',
+        }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/@presentationTimeOffset must be a non-negative finite number/);
+
+    expect(() =>
+      parseMpd(
+        timelineMpd({
+          templateAttrs: 'presentationTimeOffset="not-a-number"',
+          timeline: '<S t="0" d="4000" r="-1"/>',
+        }),
+        'https://example.com/dash/manifest.mpd',
+      ),
+    ).toThrow(/@presentationTimeOffset must be a non-negative finite number/);
   });
 });
