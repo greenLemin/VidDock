@@ -820,7 +820,7 @@ export class PopupController {
       }
     }
     for (const [groupId, gItems] of mediasiteGroups.entries()) {
-      if (!gItems.some((i) => i.unsupportedReason)) {
+      if (gItems.some((i) => !i.unsupportedReason)) {
         ids.push(groupId);
       }
     }
@@ -1528,7 +1528,8 @@ export class PopupController {
     const topLeft = document.createElement('div');
     topLeft.className = 'media-top-left';
 
-    const isUnsupported = items.some((i) => i.unsupportedReason);
+    const playableItems = items.filter((i) => !i.unsupportedReason);
+    const isUnsupported = playableItems.length === 0;
     if (showSelection && !isUnsupported) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -1570,7 +1571,8 @@ export class PopupController {
     card.appendChild(topRow);
 
     // Presentation Title
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const primaryPool = playableItems.length > 0 ? playableItems : items;
+    const primaryItem = primaryPool.find((i) => i.hasVideo) || primaryPool[0]!;
     const titleText =
       primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
       primaryItem.title;
@@ -1775,7 +1777,8 @@ export class PopupController {
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
+    const unsupported =
+      playableItems.length === 0 ? items.find((i) => i.unsupportedReason)?.unsupportedReason : undefined;
     const needsCompanion = this.state?.native !== undefined && !this.state.native.connected;
     if (unsupported) {
       btnDownload.disabled = true;
@@ -2007,8 +2010,9 @@ export class PopupController {
       }
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
-        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
-          await this.downloadMediasiteGroup(groupId, groupItems);
+        const playableItems = groupItems.filter((i) => !i.unsupportedReason);
+        if (targetIds.includes(groupId) && playableItems.length > 0) {
+          await this.downloadMediasiteGroup(groupId, playableItems);
         }
       }
 
@@ -2149,7 +2153,9 @@ export class PopupController {
   }
 
   private async downloadMediasiteGroup(presentationId: string, items: MediaItem[], card?: HTMLElement): Promise<void> {
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const playableItems = items.filter((i) => !i.unsupportedReason);
+    const primaryPool = playableItems.length > 0 ? playableItems : items;
+    const primaryItem = primaryPool.find((i) => i.hasVideo) || primaryPool[0]!;
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'

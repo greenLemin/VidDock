@@ -1495,4 +1495,140 @@ describe('Background core hardening', () => {
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
     });
   });
+
+  describe('Mediasite single-view fallback and separate decoupled audio muxing', () => {
+    it('queues two distinct muxed video tasks with attached audioOnly tracks in separate layout', async () => {
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const groupId = 'ms_sep_decoupled';
+      const camItem = makeMediaItem({
+        id: 'ms_sep_cam',
+        kind: 'hls',
+        url: 'https://cdn.example.com/lecture/cam.m3u8',
+        title: 'CS101 Lecture 5 - Primary video',
+        source: 'mediasite',
+        groupId,
+        trackLabel: 'Primary video',
+        hasVideo: true,
+        hasAudio: false,
+        qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn.example.com/lecture/cam_1080.m3u8' }],
+      });
+      const slidesItem = makeMediaItem({
+        id: 'ms_sep_slides',
+        kind: 'hls',
+        url: 'https://cdn.example.com/lecture/slides.m3u8',
+        title: 'CS101 Lecture 5 - Slides',
+        source: 'mediasite',
+        groupId,
+        trackLabel: 'Slides',
+        hasVideo: true,
+        hasAudio: false,
+        qualities: [{ id: 'q720', label: '720p', ref: 'https://cdn.example.com/lecture/slides_720.m3u8' }],
+      });
+      const micItem = makeMediaItem({
+        id: 'ms_sep_audio',
+        kind: 'hls',
+        url: 'https://cdn.example.com/lecture/mic.m3u8',
+        title: 'CS101 Lecture 5 - Audio',
+        source: 'mediasite',
+        groupId,
+        trackLabel: 'Audio',
+        hasVideo: false,
+        hasAudio: true,
+        qualities: [{ id: 'q0', label: 'Audio', ref: 'https://cdn.example.com/lecture/mic.m3u8' }],
+      });
+
+      await mediaStore.addMediaItem(camItem);
+      await mediaStore.addMediaItem(slidesItem);
+      await mediaStore.addMediaItem(micItem);
+
+      await coordinator.startDownload({
+        itemId: camItem.id,
+        qualityId: 'q1080',
+        layout: 'separate',
+      });
+
+      const requests = client.startRequests();
+      expect(requests).toHaveLength(2);
+
+      const camReq = requests[0]!;
+      const slidesReq = requests[1]!;
+
+      expect(camReq.layout).toBe('separate');
+      expect(slidesReq.layout).toBe('separate');
+      expect(camReq.title).toBe('CS101 Lecture 5 - Primary video');
+      expect(slidesReq.title).toBe('CS101 Lecture 5 - Slides');
+      expect(camReq.fileName).not.toBe(slidesReq.fileName);
+      expect(camReq.fileName).toContain('Primary video');
+      expect(slidesReq.fileName).toContain('Slides');
+
+      expect(camReq.tracks).toHaveLength(2);
+      expect(camReq.tracks[0]).toMatchObject({
+        type: 'hls',
+        url: camItem.url,
+        variantUrl: 'https://cdn.example.com/lecture/cam_1080.m3u8',
+      });
+      expect(camReq.tracks[1]).toMatchObject({
+        type: 'hls',
+        url: micItem.url,
+        audioOnly: true,
+      });
+
+      expect(slidesReq.tracks).toHaveLength(2);
+      expect(slidesReq.tracks[0]).toMatchObject({
+        type: 'hls',
+        url: slidesItem.url,
+        variantUrl: 'https://cdn.example.com/lecture/slides_720.m3u8',
+      });
+      expect(slidesReq.tracks[1]).toMatchObject({
+        type: 'hls',
+        url: micItem.url,
+        audioOnly: true,
+      });
+    });
+
+    it('filters unsupported siblings and falls back to single-stream download when one playable stream remains', async () => {
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const groupId = 'ms_single_fallback';
+      const playableCam = makeMediaItem({
+        id: 'ms_fb_cam',
+        kind: 'hls',
+        url: 'https://cdn.example.com/fb/cam.m3u8',
+        title: 'Biology 101 - Primary video',
+        source: 'mediasite',
+        groupId,
+        hasVideo: true,
+        hasAudio: true,
+      });
+      const unsupportedSlides = makeMediaItem({
+        id: 'ms_fb_slides',
+        kind: 'hls',
+        url: 'https://cdn.example.com/fb/slides.ism/manifest',
+        title: 'Biology 101 - Slides',
+        source: 'mediasite',
+        groupId,
+        hasVideo: true,
+        hasAudio: false,
+        unsupportedReason: 'DRM-protected stream',
+      });
+
+      await mediaStore.addMediaItem(playableCam);
+      await mediaStore.addMediaItem(unsupportedSlides);
+
+      await coordinator.startDownload({
+        itemId: playableCam.id,
+        layout: 'side-by-side',
+      });
+
+      const requests = client.startRequests();
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.tracks).toHaveLength(1);
+      expect(requests[0]?.tracks[0]?.url).toBe(playableCam.url);
+    });
+  });
 });

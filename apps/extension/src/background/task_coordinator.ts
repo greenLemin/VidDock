@@ -516,20 +516,43 @@ export class TaskCoordinator {
 
     const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
 
+    let targetItem = item;
     if (item.groupId) {
       const tabMedia = await mediaStore.getTabMedia(item.tabId);
-      const groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
+      const groupItems = tabMedia.filter((m) => m.groupId === item.groupId && !m.unsupportedReason);
+      if (item.unsupportedReason && groupItems.length > 0) {
+        targetItem = groupItems.find((m) => m.hasVideo) ?? groupItems[0]!;
+      }
 
       if (groupItems.length > 1) {
         if (layout === 'separate') {
+          const videoItems = groupItems.filter((m) => m.hasVideo);
+          const audioItems = groupItems.filter((m) => !m.hasVideo && m.hasAudio);
           let firstTaskId = '';
+          if (videoItems.length > 0 && audioItems.length > 0) {
+            for (const vItem of videoItems) {
+              const { taskId } = await this.startBundledMediasiteDownload(
+                vItem,
+                [vItem, ...audioItems],
+                {
+                  ...params,
+                  itemId: vItem.id,
+                  qualityId: vItem.id === targetItem.id ? params.qualityId : undefined,
+                  layout: 'separate',
+                },
+                'separate',
+              );
+              if (!firstTaskId) firstTaskId = taskId;
+            }
+            return { taskId: firstTaskId };
+          }
           for (const feedItem of groupItems) {
             const { taskId } = await this.startSingleStreamDownload(
               feedItem,
               {
                 ...params,
                 itemId: feedItem.id,
-                qualityId: feedItem.id === item.id ? params.qualityId : undefined,
+                qualityId: feedItem.id === targetItem.id ? params.qualityId : undefined,
                 layout: 'separate',
               },
               'separate',
@@ -538,12 +561,12 @@ export class TaskCoordinator {
           }
           return { taskId: firstTaskId };
         } else {
-          return this.startBundledMediasiteDownload(item, groupItems, params, layout);
+          return this.startBundledMediasiteDownload(targetItem, groupItems, params, layout);
         }
       }
     }
 
-    return this.startSingleStreamDownload(item, params, layout);
+    return this.startSingleStreamDownload(targetItem, params, layout);
   }
 
   private async startBundledMediasiteDownload(
@@ -557,8 +580,11 @@ export class TaskCoordinator {
     const qualityLabel = selectedQuality?.label || 'Default';
 
     const presentationTitle =
-      primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
-      primaryItem.title;
+      layout === 'separate'
+        ? primaryItem.title
+        : primaryItem.title
+            .replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '')
+            .trim() || primaryItem.title;
 
     const safeBaseName = applyFilenameTemplate(this.settings.filenameTemplate, {
       title: presentationTitle,

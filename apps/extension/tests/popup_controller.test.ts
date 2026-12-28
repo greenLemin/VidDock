@@ -1155,4 +1155,150 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('keeps a Mediasite card enabled for single-view download and batch selection when one stream is unsupported', async () => {
+    const controller = new PopupController();
+    const groupId = 'group_partial_fallback';
+    const unsupportedCam: MediaItem = {
+      id: 'ms_partial_cam',
+      url: 'https://example.com/cam.ism/manifest',
+      pageUrl: 'https://example.com/mediasite/Play/abc',
+      tabId: 1,
+      title: 'Lecture 4 - Primary video',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      hasVideo: true,
+      hasAudio: true,
+      unsupportedReason: 'Smooth Streaming manifest could not be translated',
+      qualities: [{ id: 'q0', label: 'Default', ref: 'https://example.com/cam.ism/manifest' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const playableSlides: MediaItem = {
+      id: 'ms_partial_slides',
+      url: 'https://example.com/slides.m3u8',
+      pageUrl: 'https://example.com/mediasite/Play/abc',
+      tabId: 1,
+      title: 'Lecture 4 - Slides',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      hasVideo: true,
+      hasAudio: false,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://example.com/slides_1080.m3u8', height: 1080 }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const otherVideo: MediaItem = {
+      id: 'other_video_1',
+      url: 'https://example.com/other.mp4',
+      pageUrl: 'https://example.com/mediasite/Play/abc',
+      tabId: 1,
+      title: 'Supplementary Clip',
+      kind: 'direct',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: 'MP4', ref: 'https://example.com/other.mp4' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [unsupportedCam, playableSlides, otherVideo],
+      tasks: [],
+      native: { connected: true, version: '1.1.0', platform: 'linux', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: { preferredQuality: 'best', dualStreamLayout: 'side-by-side' } as PopupState['settings'],
+    };
+
+    expect(controller.getDownloadableIds()).toEqual([otherVideo.id, groupId]);
+
+    (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+    const mediaList = elements.get('media-list')!;
+    const card = mediaList.querySelector('.mediasite-card')!;
+    expect(card).not.toBeNull();
+
+    const checkbox = card.querySelector('.media-select-checkbox');
+    expect(checkbox).not.toBeNull();
+
+    const btn = card.querySelector('button.btn-primary')!;
+    expect(btn.disabled).toBeFalsy();
+    expect(btn.innerHTML).toContain('Download Presentation');
+
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 't1' } } as never);
+    btn.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'startDownload',
+        params: expect.objectContaining({
+          itemId: playableSlides.id,
+          qualityId: 'q1080',
+        }),
+      });
+    });
+
+    sendSpy.mockClear();
+    await (controller as unknown as { downloadAll: () => Promise<void> })['downloadAll']();
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: playableSlides.id,
+      }),
+    });
+  });
+
+  it('keeps a Mediasite card disabled and excluded from batch selection when all streams are unsupported', () => {
+    const controller = new PopupController();
+    const groupId = 'group_all_unsupported';
+    const cam: MediaItem = {
+      id: 'ms_unsup_0',
+      url: 'https://example.com/cam.ism/manifest',
+      pageUrl: 'https://example.com/mediasite/Play/xyz',
+      tabId: 1,
+      title: 'Protected Lecture - Primary video',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      hasVideo: true,
+      hasAudio: true,
+      unsupportedReason: 'DRM-protected stream cannot be downloaded',
+      qualities: [{ id: 'q0', label: 'Default', ref: 'https://example.com/cam.ism/manifest' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const slides: MediaItem = {
+      ...cam,
+      id: 'ms_unsup_1',
+      title: 'Protected Lecture - Slides',
+      unsupportedReason: 'Secondary stream also protected',
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [cam, slides],
+      tasks: [],
+      native: { connected: true, version: '1.1.0', platform: 'linux', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: { preferredQuality: 'best', dualStreamLayout: 'side-by-side' } as PopupState['settings'],
+    };
+
+    expect(controller.getDownloadableIds()).toEqual([]);
+
+    const card = (
+      controller as unknown as {
+        createMediasitePresentationCard: (id: string, items: MediaItem[], showSelection?: boolean) => MockElement;
+      }
+    )['createMediasitePresentationCard'](groupId, [cam, slides], true);
+
+    expect(card.querySelector('.media-select-checkbox')).toBeNull();
+    const btn = card.querySelector('button.btn-primary')!;
+    expect(btn.disabled).toBe(true);
+    expect(btn.textContent).toBe('DRM-protected stream cannot be downloaded');
+  });
 });
