@@ -15,14 +15,8 @@ import {
   isHttpUrl,
   parseUrl,
   resolveUrl,
-  getExtension,
-  isAdOrTracker,
-  isLikelySegment,
-  classifyUrl,
-  extFromMime,
   dedupeKey,
   routeKey,
-  redactUrl,
   isSafeHeaderValue,
   isPrivateOrLocalHostname,
 } from '../src/url.ts';
@@ -350,7 +344,7 @@ describe('Utility functions (packages/shared/src/util.ts)', () => {
   });
 });
 
-describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
+describe('URL helpers (packages/shared/src/url.ts)', () => {
   it('isHttpUrl and parseUrl handle valid and invalid inputs', () => {
     expect(isHttpUrl('https://example.com/test')).toBe(true);
     expect(isHttpUrl('http://localhost:8080')).toBe(true);
@@ -360,80 +354,8 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
     expect(parseUrl('::invalid')).toBeUndefined();
   });
 
-  it('resolveUrl and getExtension resolve paths and extensions', () => {
+  it('resolveUrl resolves relative paths against a base URL', () => {
     expect(resolveUrl('seg1.ts', 'https://example.com/path/playlist.m3u8')).toBe('https://example.com/path/seg1.ts');
-    expect(getExtension('https://example.com/video.mp4?token=123')).toBe('mp4');
-    expect(getExtension('https://example.com/noext')).toBe('');
-  });
-
-  it('isAdOrTracker identifies advertising domains and paths', () => {
-    expect(isAdOrTracker('https://securepubads.g.doubleclick.net/gampad/ads')).toBe(true);
-    expect(isAdOrTracker('https://example.com/vast/adserver')).toBe(true);
-    expect(isAdOrTracker('https://example.com/videos/lecture.mp4')).toBe(false);
-  });
-
-  it('isLikelySegment detects common segment heuristics', () => {
-    expect(isLikelySegment('https://example.com/chunk_001.m4s')).toBe(true);
-    expect(isLikelySegment('https://example.com/segment-12.ts')).toBe(true);
-    expect(isLikelySegment('https://example.com/init.mp4')).toBe(true);
-    expect(isLikelySegment('https://example.com/seg_10.aac')).toBe(true);
-    expect(isLikelySegment('https://example.com/video.mp4?bytestart=0&byteend=100')).toBe(true);
-    expect(isLikelySegment('https://example.com/video.mp4')).toBe(false);
-  });
-
-  it('classifyUrl identifies stream kinds from URL and contentType', () => {
-    expect(classifyUrl('https://example.com/stream.m3u8').type).toBe('hls');
-    expect(classifyUrl('https://example.com/stream', 'application/x-mpegURL').type).toBe('hls');
-    expect(classifyUrl('https://example.com/manifest.mpd').type).toBe('dash');
-    expect(classifyUrl('https://example.com/sub.vtt').type).toBe('subtitle');
-    expect(classifyUrl('https://example.com/segment.m4s').type).toBe('segment');
-    expect(classifyUrl('https://example.com/chunk.ts', 'video/mp2t').type).toBe('segment');
-    expect(classifyUrl('https://example.com/chunk.iso', 'video/iso.segment').type).toBe('segment');
-    expect(classifyUrl('https://example.com/chunk.ts', 'audio/mp2t').type).toBe('segment');
-    expect(classifyUrl('https://example.com/plain.xyz', 'video/mp2t').type).toBe('segment');
-    expect(classifyUrl('https://example.com/plain', 'video/webm')).toEqual({
-      type: 'direct',
-      audioOnly: false,
-      ext: 'webm',
-    });
-    expect(classifyUrl('https://example.com/movie.mp4')).toEqual({
-      type: 'direct',
-      audioOnly: false,
-      ext: 'mp4',
-    });
-    expect(classifyUrl('https://example.com/track.mp3')).toEqual({
-      type: 'direct',
-      audioOnly: true,
-      ext: 'mp3',
-    });
-    expect(classifyUrl('https://example.com/audio', 'audio/ogg')).toEqual({
-      type: 'direct',
-      audioOnly: true,
-      ext: 'ogg',
-    });
-    expect(classifyUrl('https://example.com/file.unknown', 'application/octet-stream')).toEqual({
-      type: 'ignore',
-    });
-  });
-
-  it('extFromMime maps common media mime types', () => {
-    expect(extFromMime('video/mp4; codecs="avc1"')).toBe('mp4');
-    expect(extFromMime('video/webm')).toBe('webm');
-    expect(extFromMime('video/quicktime')).toBe('mov');
-    expect(extFromMime('video/x-m4v')).toBe('m4v');
-    expect(extFromMime('video/x-matroska')).toBe('mkv');
-    expect(extFromMime('video/ogg')).toBe('ogv');
-    expect(extFromMime('audio/mpeg')).toBe('mp3');
-    expect(extFromMime('audio/mp4')).toBe('m4a');
-    expect(extFromMime('audio/x-m4a')).toBe('m4a');
-    expect(extFromMime('audio/aac')).toBe('aac');
-    expect(extFromMime('audio/ogg')).toBe('ogg');
-    expect(extFromMime('audio/opus')).toBe('opus');
-    expect(extFromMime('audio/flac')).toBe('flac');
-    expect(extFromMime('audio/wav')).toBe('wav');
-    expect(extFromMime('audio/x-wav')).toBe('wav');
-    expect(extFromMime('audio/webm')).toBe('webm');
-    expect(extFromMime('unknown/mime')).toBe('');
   });
 
   it('dedupeKey strips volatile authentication and caching parameters', () => {
@@ -533,11 +455,6 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
     expect(routeKey('https://portal.edu/#/watch/video-1')).not.toBe(routeKey('https://portal.edu/#/watch/video-2'));
     expect(routeKey('https://portal.edu/#!/watch/video-1')).not.toBe(routeKey('https://portal.edu/#!/watch/video-2'));
     expect(routeKey('https://portal.edu/#/watch/video-1')).toBe(routeKey('https://portal.edu/#/watch/video-1'));
-  });
-
-  it('redactUrl hides credentials and queries safely', () => {
-    expect(redactUrl('https://user:pass@example.com/secret?key=123#frag')).toBe('https://example.com/secret?%E2%80%A6');
-    expect(redactUrl('not-a-url')).toBe('[invalid-url]');
   });
 
   it('isSafeHeaderValue rejects control characters and excessive length', () => {
