@@ -1155,4 +1155,288 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('supports inline rename on media cards with Enter, Escape, blur, fallback, and re-render persistence', async () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'rename-item',
+      url: 'https://cdn.example.com/hls/master.m3u8',
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title: 'master',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn.example.com/hls/1080.m3u8', height: 1080 }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const state: PopupState = {
+      tabId: 1,
+      tabTitle: 'Watch',
+      tabUrl: 'https://example.com/watch',
+      items: [item],
+      tasks: [],
+      settings: { subtitleMode: 'separate', preferredQuality: 'best' } as PopupState['settings'],
+      native: { connected: true, version: '1.0', ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+      scanning: false,
+    };
+    (controller as unknown as { state: PopupState }).state = state;
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](true);
+
+    const mediaList = elements.get('media-list')!;
+    const card = mediaList.children[0]!;
+    const titleEl = card.querySelector('h3.media-title')!;
+    expect(titleEl.textContent).toBe('master');
+
+    // Click title to open inline edit and press Enter to save
+    titleEl.dispatchEvent({ type: 'click' });
+    const input1 = card.querySelector('input.media-title-input')!;
+    expect(input1).not.toBeNull();
+    expect(input1.value).toBe('master');
+
+    input1.value = '  CS101 Lecture 05  ';
+    input1.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault: vi.fn() });
+
+    expect(card.querySelector('input.media-title-input')).toBeNull();
+    expect(titleEl.textContent).toBe('CS101 Lecture 05');
+
+    // Click pencil button, edit, then press Escape to cancel without changing saved state
+    const editBtn = card.querySelector('button.btn-rename-media')!;
+    editBtn.dispatchEvent({ type: 'click' });
+    const input2 = card.querySelector('input.media-title-input')!;
+    expect(input2.value).toBe('CS101 Lecture 05');
+    input2.value = 'Discarded Title';
+    input2.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault: vi.fn() });
+    expect(titleEl.textContent).toBe('CS101 Lecture 05');
+
+    // Blur commits new text
+    editBtn.dispatchEvent({ type: 'click' });
+    const input3 = card.querySelector('input.media-title-input')!;
+    input3.value = 'Final Lecture Title';
+    input3.dispatchEvent({ type: 'blur' });
+    expect(titleEl.textContent).toBe('Final Lecture Title');
+
+    // Survives refreshState re-render
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](true);
+    const rerenderedCard = mediaList.children[0]!;
+    expect(rerenderedCard.querySelector('h3.media-title')!.textContent).toBe('Final Lecture Title');
+
+    // Empty / whitespace-only custom title falls back to detected title
+    rerenderedCard.querySelector('button.btn-rename-media')!.dispatchEvent({ type: 'click' });
+    const input4 = rerenderedCard.querySelector('input.media-title-input')!;
+    input4.value = '    ';
+    input4.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault: vi.fn() });
+    expect(rerenderedCard.querySelector('h3.media-title')!.textContent).toBe('master');
+  });
+
+  it('does not trigger popup refresh shortcut when typing r or R inside inline rename input', () => {
+    const controller = new PopupController();
+    (controller as unknown as { bindStaticEvents: () => void })['bindStaticEvents']();
+    const rescanSpy = vi.spyOn(controller as unknown as { rescanMedia: () => void }, 'rescanMedia');
+
+    const input = createMockElement('', 'input');
+    input.className = 'media-title-input';
+    const doc = (
+      globalThis as unknown as { document: { activeElement?: unknown; dispatchEvent: (e: unknown) => void } }
+    ).document;
+    const prevActive = doc.activeElement;
+    doc.activeElement = input;
+    try {
+      doc.dispatchEvent({ type: 'keydown', key: 'r', altKey: true, target: input, preventDefault: vi.fn() });
+      doc.dispatchEvent({ type: 'keydown', key: 'R', metaKey: true, target: input, preventDefault: vi.fn() });
+      expect(rescanSpy).not.toHaveBeenCalled();
+    } finally {
+      doc.activeElement = prevActive;
+    }
+  });
+
+  it('copies stream URL with temporary copied feedback on single and Mediasite cards', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: { writeText } },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const controller = new PopupController();
+      const singleItem: MediaItem = {
+        id: 'copy-single',
+        url: 'https://cdn.example.com/stream/master.m3u8',
+        pageUrl: 'https://example.com',
+        tabId: 1,
+        title: 'Copy Test',
+        kind: 'hls',
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [{ id: 'q0', label: '1080p', ref: 'https://cdn.example.com/stream/1080.m3u8' }],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: Date.now(),
+      };
+
+      const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+        singleItem,
+      );
+      const copyBtn = card.querySelector('button.btn-copy-url')!;
+      copyBtn.dispatchEvent({ type: 'click' });
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledWith('https://cdn.example.com/stream/master.m3u8');
+      expect(copyBtn.classList.contains('copied')).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(copyBtn.classList.contains('copied')).toBe(false);
+
+      // Mediasite presentation card copies primaryItem.url
+      const msPrimary: MediaItem = {
+        ...singleItem,
+        id: 'ms-primary',
+        source: 'mediasite',
+        groupId: 'ms-group',
+        url: 'https://mediasite.example.edu/primary/manifest.mpd',
+        title: 'Lecture 1 - Primary video',
+      };
+      const msCard = (
+        controller as unknown as {
+          createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+        }
+      )['createMediasitePresentationCard']('ms-group', [msPrimary]);
+      const msCopyBtn = msCard.querySelector('button.btn-copy-url')!;
+      msCopyBtn.dispatchEvent({ type: 'click' });
+      await Promise.resolve();
+      expect(writeText).toHaveBeenCalledWith('https://mediasite.example.edu/primary/manifest.mpd');
+
+      controller.dispose();
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: prevNavigator,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('renders audio track selector, defaults to isDefault/first track, and sends audioId and customTitle on single, Mediasite, and Download All', async () => {
+    const controller = new PopupController();
+    const hlsItem: MediaItem = {
+      id: 'multi-audio-hls',
+      url: 'https://cdn.example.com/hls/master.m3u8',
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title: 'master',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn.example.com/hls/1080.m3u8', height: 1080 }],
+      audioTracks: [
+        { id: 'a-en', label: 'English', language: 'en', ref: 'https://cdn.example.com/hls/en.m3u8' },
+        { id: 'a-es', label: 'Spanish', language: 'es', ref: 'https://cdn.example.com/hls/es.m3u8', isDefault: true },
+        { id: 'a-fr', label: 'French', language: 'fr', ref: 'https://cdn.example.com/hls/fr.m3u8' },
+      ],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const msPrimary: MediaItem = {
+      id: 'ms-1',
+      url: 'https://mediasite.example.edu/cam.mpd',
+      pageUrl: 'https://mediasite.example.edu/play',
+      tabId: 1,
+      title: 'Week 2 Seminar - Primary video',
+      kind: 'dash',
+      source: 'mediasite',
+      groupId: 'grp-week2',
+      trackLabel: 'Primary video',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'v1', label: '1080p', ref: 'v1', height: 1080 }],
+      audioTracks: [
+        { id: 'a1', label: 'English (128 kbps)', language: 'en', ref: 'a1' },
+        { id: 'a2', label: 'German (128 kbps)', language: 'de', ref: 'a2' },
+      ],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    const msSlides: MediaItem = {
+      ...msPrimary,
+      id: 'ms-2',
+      url: 'https://mediasite.example.edu/slides.mpd',
+      title: 'Week 2 Seminar - Slides',
+      trackLabel: 'Slides',
+      audioTracks: [],
+    };
+
+    const state: PopupState = {
+      tabId: 1,
+      tabTitle: 'Page',
+      tabUrl: 'https://example.com',
+      items: [hlsItem, msPrimary, msSlides],
+      tasks: [],
+      settings: {
+        subtitleMode: 'separate',
+        preferredQuality: 'best',
+        dualStreamLayout: 'side-by-side',
+      } as PopupState['settings'],
+      native: { connected: true, version: '1.0', ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+      scanning: false,
+    };
+    (controller as unknown as { state: PopupState }).state = state;
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](true);
+
+    const mediaList = elements.get('media-list')!;
+    const msCard = mediaList.children[0]!;
+    const hlsCard = mediaList.children[1]!;
+
+    // Verify HLS audio selector defaults to isDefault ('a-es')
+    const hlsAudioSelect = hlsCard.querySelector('select.audio-select')!;
+    expect(hlsAudioSelect).not.toBeNull();
+    expect(hlsAudioSelect.children.find((o) => o.selected)?.value).toBe('a-es');
+
+    // Change audio to French ('a-fr') and rename title
+    hlsAudioSelect.value = 'a-fr';
+    hlsAudioSelect.dispatchEvent({ type: 'change' });
+    hlsCard.querySelector('button.btn-rename-media')!.dispatchEvent({ type: 'click' });
+    const hlsInput = hlsCard.querySelector('input.media-title-input')!;
+    hlsInput.value = 'Custom HLS Movie';
+    hlsInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault: vi.fn() });
+
+    // Verify Mediasite audio selector defaults to first track ('a1'), change to 'a2', and rename
+    const msAudioSelect = msCard.querySelector('select.audio-select')!;
+    expect(msAudioSelect).not.toBeNull();
+    expect(msAudioSelect.children.find((o) => o.selected)?.value).toBe('a1');
+    msAudioSelect.value = 'a2';
+    msAudioSelect.dispatchEvent({ type: 'change' });
+    msCard.querySelector('button.btn-rename-media')!.dispatchEvent({ type: 'click' });
+    const msInput = msCard.querySelector('input.media-title-input')!;
+    msInput.value = 'Custom Seminar Title';
+    msInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault: vi.fn() });
+
+    // Trigger Download All and verify both startDownload calls carry customTitle and audioId
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+    await controller.downloadAll();
+
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'multi-audio-hls',
+        audioId: 'a-fr',
+        customTitle: 'Custom HLS Movie',
+      }),
+    });
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'ms-1',
+        audioId: 'a2',
+        customTitle: 'Custom Seminar Title',
+      }),
+    });
+  });
 });
