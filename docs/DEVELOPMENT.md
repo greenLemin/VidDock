@@ -218,7 +218,7 @@ The packager:
 3. Writes to `release/`:
    1. `VidDock-v1.1.0-chrome.zip` — Chrome Web Store upload: only runtime files (manifest, bundles,
       HTML/CSS, icons), minified, no source maps.
-   2. `VidDock-v1.1.0-macos-installer.zip` — native companion bundle: pre-built host, `.sh`/`.cmd`
+   2. `VidDock-v1.1.0-companion-installer.zip` — native companion bundle: pre-built host, `.sh`/`.cmd`
       launchers, install/uninstall/verify scripts, LICENSE, README.
    3. `VidDock-v1.1.0-source.zip` — source archive built from the working tree (tracked files plus
       untracked-but-not-ignored files). It prints a warning when the tree is dirty; release archives

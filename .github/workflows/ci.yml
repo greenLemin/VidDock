@@ -70,12 +70,15 @@ jobs:
       - name: Build release packages
         run: npm run package
 
+      - name: Verify release version and documentation parity
+        run: npm run verify:version
+
       - name: Verify release packages exist
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           TAG="v${VERSION}"
           test -f "release/VidDock-${TAG}-chrome.zip"
-          test -f "release/VidDock-${TAG}-macos-installer.zip"
+          test -f "release/VidDock-${TAG}-companion-installer.zip"
           test -f "release/VidDock-${TAG}-source.zip"
           test -f release/SHA256SUMS.txt
           cat release/SHA256SUMS.txt
@@ -183,6 +186,9 @@ jobs:
 
       - name: Build release packages
         run: npm run package
+
+      - name: Verify release version and documentation parity
+        run: npm run verify:version
 
       - name: Verify production package has no source maps
         shell: pwsh

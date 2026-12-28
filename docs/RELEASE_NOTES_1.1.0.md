@@ -73,5 +73,5 @@ Full local-data and cookie details are in `PRIVACY.md`; store permission justifi
 - Host `PRIVACY.md` at a stable public URL and add the monitored contact email in the CWS dashboard.
 - Commit the working tree before tagging: the release source archive is only reproducible from a
   clean commit, and `scripts/build-release.sh`/CI expect tracked sources.
-- The companion bundle keeps the historical `-macos-installer.zip` name; the host and launchers inside
-  are cross-platform, and Windows installation uses `node scripts/install-host.mjs` from source.
+- The companion bundle uses the cross-platform `-companion-installer.zip` name; the host and
+  launchers inside support macOS, Windows, and Linux.

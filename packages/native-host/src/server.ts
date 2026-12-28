@@ -14,7 +14,7 @@ import {
 } from './framing.ts';
 import { pruneWorkDirs, TaskManager } from './manager.ts';
 
-export const HOST_VERSION = '1.0.0';
+export const HOST_VERSION = '1.1.0';
 const MEDIA_EXTENSIONS = new Set([
   '.mp4',
   '.m4v',
