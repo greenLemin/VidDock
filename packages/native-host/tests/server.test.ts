@@ -115,8 +115,9 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     expect(defaultOutputDir()).toBe('/custom/viddock/output');
     delete process.env.VIDDOCK_OUTPUT_DIR;
 
+    const outsideDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
     expect(isInside(path.join(os.homedir(), 'Downloads'), os.homedir())).toBe(true);
-    expect(isInside('C:\\Windows\\System32', os.homedir())).toBe(false);
+    expect(isInside(outsideDir, os.homedir())).toBe(false);
 
     // Relative path check
     expect(() => resolveOutputDir('relative/path')).toThrow('Output directory must be an absolute path');
@@ -125,8 +126,7 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     expect(() => resolveOutputDir('/tmp/test\0bad')).toThrow(PathError);
 
     // Outside home directory check
-    const rootDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
-    expect(() => resolveOutputDir(rootDir)).toThrow(PathError);
+    expect(() => resolveOutputDir(outsideDir)).toThrow(PathError);
 
     // Valid dir inside home directory
     const validDir = path.join(os.homedir(), 'Downloads', 'VidDock_Test_Output');
