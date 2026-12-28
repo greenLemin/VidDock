@@ -67,17 +67,24 @@ export class ProgressTracker {
   /** True when processing/verifying duration is unknown (e.g. live capture or direct remux without duration). */
   postProcessIndeterminate = false;
   private samples: { t: number; b: number }[] = [];
+  private head = 0;
   private startedAt = Date.now();
 
   addBytes(n: number, now = Date.now()): void {
     this.bytes = Math.max(0, this.bytes + n);
     this.samples.push({ t: now, b: this.bytes });
     const cutoff = now - 4000;
-    while (this.samples.length > 2 && (this.samples[0] as { t: number }).t < cutoff) this.samples.shift();
+    while (this.samples.length - this.head > 2 && (this.samples[this.head] as { t: number }).t < cutoff) {
+      this.head++;
+    }
+    if (this.head >= 1024 && this.head * 2 >= this.samples.length) {
+      this.samples = this.samples.slice(this.head);
+      this.head = 0;
+    }
   }
 
   rate(now = Date.now()): number {
-    const first = this.samples[0];
+    const first = this.samples[this.head];
     const last = this.samples[this.samples.length - 1];
     if (!first || !last || last.t === first.t) return 0;
     if (now - last.t > 3000) return 0;
