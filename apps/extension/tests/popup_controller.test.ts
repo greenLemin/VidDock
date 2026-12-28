@@ -1155,4 +1155,91 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('unifies promoted network-first Mediasite stream with delayed slide stream and preserves user layout', async () => {
+    const controller = new PopupController();
+    const mediaList = elements.get('media-list')!;
+    const groupId = 'pres30';
+
+    const camItem: MediaItem = {
+      id: 'media_cam_1',
+      url: 'https://cdn.mediasite.edu/pres30/cam.m3u8',
+      pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+      tabId: 1,
+      title: 'CS101 Lecture 30 - Primary video',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      trackLabel: 'Primary video',
+      layout: 'side-by-side',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', ref: 'https://cdn.mediasite.edu/pres30/1080.m3u8', height: 1080 },
+        { id: 'q720', label: '720p', ref: 'https://cdn.mediasite.edu/pres30/720.m3u8', height: 720 },
+      ],
+      audioTracks: [],
+      subtitles: [
+        { id: 'en', label: 'English', language: 'en', url: 'https://cdn.mediasite.edu/en.vtt', format: 'vtt' },
+      ],
+      detectedAt: 1000,
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      tabId: 1,
+      items: [camItem],
+      tasks: [],
+      settings: {
+        subtitleMode: 'separate',
+        preferredQuality: 'best',
+        dualStreamLayout: 'side-by-side',
+      } as PopupState['settings'],
+    };
+
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](true);
+    expect(mediaList.children).toHaveLength(1);
+    expect(mediaList.children[0]?.getAttribute('data-presentation-id')).toBe(groupId);
+
+    // User selects PiP layout, 720p quality, and no subtitles before the delayed slide stream arrives
+    const pipBtn = mediaList.children[0]!.querySelector('[data-layout="pip"]')!;
+    pipBtn.dispatchEvent({ type: 'click' });
+    const qualitySelect = mediaList.children[0]!.querySelector('select.select-apple')!;
+    qualitySelect.value = 'q720';
+    qualitySelect.dispatchEvent({ type: 'change' });
+    const subSelect = mediaList.children[0]!.querySelector('select.subtitle-select')!;
+    subSelect.value = 'none';
+    subSelect.dispatchEvent({ type: 'change' });
+
+    // Delayed slide stream arrives and joins the same presentation group
+    const slideItem: MediaItem = {
+      id: 'ms_1_pres30_1',
+      url: 'https://cdn.mediasite.edu/pres30/slides.m3u8',
+      pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+      tabId: 1,
+      title: 'CS101 Lecture 30 - Secondary video',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId,
+      trackLabel: 'Secondary video',
+      layout: 'side-by-side',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'best', label: 'Best Quality', ref: 'https://cdn.mediasite.edu/pres30/slides.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: 2000,
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state!.items = [camItem, slideItem];
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList']();
+
+    // Still one unified presentation card with both feeds and preserved user selections
+    expect(mediaList.children).toHaveLength(1);
+    expect(mediaList.children[0]?.getAttribute('data-presentation-id')).toBe(groupId);
+    expect(controller.getDownloadableIds()).toEqual([groupId]);
+    expect(mediaList.children[0]!.querySelector('[data-layout="pip"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(mediaList.children[0]!.querySelector('[data-layout="side-by-side"]')?.getAttribute('aria-checked')).toBe(
+      'false',
+    );
+  });
 });

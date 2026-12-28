@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { MediasiteReport } from '@viddock/shared';
 import { extractBalancedJson, initMediasiteDetector, MediasiteDetector } from '../src/content/mediasite_detector.ts';
 
@@ -204,6 +204,207 @@ describe('apps/extension: mediasite_detector.ts', () => {
 
       const second = initMediasiteDetector(mockWin);
       expect(second).toBe(first);
+    });
+
+    it('MS-07: reports an initial 1-stream script and emits a second report when a 2-stream script hydrates later', () => {
+      vi.useFakeTimers();
+      let observerDisconnected = false;
+      const originalMutationObserver = globalThis.MutationObserver;
+      const observerCallbacks: (() => void)[] = [];
+      class FakeMutationObserver {
+        constructor(cb: () => void) {
+          observerCallbacks.push(cb);
+        }
+        observe(): void {}
+        disconnect(): void {
+          observerDisconnected = true;
+        }
+      }
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = FakeMutationObserver;
+
+      try {
+        const script1 = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+          Presentation: {
+            Id: 'pres30',
+            Title: 'Algorithms Lecture',
+            Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/cam.m3u8' }] }],
+          },
+        })} };`;
+
+        const script2 = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+          Presentation: {
+            Id: 'pres30',
+            Title: 'Algorithms Lecture',
+            Streams: [
+              { StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/cam.m3u8' }] },
+              { StreamType: 1, VideoUrls: [{ Location: 'https://cdn.mediasite.com/slides.m3u8' }] },
+            ],
+          },
+        })} };`;
+
+        const scripts: { textContent: string }[] = [{ textContent: script1 }];
+        const intervals = new Set<number>();
+        const mockWin = {
+          location: { href: 'https://university.edu/Mediasite/Play/pres30' },
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          setInterval: (fn: () => void, ms: number) => {
+            const id = globalThis.setInterval(fn, ms) as unknown as number;
+            intervals.add(id);
+            return id;
+          },
+          clearInterval: (id: number) => {
+            intervals.delete(id);
+            globalThis.clearInterval(id as unknown as ReturnType<typeof setInterval>);
+          },
+        } as unknown as Window;
+
+        const mockDoc = {
+          readyState: 'complete',
+          documentElement: {},
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => (sel === 'script' ? scripts : []),
+        } as unknown as Document;
+
+        const reports: MediasiteReport[] = [];
+        const detector = new MediasiteDetector((r) => reports.push(r), mockDoc, mockWin);
+
+        detector.start();
+        expect(reports).toHaveLength(1);
+        expect(detector.isReported()).toBe(true);
+        // Continues observing after 1-stream script
+        expect(intervals.size).toBe(1);
+        expect(observerDisconnected).toBe(false);
+
+        // Repeated scan with unchanged 1-stream script emits no duplicate
+        expect(detector.scan()).toBeNull();
+        expect(reports).toHaveLength(1);
+
+        // Later, a 2-stream script is appended to the DOM
+        scripts.push({ textContent: script2 });
+        observerCallbacks.forEach((cb) => cb());
+        vi.advanceTimersByTime(250);
+
+        expect(reports).toHaveLength(2);
+        const secondPres = (reports[1]!.payload as { Presentation: { Streams: unknown[] } }).Presentation;
+        expect(secondPres.Streams).toHaveLength(2);
+        // Disconnects observer and clears interval once >= 2 video streams are found
+        expect(observerDisconnected).toBe(true);
+        expect(intervals.size).toBe(0);
+
+        // Further scans emit nothing
+        expect(detector.scan()).toBeNull();
+        expect(reports).toHaveLength(2);
+      } finally {
+        (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = originalMutationObserver;
+        vi.useRealTimers();
+      }
+    });
+
+    it('inspects all script tags on the page and selects the richest payload even when a 1-stream script comes first', () => {
+      const script1 = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: 'pres40',
+          Title: 'Biology 101',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/cam.m3u8' }] }],
+        },
+      })} };`;
+
+      const script2 = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: 'pres40',
+          Title: 'Biology 101',
+          Streams: [
+            { StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/cam.m3u8' }] },
+            { StreamType: 1, VideoUrls: [{ Location: 'https://cdn.mediasite.com/slides.m3u8' }] },
+          ],
+        },
+      })} };`;
+
+      const mockDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) =>
+          sel === 'script' ? [{ textContent: script1 }, { textContent: script2 }] : [],
+      } as unknown as Document;
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/pres40' },
+      } as unknown as Window;
+
+      const reports: MediasiteReport[] = [];
+      const detector = new MediasiteDetector((r) => reports.push(r), mockDoc, mockWin);
+
+      const report = detector.scan();
+      expect(report).not.toBeNull();
+      expect(reports).toHaveLength(1);
+      const pres = (report!.payload as { Presentation: { Streams: unknown[] } }).Presentation;
+      expect(pres.Streams).toHaveLength(2);
+      // Repeated scan does not duplicate
+      expect(detector.scan()).toBeNull();
+      expect(reports).toHaveLength(1);
+    });
+
+    it('disconnects MutationObserver and rescan interval after MAX_RESCAN_ATTEMPTS for single-stream lectures', () => {
+      vi.useFakeTimers();
+      let observerDisconnected = false;
+      const originalMutationObserver = globalThis.MutationObserver;
+      class FakeMutationObserver {
+        observe(): void {}
+        disconnect(): void {
+          observerDisconnected = true;
+        }
+      }
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = FakeMutationObserver;
+
+      try {
+        const singleStreamScript = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+          Presentation: {
+            Id: 'pres50',
+            Title: 'Camera Only Lecture',
+            Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/only-cam.m3u8' }] }],
+          },
+        })} };`;
+
+        const intervals = new Set<number>();
+        const mockWin = {
+          location: { href: 'https://university.edu/Mediasite/Play/pres50' },
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          setInterval: (fn: () => void, ms: number) => {
+            const id = globalThis.setInterval(fn, ms) as unknown as number;
+            intervals.add(id);
+            return id;
+          },
+          clearInterval: (id: number) => {
+            intervals.delete(id);
+            globalThis.clearInterval(id as unknown as ReturnType<typeof setInterval>);
+          },
+        } as unknown as Window;
+
+        const mockDoc = {
+          readyState: 'complete',
+          documentElement: {},
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: singleStreamScript }] : []),
+        } as unknown as Document;
+
+        const reports: MediasiteReport[] = [];
+        const detector = new MediasiteDetector((r) => reports.push(r), mockDoc, mockWin);
+
+        detector.start();
+        expect(reports).toHaveLength(1);
+        expect(intervals.size).toBe(1);
+        expect(observerDisconnected).toBe(false);
+
+        // Advance past MAX_RESCAN_ATTEMPTS (20 * 2000ms = 40000ms)
+        vi.advanceTimersByTime(20 * 2000);
+
+        expect(reports).toHaveLength(1);
+        expect(intervals.size).toBe(0);
+        expect(observerDisconnected).toBe(true);
+      } finally {
+        (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = originalMutationObserver;
+        vi.useRealTimers();
+      }
     });
   });
 });

@@ -40,6 +40,15 @@ beforeEach(async () => {
  * RECON-B-2 — MediasiteDetector must re-arm after a definitive report.
  * ---------------------------------------------------------------------------------------------- */
 
+const SCRIPT_A_DUAL = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+  Presentation: {
+    Title: 'First presentation',
+    Streams: [
+      { StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/a-cam.m3u8' }] },
+      { StreamType: 1, VideoUrls: [{ Location: 'https://cdn.mediasite.com/a-slides.m3u8' }] },
+    ],
+  },
+})} };`;
 const SCRIPT_A = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
   Presentation: {
     Title: 'First presentation',
@@ -131,13 +140,14 @@ describe('RECON-B-2: MediasiteDetector re-arm', () => {
 
   it('keeps route listeners after a definitive report and reset() re-arms the rescan interval', () => {
     const env = makeMediasiteEnvironment();
-    env.setScripts([{ textContent: SCRIPT_A }]);
+    env.setScripts([{ textContent: SCRIPT_A_DUAL }]);
     const { detector, reports } = makeMediasiteDetector(env);
 
     detector.start();
     expect(reports).toHaveLength(1);
     expect(detector.isReported()).toBe(true);
-    // Mutation/interval observation stops, but SPA route listeners stay attached for re-arming.
+    // Mutation/interval observation stops once >= 2 video streams are found, while SPA route
+    // listeners stay attached for re-arming.
     expect(env.intervalCount()).toBe(0);
     expect(env.listenerCount('hashchange')).toBe(1);
 
