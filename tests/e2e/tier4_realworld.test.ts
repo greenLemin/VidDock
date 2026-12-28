@@ -153,6 +153,10 @@ describe('Tier 4: Real-World Application Scenarios (Full End-to-End Workflows)',
     });
 
     // Step 4: Dispatch dual-stream download job with Side-by-Side layout
+    const toLocalMediaUrl = (publicUrl: string): string => {
+      const parsed = new URL(publicUrl);
+      return `${server.url}${parsed.pathname}${parsed.search}`;
+    };
     const job = new DownloadJob(
       {
         taskId: 'task-mediasite-lecture-202',
@@ -162,8 +166,8 @@ describe('Tier 4: Real-World Application Scenarios (Full End-to-End Workflows)',
         container: 'mp4',
         layout: 'side-by-side',
         tracks: [
-          { type: 'direct', url: presentation!.streams[0]!.urls[0]!.url, label: 'Camera' },
-          { type: 'direct', url: presentation!.streams[1]!.urls[0]!.url, label: 'Screen' },
+          { type: 'direct', url: toLocalMediaUrl(presentation!.streams[0]!.urls[0]!.url), label: 'Camera' },
+          { type: 'direct', url: toLocalMediaUrl(presentation!.streams[1]!.urls[0]!.url), label: 'Screen' },
         ],
         subtitles: [],
         subtitleMode: 'none',
