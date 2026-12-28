@@ -20,6 +20,7 @@ import {
   isActive,
   isHttpUrl,
   isTerminal,
+  orderDualStreamItems,
   sanitizeFilename,
 } from '@viddock/shared';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
@@ -191,6 +192,96 @@ function absoluteAudioUrl(item: MediaItem, ref: string | undefined): string | un
   } catch {
     return undefined;
   }
+}
+
+function buildNativeTrack(
+  item: MediaItem,
+  options: {
+    qualityRef?: string;
+    audioId?: string;
+    label?: string;
+  },
+): NativeTrack {
+  const selectedAudio = item.audioTracks.find((a) => a.id === options.audioId);
+  if (item.kind === 'hls') {
+    return {
+      type: 'hls',
+      url: item.url,
+      variantUrl: hlsVariantUrl(item, options.qualityRef),
+      audioUrl: absoluteAudioUrl(item, selectedAudio?.ref),
+      label: options.label,
+    };
+  }
+  if (item.kind === 'dash') {
+    return {
+      type: 'dash',
+      url: item.url,
+      videoRepId: dashVideoRepId(item, options.qualityRef),
+      audioRepId: dashAudioRepId(item, selectedAudio?.ref),
+      label: options.label,
+    };
+  }
+  return {
+    type: 'direct',
+    url: item.url,
+    label: options.label,
+  };
+}
+
+function buildAudioOnlyNativeTrack(
+  item: MediaItem,
+  options: {
+    qualityRef?: string;
+    audioId?: string;
+    label?: string;
+    resolveSeparateAudio?: boolean;
+  } = {},
+): NativeTrack {
+  const label = options.label ?? 'Audio';
+  if (!options.resolveSeparateAudio) {
+    if (item.kind === 'hls') {
+      return { type: 'hls', url: item.url, label, audioOnly: true };
+    }
+    if (item.kind === 'dash') {
+      return { type: 'dash', url: item.url, label, audioOnly: true };
+    }
+    return { type: 'direct', url: item.url, label, audioOnly: true };
+  }
+
+  const primaryAudio = selectedAudioTrack(item, options.audioId);
+  if (item.kind === 'hls') {
+    const audioUrl = absoluteAudioUrl(item, primaryAudio?.ref);
+    return {
+      type: 'hls',
+      url: audioUrl ?? item.url,
+      ...(audioUrl && audioUrl !== item.url ? { audioUrl } : {}),
+      label,
+      audioOnly: true,
+    };
+  }
+  if (item.kind === 'dash') {
+    if (item.hasVideo && !primaryAudio) {
+      throw new Error('This stream has no separate audio track');
+    }
+    // An audio-only DASH manifest has no renditions: the manifest itself is the audio source.
+    const audioRef = item.hasVideo ? primaryAudio?.ref : (options.qualityRef ?? primaryAudio?.ref);
+    return {
+      type: 'dash',
+      url: item.url,
+      audioRepId: dashAudioRepId(item, audioRef),
+      label,
+      audioOnly: true,
+    };
+  }
+
+  const directAudioUrl = absoluteAudioUrl(item, primaryAudio?.ref);
+  if (directAudioUrl) {
+    return { type: 'direct', url: directAudioUrl, label, audioOnly: true };
+  }
+  if (!item.hasVideo) {
+    return { type: 'direct', url: item.url, label, audioOnly: true };
+  }
+  throw new Error('This stream has no separate audio track');
 }
 
 function filterSubtitles(subtitles: MediaItem['subtitles'], subtitleIds: string[] | undefined): MediaItem['subtitles'] {
@@ -367,6 +458,100 @@ export class TaskCoordinator {
     }
   }
 
+  private resetTaskProgressRates(task: DownloadTask): void {
+    if (!task.progress) return;
+    task.progress.bytesPerSec = 0;
+    task.progress.etaMs = undefined;
+  }
+
+  private markTaskInterrupted(task: DownloadTask, options?: { clearError?: boolean }): void {
+    task.state = 'queued';
+    task.interrupted = true;
+    if (options?.clearError) {
+      task.error = undefined;
+      task.errorCode = undefined;
+    }
+    this.resetTaskProgressRates(task);
+    task.updatedAt = Date.now();
+  }
+
+  /** Submit `download.start` to the native host, recording pending start state and error handling. */
+  private submitNativeDownloadStart(task: DownloadTask, request: NativeDownloadRequest, runId: string): void {
+    this.nativeStartsPending.add(task.id);
+    this.client
+      .sendRequest({
+        type: 'download.start',
+        request,
+      })
+      .catch((err: unknown) => {
+        this.handleNativeStartError(task, err, runId);
+      });
+  }
+
+  /** Register, persist, attach cookies, and dispatch a newly created native download task. */
+  private async provisionAndDispatchNativeTask(
+    task: DownloadTask,
+    request: NativeDownloadRequest,
+    runId: string,
+  ): Promise<void> {
+    const taskId = task.id;
+    // Make the task visible before cookie collection so Cancel can interrupt provisioning.
+    this.provisioningTasks.add(taskId);
+    this.tasks.set(taskId, task);
+    const generation = this.taskGeneration(taskId);
+    this.broadcastTaskUpdate(task);
+    this.syncActiveBadges();
+
+    await this.queueTaskOperation(taskId, async () => {
+      await this.persistTasks();
+      if (this.startInvalidated(taskId, generation)) return;
+
+      await this.attachCookies(request);
+      if (this.startInvalidated(taskId, generation)) return;
+
+      task.updatedAt = Date.now();
+      await this.persistTasks();
+      if (this.startInvalidated(taskId, generation)) return;
+
+      this.submitNativeDownloadStart(task, request, runId);
+    }).finally(() => this.provisioningTasks.delete(taskId));
+  }
+
+  /** Execute a Chrome download request with generation/cancellation guards, delta flushing, and error handling. */
+  private async executeChromeDownload(task: DownloadTask, fileName: string, generation: number): Promise<void> {
+    const isInvalidated = () => this.tasks.get(task.id) !== task || this.startInvalidated(task.id, generation);
+    try {
+      const downloadId = await chrome.downloads.download({
+        url: task.sourceUrl,
+        filename: fileName,
+        saveAs: false,
+      });
+      if (isInvalidated()) {
+        // Cancelled or removed while Chrome was creating the download: stop it before it writes bytes.
+        await chrome.downloads.cancel(downloadId).catch(() => {});
+        return;
+      }
+      task.chromeDownloadId = downloadId;
+      task.state = 'downloading';
+      task.updatedAt = Date.now();
+      this.flushChromeDeltas(task);
+      await this.persistTasks();
+      if (isInvalidated()) return;
+      this.broadcastTaskUpdate(task);
+      this.updateChromePolling();
+    } catch (err: unknown) {
+      if (!isInvalidated()) {
+        task.state = 'failed';
+        task.error = err instanceof Error ? err.message : String(err);
+      }
+      task.updatedAt = Date.now();
+      await this.persistTasks();
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+      this.updateChromePolling();
+    }
+  }
+
   /** Cancel and remove a previous host-side run so a retry cannot be ignored as a duplicate. */
   private async cancelHostRun(taskId: string): Promise<void> {
     try {
@@ -407,13 +592,7 @@ export class TaskCoordinator {
           const taskId = task.id || id;
           if (!task.id) task.id = taskId;
           if (isActive(task.state)) {
-            task.state = 'queued';
-            task.interrupted = true;
-            if (task.progress) {
-              task.progress.bytesPerSec = 0;
-              task.progress.etaMs = undefined;
-            }
-            task.updatedAt = Date.now();
+            this.markTaskInterrupted(task);
           }
           this.tasks.set(taskId, task);
         }
@@ -553,7 +732,7 @@ export class TaskCoordinator {
     params: StartDownloadParams,
     layout: DualStreamLayout,
   ): Promise<{ taskId: string }> {
-    const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const taskId = createTaskId();
     const selectedQuality = primaryItem.qualities.find((q) => q.id === params.qualityId) ?? primaryItem.qualities[0];
     const qualityLabel = selectedQuality?.label || 'Default';
 
@@ -568,27 +747,12 @@ export class TaskCoordinator {
       site: siteFromPageUrl(primaryItem.pageUrl),
     });
 
-    const videoItems = groupItems.filter((m) => m.hasVideo);
+    const videoItems = orderDualStreamItems(
+      groupItems.filter((m) => m.hasVideo),
+      layout,
+      (m) => `${m.trackLabel || ''} ${m.title || ''}`,
+    );
     const audioItems = groupItems.filter((m) => !m.hasVideo && m.hasAudio);
-
-    const getScore = (m: MediaItem) => {
-      const text = `${m.trackLabel || ''} ${m.title || ''}`;
-      let score = 0;
-      if (/slide|presentation|screen|content|secondary|type\s*1/i.test(text)) score += 100;
-      if (/camera|presenter|primary|type\s*0/i.test(text)) score -= 100;
-      return score;
-    };
-
-    if (layout === 'pip' && videoItems.length >= 2) {
-      videoItems.sort((a, b) => getScore(b) - getScore(a));
-    } else if (layout === 'side-by-side' && videoItems.length > 2) {
-      const sorted = [...videoItems].sort((a, b) => getScore(b) - getScore(a));
-      const slidesItem = sorted[0]!;
-      const cameraItem = sorted[sorted.length - 1]!;
-      const rest = sorted.slice(1, -1);
-      videoItems.length = 0;
-      videoItems.push(cameraItem, slidesItem, ...rest);
-    }
 
     const tracks: NativeTrack[] = [];
     for (const vItem of videoItems) {
@@ -596,58 +760,21 @@ export class TaskCoordinator {
         vItem.id === primaryItem.id
           ? (vItem.qualities.find((x) => x.id === params.qualityId) ?? vItem.qualities[0])
           : vItem.qualities[0];
-      const selectedAudio = vItem.audioTracks.find((a) => a.id === params.audioId);
-      const audioUrl = absoluteAudioUrl(vItem, selectedAudio?.ref);
-      const audioRepId = dashAudioRepId(vItem, selectedAudio?.ref);
-
-      if (vItem.kind === 'hls') {
-        tracks.push({
-          type: 'hls',
-          url: vItem.url,
-          variantUrl: hlsVariantUrl(vItem, q?.ref),
-          audioUrl,
+      tracks.push(
+        buildNativeTrack(vItem, {
+          qualityRef: q?.ref,
+          audioId: params.audioId,
           label: vItem.trackLabel || vItem.title,
-        });
-      } else if (vItem.kind === 'dash') {
-        tracks.push({
-          type: 'dash',
-          url: vItem.url,
-          videoRepId: dashVideoRepId(vItem, q?.ref),
-          audioRepId,
-          label: vItem.trackLabel || vItem.title,
-        });
-      } else {
-        tracks.push({
-          type: 'direct',
-          url: vItem.url,
-          label: vItem.trackLabel || vItem.title,
-        });
-      }
+        }),
+      );
     }
 
     for (const aItem of audioItems) {
-      if (aItem.kind === 'hls') {
-        tracks.push({
-          type: 'hls',
-          url: aItem.url,
+      tracks.push(
+        buildAudioOnlyNativeTrack(aItem, {
           label: aItem.trackLabel || 'Audio',
-          audioOnly: true,
-        });
-      } else if (aItem.kind === 'dash') {
-        tracks.push({
-          type: 'dash',
-          url: aItem.url,
-          label: aItem.trackLabel || 'Audio',
-          audioOnly: true,
-        });
-      } else {
-        tracks.push({
-          type: 'direct',
-          url: aItem.url,
-          label: aItem.trackLabel || 'Audio',
-          audioOnly: true,
-        });
-      }
+        }),
+      );
     }
 
     const subtitlesMap = new Map<string, NativeSubtitle>();
@@ -709,33 +836,7 @@ export class TaskCoordinator {
       updatedAt: Date.now(),
     };
 
-    this.provisioningTasks.add(taskId);
-    this.tasks.set(taskId, task);
-    const generation = this.taskGeneration(taskId);
-    this.broadcastTaskUpdate(task);
-    this.syncActiveBadges();
-
-    await this.queueTaskOperation(taskId, async () => {
-      await this.persistTasks();
-      if (this.startInvalidated(taskId, generation)) return;
-
-      await this.attachCookies(nativeRequest);
-      if (this.startInvalidated(taskId, generation)) return;
-
-      task.updatedAt = Date.now();
-      await this.persistTasks();
-      if (this.startInvalidated(taskId, generation)) return;
-
-      this.nativeStartsPending.add(taskId);
-      this.client
-        .sendRequest({
-          type: 'download.start',
-          request: nativeRequest,
-        })
-        .catch((err: unknown) => {
-          this.handleNativeStartError(task, err, runId);
-        });
-    }).finally(() => this.provisioningTasks.delete(taskId));
+    await this.provisionAndDispatchNativeTask(task, nativeRequest, runId);
 
     return { taskId };
   }
@@ -745,7 +846,7 @@ export class TaskCoordinator {
     params: StartDownloadParams,
     layout?: DualStreamLayout,
   ): Promise<{ taskId: string }> {
-    const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const taskId = createTaskId();
     const isAudioOnly =
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
     const selectedQuality = item.qualities.find((q) => q.id === params.qualityId) ?? item.qualities[0];
@@ -797,114 +898,27 @@ export class TaskCoordinator {
         await this.persistTasks();
         if (this.startInvalidated(taskId, generation)) return;
 
-        try {
-          const downloadId = await chrome.downloads.download({
-            url: item.url,
-            filename: fileName,
-            saveAs: false,
-          });
-          if (this.startInvalidated(taskId, generation)) {
-            // Cancelled while Chrome was creating the download: stop it before it writes bytes.
-            await chrome.downloads.cancel(downloadId).catch(() => {});
-            return;
-          }
-          task.chromeDownloadId = downloadId;
-          task.state = 'downloading';
-          task.updatedAt = Date.now();
-          this.flushChromeDeltas(task);
-          await this.persistTasks();
-          if (this.startInvalidated(taskId, generation)) return;
-          this.broadcastTaskUpdate(task);
-          this.updateChromePolling();
-        } catch (err: unknown) {
-          if (!this.startInvalidated(taskId, generation)) {
-            task.state = 'failed';
-            task.error = err instanceof Error ? err.message : String(err);
-          }
-          task.updatedAt = Date.now();
-          await this.persistTasks();
-          this.broadcastTaskUpdate(task);
-          this.syncActiveBadges();
-          this.updateChromePolling();
-        }
+        await this.executeChromeDownload(task, fileName, generation);
       });
       return { taskId };
     }
 
     // Engine: native companion
     const pageUrl = item.pageUrl || '';
-    const tracks: NativeTrack[] = [];
-
-    if (isAudioOnly) {
-      const primaryAudio = selectedAudioTrack(item, params.audioId);
-
-      if (item.kind === 'hls') {
-        const audioUrl = absoluteAudioUrl(item, primaryAudio?.ref);
-        tracks.push({
-          type: 'hls',
-          url: audioUrl ?? item.url,
-          ...(audioUrl && audioUrl !== item.url ? { audioUrl } : {}),
-          label: 'Audio',
-          audioOnly: true,
-        });
-      } else if (item.kind === 'dash') {
-        if (item.hasVideo && !primaryAudio) {
-          throw new Error('This stream has no separate audio track');
-        }
-        // An audio-only DASH manifest has no renditions: the manifest itself is the audio source.
-        const audioRef = item.hasVideo ? primaryAudio?.ref : (selectedQuality?.ref ?? primaryAudio?.ref);
-        tracks.push({
-          type: 'dash',
-          url: item.url,
-          audioRepId: dashAudioRepId(item, audioRef),
-          label: 'Audio',
-          audioOnly: true,
-        });
-      } else {
-        const directAudioUrl = absoluteAudioUrl(item, primaryAudio?.ref);
-        if (directAudioUrl) {
-          tracks.push({
-            type: 'direct',
-            url: directAudioUrl,
+    const tracks: NativeTrack[] = [
+      isAudioOnly
+        ? buildAudioOnlyNativeTrack(item, {
+            qualityRef: selectedQuality?.ref,
+            audioId: params.audioId,
             label: 'Audio',
-            audioOnly: true,
-          });
-        } else if (!item.hasVideo) {
-          tracks.push({
-            type: 'direct',
-            url: item.url,
-            label: 'Audio',
-            audioOnly: true,
-          });
-        } else {
-          throw new Error('This stream has no separate audio track');
-        }
-      }
-    } else if (item.kind === 'hls') {
-      const selectedAudio = item.audioTracks.find((a) => a.id === params.audioId);
-      tracks.push({
-        type: 'hls',
-        url: item.url,
-        variantUrl: hlsVariantUrl(item, selectedQuality?.ref),
-        audioUrl: absoluteAudioUrl(item, selectedAudio?.ref),
-        label: item.trackLabel,
-      });
-    } else if (item.kind === 'dash') {
-      const selectedAudio = item.audioTracks.find((a) => a.id === params.audioId);
-      tracks.push({
-        type: 'dash',
-        url: item.url,
-        videoRepId: dashVideoRepId(item, selectedQuality?.ref),
-        audioRepId: dashAudioRepId(item, selectedAudio?.ref),
-        label: item.trackLabel,
-      });
-    } else {
-      tracks.push({
-        type: 'direct',
-        url: item.url,
-        label: item.trackLabel,
-      });
-    }
+            resolveSeparateAudio: true,
+          })
+        : buildNativeTrack(item, {
+            qualityRef: selectedQuality?.ref,
+            audioId: params.audioId,
+            label: item.trackLabel,
+          }),
+    ];
 
     const subtitles: NativeSubtitle[] = filterSubtitles(item.subtitles, params.subtitleIds).map((subtitle) => ({
       url: subtitle.url,
@@ -957,34 +971,7 @@ export class TaskCoordinator {
       updatedAt: Date.now(),
     };
 
-    // Make the task visible before cookie collection so Cancel can interrupt provisioning.
-    this.provisioningTasks.add(taskId);
-    this.tasks.set(taskId, task);
-    const generation = this.taskGeneration(taskId);
-    this.broadcastTaskUpdate(task);
-    this.syncActiveBadges();
-
-    await this.queueTaskOperation(taskId, async () => {
-      await this.persistTasks();
-      if (this.startInvalidated(taskId, generation)) return;
-
-      await this.attachCookies(nativeRequest);
-      if (this.startInvalidated(taskId, generation)) return;
-
-      task.updatedAt = Date.now();
-      await this.persistTasks();
-      if (this.startInvalidated(taskId, generation)) return;
-
-      this.nativeStartsPending.add(taskId);
-      this.client
-        .sendRequest({
-          type: 'download.start',
-          request: nativeRequest,
-        })
-        .catch((err: unknown) => {
-          this.handleNativeStartError(task, err, runId);
-        });
-    }).finally(() => this.provisioningTasks.delete(taskId));
+    await this.provisionAndDispatchNativeTask(task, nativeRequest, runId);
 
     return { taskId };
   }
@@ -1122,10 +1109,7 @@ export class TaskCoordinator {
         chrome.downloads.cancel(task.chromeDownloadId).catch(() => {});
       }
       task.state = 'cancelled';
-      if (task.progress) {
-        task.progress.bytesPerSec = 0;
-        task.progress.etaMs = undefined;
-      }
+      this.resetTaskProgressRates(task);
       task.updatedAt = Date.now();
       await this.persistTasks();
       this.broadcastTaskUpdate(task);
@@ -1198,10 +1182,7 @@ export class TaskCoordinator {
     task.error = undefined;
     task.errorCode = undefined;
     task.interrupted = false;
-    if (task.progress) {
-      task.progress.bytesPerSec = 0;
-      task.progress.etaMs = undefined;
-    }
+    this.resetTaskProgressRates(task);
     task.updatedAt = Date.now();
     await this.persistTasks();
     if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
@@ -1215,35 +1196,7 @@ export class TaskCoordinator {
     // The new attempt is ready: stop suppressing host/download events for this task.
     this.cancelledByUser.delete(task.id);
 
-    try {
-      const downloadId = await chrome.downloads.download({
-        url: task.sourceUrl,
-        filename: fileName,
-        saveAs: false,
-      });
-      if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) {
-        await chrome.downloads.cancel(downloadId).catch(() => {});
-        return;
-      }
-      task.chromeDownloadId = downloadId;
-      task.state = 'downloading';
-      task.updatedAt = Date.now();
-      this.flushChromeDeltas(task);
-      await this.persistTasks();
-      if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
-      this.broadcastTaskUpdate(task);
-      this.updateChromePolling();
-    } catch (err: unknown) {
-      if (!this.generationChanged(task.id, generation)) {
-        task.state = 'failed';
-        task.error = err instanceof Error ? err.message : String(err);
-      }
-      task.updatedAt = Date.now();
-      await this.persistTasks();
-      this.broadcastTaskUpdate(task);
-      this.syncActiveBadges();
-      this.updateChromePolling();
-    }
+    await this.executeChromeDownload(task, fileName, generation);
   }
 
   /** Rebuild a persisted native request from the task when no full request was saved. */
@@ -1301,10 +1254,7 @@ export class TaskCoordinator {
     task.error = undefined;
     task.errorCode = undefined;
     task.interrupted = false;
-    if (task.progress) {
-      task.progress.bytesPerSec = 0;
-      task.progress.etaMs = undefined;
-    }
+    this.resetTaskProgressRates(task);
     task.updatedAt = Date.now();
     await this.persistTasks();
     if (this.tasks.get(task.id) !== task || this.generationChanged(task.id, generation)) return;
@@ -1314,14 +1264,7 @@ export class TaskCoordinator {
 
     // The new attempt is ready: stop suppressing host updates, then send without further awaits.
     this.cancelledByUser.delete(task.id);
-    this.client
-      .sendRequest({
-        type: 'download.start',
-        request,
-      })
-      .catch((err: unknown) => {
-        this.handleNativeStartError(task, err, runId);
-      });
+    this.submitNativeDownloadStart(task, request, runId);
   }
 
   /**
@@ -1366,10 +1309,7 @@ export class TaskCoordinator {
     task.error = undefined;
     task.errorCode = undefined;
     task.interrupted = true;
-    if (task.progress) {
-      task.progress.bytesPerSec = 0;
-      task.progress.etaMs = undefined;
-    }
+    this.resetTaskProgressRates(task);
     task.updatedAt = Date.now();
     await this.persistTasks();
     if (this.tasks.get(task.id) !== task || task.runId !== runId) return;
@@ -1381,15 +1321,7 @@ export class TaskCoordinator {
 
     // The new attempt is ready: stop suppressing host updates, then send without further awaits.
     this.cancelledByUser.delete(task.id);
-    this.nativeStartsPending.add(task.id);
-    this.client
-      .sendRequest({
-        type: 'download.start',
-        request,
-      })
-      .catch((err: unknown) => {
-        this.handleNativeStartError(task, err, runId);
-      });
+    this.submitNativeDownloadStart(task, request, runId);
   }
 
   /**
@@ -1573,15 +1505,7 @@ export class TaskCoordinator {
           changed = true;
           this.broadcastTaskUpdate(task);
 
-          this.nativeStartsPending.add(task.id);
-          this.client
-            .sendRequest({
-              type: 'download.start',
-              request: task.request,
-            })
-            .catch((err: unknown) => {
-              this.handleNativeStartError(task, err, runId);
-            });
+          this.submitNativeDownloadStart(task, task.request, runId);
         } finally {
           this.resumeInFlight.delete(task.id);
         }
@@ -1599,14 +1523,7 @@ export class TaskCoordinator {
     if (this.cancelledByUser.has(task.id) || isTerminal(task.state)) return;
     if (!this.nativeConnected) {
       // The host went away before acknowledging the request: keep the task resumable.
-      task.state = 'queued';
-      task.interrupted = true;
-      task.error = undefined;
-      task.errorCode = undefined;
-      if (task.progress) {
-        task.progress.bytesPerSec = 0;
-        task.progress.etaMs = undefined;
-      }
+      this.markTaskInterrupted(task, { clearError: true });
     } else {
       task.state = 'failed';
       task.error = err instanceof Error ? err.message : String(err);
@@ -2095,13 +2012,7 @@ export class TaskCoordinator {
         // Abort any in-flight start that was provisioning while the host went away.
         this.bumpTaskGeneration(task.id);
         if (!isActive(task.state)) continue;
-        task.state = 'queued';
-        task.interrupted = true;
-        if (task.progress) {
-          task.progress.bytesPerSec = 0;
-          task.progress.etaMs = undefined;
-        }
-        task.updatedAt = Date.now();
+        this.markTaskInterrupted(task);
         this.broadcastTaskUpdate(task);
         changed = true;
       }

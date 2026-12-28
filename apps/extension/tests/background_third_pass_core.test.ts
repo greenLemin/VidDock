@@ -524,6 +524,36 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       await vi.waitFor(() => expect(startsFor()).toHaveLength(2));
     });
 
+    it('prevents duplicate download.start when resumeQueuedTasks runs after restartNativeTask before host ack', async () => {
+      const request = makeNativeRequest('retry_pending_dup');
+      await chrome.storage.local.set({
+        tasks: {
+          retry_pending_dup: makeTask({
+            id: 'retry_pending_dup',
+            state: 'failed',
+            error: 'Previous failure',
+            request,
+            runId: 'run_prev',
+          }),
+        },
+      });
+
+      const client = new MockNativeClient();
+      client.connected = true;
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await coordinator.handleTaskAction('retry_pending_dup', 'retry');
+      expect(coordinator.getTask('retry_pending_dup')?.state).toBe('queued');
+
+      // Recovery passes running before the host acknowledges the retry must not double-submit.
+      await Promise.all([coordinator.resumeQueuedTasks(), coordinator.resumeQueuedTasks()]);
+      await coordinator.resumeQueuedTasks();
+
+      const startsFor = () => client.startRequests().filter((sent) => sent.taskId === 'retry_pending_dup');
+      expect(startsFor()).toHaveLength(1);
+    });
+
     it('sends a periodic hello only while a native task is active', async () => {
       vi.useFakeTimers();
       const client = new MockNativeClient();
