@@ -65,6 +65,8 @@ export interface PlanContext {
   workDir: string;
   signal: AbortSignal;
   trackIndex: number;
+  /** When true, fall back to a muxed rendition for audio-only extraction if no separate audio track exists. */
+  extractAudio?: boolean;
 }
 
 export const pad = (n: number) => String(n).padStart(6, '0');
@@ -219,6 +221,18 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
       const audioPlan = await planHlsMedia(variant.url, 'audio', 'audio', ctx);
       audioPlan.label = track.label || 'Audio';
       return { label: track.label, streams: [audioPlan], durationSec: audioPlan.durationSec };
+    }
+    if (ctx.extractAudio === true) {
+      const variant =
+        requestedVariant ??
+        pickQuality(
+          pl.variants.map((v) => ({ ...v })),
+          'best',
+        );
+      if (!variant) throw new UserFacingError('Master playlist has no variants', 'BAD_PLAYLIST');
+      const muxedPlan = await planHlsMedia(variant.url, 'muxed', 'main', ctx);
+      muxedPlan.label = track.label || 'Audio';
+      return { label: track.label, streams: [muxedPlan], durationSec: muxedPlan.durationSec };
     }
     throw new UserFacingError(
       'Audio-only download was requested, but this HLS master playlist has no separate audio rendition',
@@ -427,17 +441,6 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
   const p0VideoReps = p0Adaptations.filter((a) => a.contentType === 'video').flatMap((a) => a.representations);
   const p0AudioReps = p0Adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations);
 
-  let p0Video: DashRepresentation | undefined;
-  if (!track.audioOnly && p0VideoReps.length > 0) {
-    if (track.videoRepId) {
-      p0Video = p0VideoReps.find((r) => r.id === track.videoRepId);
-      if (!p0Video)
-        throw new UserFacingError(`Video representation "${track.videoRepId}" not found in manifest`, 'BAD_MANIFEST');
-    } else {
-      p0Video = sortQualities(p0VideoReps)[0];
-    }
-  }
-
   let p0Audio: DashRepresentation | undefined;
   if (track.audioRepId) {
     p0Audio = p0AudioReps.find((r) => r.id === track.audioRepId);
@@ -445,6 +448,18 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
       throw new UserFacingError(`Audio representation "${track.audioRepId}" not found in manifest`, 'BAD_MANIFEST');
   } else if (p0AudioReps.length > 0) {
     p0Audio = [...p0AudioReps].sort((a, b) => b.bandwidth - a.bandwidth)[0];
+  }
+
+  let p0Video: DashRepresentation | undefined;
+  const needMuxedFallbackForAudio = track.audioOnly === true && !p0Audio && ctx.extractAudio === true;
+  if ((!track.audioOnly || needMuxedFallbackForAudio) && p0VideoReps.length > 0) {
+    if (track.videoRepId) {
+      p0Video = p0VideoReps.find((r) => r.id === track.videoRepId);
+      if (!p0Video)
+        throw new UserFacingError(`Video representation "${track.videoRepId}" not found in manifest`, 'BAD_MANIFEST');
+    } else {
+      p0Video = sortQualities(p0VideoReps)[0];
+    }
   }
 
   if (!p0Video && !p0Audio) throw new UserFacingError('Manifest has no downloadable representations', 'BAD_MANIFEST');
@@ -527,7 +542,10 @@ async function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: 
   const ext = mediaTypeExt(track.url, 'mp4');
   const safeExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : 'mp4';
   const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
-  const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
+  const isAudio =
+    isAudioExt ||
+    (track.audioOnly === true && !ctx.extractAudio) ||
+    (!ctx.extractAudio && /audio|mic|sound/i.test(track.label || ''));
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
   await fs.promises.mkdir(dir, { recursive: true });
   const file = path.join(dir, `direct.${safeExt}`);

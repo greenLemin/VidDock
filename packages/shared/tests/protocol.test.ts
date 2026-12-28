@@ -231,5 +231,29 @@ describe('validateDownloadRequest', () => {
         }),
       ).toThrow('audioOnly must be a boolean');
     });
+
+    it('accepts m4a and mp3 containers and validates extractAudio and transcode flags', () => {
+      const m4a = validateDownloadRequest({ ...baseRequest, container: 'm4a', extractAudio: true });
+      expect(m4a.container).toBe('m4a');
+      expect(m4a.extractAudio).toBe(true);
+      expect(m4a.transcode).toBeUndefined();
+
+      const mp3 = validateDownloadRequest({ ...baseRequest, container: 'mp3', extractAudio: true, transcode: false });
+      expect(mp3.container).toBe('mp3');
+      expect(mp3.extractAudio).toBe(true);
+      expect(mp3.transcode).toBe(false);
+
+      const compatMp4 = validateDownloadRequest({ ...baseRequest, container: 'mp4', transcode: true });
+      expect(compatMp4.container).toBe('mp4');
+      expect(compatMp4.transcode).toBe(true);
+
+      expect(() => validateDownloadRequest({ ...baseRequest, extractAudio: 'yes' as unknown as boolean })).toThrow(
+        'Invalid request: extractAudio must be a boolean',
+      );
+
+      expect(() => validateDownloadRequest({ ...baseRequest, transcode: 1 as unknown as boolean })).toThrow(
+        'Invalid request: transcode must be a boolean',
+      );
+    });
   });
 });

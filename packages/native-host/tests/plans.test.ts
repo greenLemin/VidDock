@@ -582,4 +582,87 @@ video_1080p.m3u8`;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('planTrack falls back to muxed HLS variant when audioOnly and extractAudio are true with no separate audio', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-hls-muxed-extract-'));
+    const mediaPlaylist = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+seg0.ts
+#EXT-X-ENDLIST`;
+    const masterPlaylist = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+video_720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+video_1080p.m3u8`;
+    const mockClient = {
+      getText: async (url: string) => ({
+        text: url.includes('master.m3u8') ? masterPlaylist : mediaPlaylist,
+        finalUrl: url,
+      }),
+    } as unknown as HttpClient;
+
+    try {
+      // Without extractAudio, muxed master throws NO_AUDIO_RENDITION.
+      await expect(
+        planTrack(
+          { type: 'hls', url: 'https://example.com/master.m3u8', audioOnly: true },
+          { client: mockClient, workDir: tmpDir, signal: new AbortController().signal, trackIndex: 0 },
+        ),
+      ).rejects.toMatchObject({ code: 'NO_AUDIO_RENDITION' });
+
+      // With extractAudio, muxed master falls back to a muxed variant so FFmpeg can strip video.
+      const extracted = await planTrack(
+        { type: 'hls', url: 'https://example.com/master.m3u8', audioOnly: true },
+        {
+          client: mockClient,
+          workDir: tmpDir,
+          signal: new AbortController().signal,
+          trackIndex: 1,
+          extractAudio: true,
+        },
+      );
+      expect(extracted.streams).toHaveLength(1);
+      expect(extracted.streams[0]!.kind).toBe('muxed');
+      expect(extracted.streams[0]!.parts[0]!.url).toBe('https://example.com/seg0.ts');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('planTrack falls back to muxed DASH video representation when audioOnly and extractAudio are true with no separate audio', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-dash-muxed-extract-'));
+    const muxedMpd = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">
+  <Period id="0">
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.64001f,mp4a.40.2">
+      <Representation id="muxed_720" bandwidth="2000000" width="1280" height="720">
+        <SegmentTemplate timescale="1000" initialization="init.mp4" media="m-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="2000" r="4" /></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const mockClient = {
+      getText: async (url: string) => ({ text: muxedMpd, finalUrl: url }),
+    } as unknown as HttpClient;
+
+    try {
+      const plan = await planTrack(
+        { type: 'dash', url: 'https://example.com/muxed.mpd', audioOnly: true },
+        {
+          client: mockClient,
+          workDir: tmpDir,
+          signal: new AbortController().signal,
+          trackIndex: 0,
+          extractAudio: true,
+        },
+      );
+      expect(plan.streams).toHaveLength(1);
+      expect(plan.streams[0]!.parts.some((p) => p.url.includes('m-'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

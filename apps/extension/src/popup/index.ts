@@ -1,5 +1,6 @@
 import type {
   BgResponse,
+  Container,
   DownloadTask,
   DualStreamLayout,
   LiveMode,
@@ -36,6 +37,29 @@ export function selectPreferredQuality(qualities: readonly Quality[], preferred:
 /** Default subtitle choice for an item, honoring Settings.subtitleMode. */
 export function defaultSubtitleSelection(subtitleMode: Settings['subtitleMode'] | undefined): 'all' | 'none' {
   return subtitleMode === 'none' ? 'none' : 'all';
+}
+
+export type OutputFormatChoice = 'auto' | 'mp4' | 'mp4-compat' | 'mkv' | 'webm' | 'm4a' | 'mp3';
+
+/** Resolve a popup format picker selection into StartDownloadParams fields. */
+export function resolveFormatSelection(
+  formatChoice: OutputFormatChoice,
+  chosenQuality?: string,
+): { container: Container; extractAudio: boolean; transcode: boolean } {
+  if (formatChoice === 'mp3') {
+    return { container: 'mp3', extractAudio: true, transcode: false };
+  }
+  if (formatChoice === 'm4a') {
+    return { container: 'm4a', extractAudio: true, transcode: false };
+  }
+  if (formatChoice === 'mp4-compat') {
+    return { container: 'mp4', extractAudio: false, transcode: true };
+  }
+  return {
+    container: formatChoice,
+    extractAudio: chosenQuality === 'audio-only',
+    transcode: false,
+  };
 }
 
 /** Escape a value before interpolating it into a quoted attribute selector. */
@@ -190,6 +214,7 @@ initColorTheme();
 export class PopupController {
   private state: PopupState | null = null;
   private selectedQualities = new Map<string, string>();
+  private selectedFormats = new Map<string, OutputFormatChoice>();
   private selectedSubtitles = new Map<string, string>();
   private selectedLayouts = new Map<string, DualStreamLayout>();
   private selectedLiveModes = new Map<string, LiveMode>();
@@ -1212,12 +1237,12 @@ export class PopupController {
       this.state?.settings?.preferredQuality ?? 'best',
     );
 
-    // Audio extraction is only meaningful when a separate audio rendition
-    // exists, or when the item itself is already audio-only.
+    // Audio extraction is available for any non-live stream with audio
+    // (preferring separate audio renditions when present and extracting from muxed streams otherwise).
     const canOfferAudioOnly =
       !item.isLive &&
       (item as unknown as { type?: string }).type !== 'audio' &&
-      (item.audioTracks.length > 0 || !item.hasVideo);
+      (item.audioTracks.length > 0 || item.hasAudio || !item.hasVideo);
 
     const rememberedQuality = this.selectedQualities.get(item.id);
     const selectedQ =
@@ -1263,11 +1288,61 @@ export class PopupController {
     }
     controlsRow.appendChild(selectWrapper);
 
-    let subtitleControlAdded = false;
+    // Per-Item Output Format Picker
+    const formatWrapper = document.createElement('div');
+    formatWrapper.className = 'select-wrapper format-wrapper';
+
+    const formatSelect = document.createElement('select');
+    formatSelect.className = 'select-apple format-select';
+    formatSelect.setAttribute('aria-label', `Output format for ${item.title}`);
+
+    const formatOptions: { value: OutputFormatChoice; label: string }[] = [
+      { value: 'auto', label: 'Auto' },
+      { value: 'mp4', label: 'MP4' },
+      ...(!item.isLive ? [{ value: 'mp4-compat' as const, label: 'MP4 (Compatible)' }] : []),
+      { value: 'mkv', label: 'MKV' },
+      { value: 'webm', label: 'WebM' },
+      ...(!item.isLive && (item.audioTracks.length > 0 || item.hasAudio || !item.hasVideo)
+        ? [
+            { value: 'm4a' as const, label: 'Audio (M4A)' },
+            { value: 'mp3' as const, label: 'Audio (MP3)' },
+          ]
+        : []),
+    ];
+
+    const globalContainer = (this.state?.settings?.container ?? 'auto') as OutputFormatChoice;
+    const rememberedFormat = this.selectedFormats.get(item.id);
+    const selectedFormat: OutputFormatChoice =
+      rememberedFormat && formatOptions.some((o) => o.value === rememberedFormat)
+        ? rememberedFormat
+        : formatOptions.some((o) => o.value === globalContainer)
+          ? globalContainer
+          : 'auto';
+
+    for (const f of formatOptions) {
+      const opt = document.createElement('option');
+      opt.value = f.value;
+      opt.textContent = f.label;
+      if (f.value === selectedFormat) opt.selected = true;
+      formatSelect.appendChild(opt);
+    }
+
+    formatSelect.addEventListener('change', () => {
+      this.selectedFormats.set(item.id, formatSelect.value as OutputFormatChoice);
+    });
+    formatSelect.setAttribute(FOCUS_KEY_ATTR, 'format');
+    formatSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
+
+    const formatChevron = document.createElement('span');
+    formatChevron.className = 'select-chevron';
+    formatChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+    formatWrapper.appendChild(formatSelect);
+    formatWrapper.appendChild(formatChevron);
+    controlsRow.appendChild(formatWrapper);
 
     // Subtitle Track Selection
     if (item.subtitles && item.subtitles.length > 0) {
-      subtitleControlAdded = true;
       const subWrapper = document.createElement('div');
       subWrapper.className = 'select-wrapper subtitle-wrapper';
 
@@ -1314,9 +1389,6 @@ export class PopupController {
       controlsRow.appendChild(subWrapper);
     }
 
-    if (!subtitleControlAdded && selectWrapper.classList.contains('hidden')) {
-      controlsRow.classList.add('hidden');
-    }
     card.appendChild(controlsRow);
 
     // Mediasite Layout Selector if applicable
@@ -2102,6 +2174,15 @@ export class PopupController {
       this.state?.settings?.preferredQuality ?? 'best',
     );
     const chosenQuality = this.selectedQualities.get(item.id) || preferredQuality?.id || qualities[0]?.id;
+    const domFormat = targetCard?.querySelector
+      ? ((targetCard.querySelector('select.format-select') as HTMLSelectElement | null)?.value as
+          OutputFormatChoice | undefined)
+      : undefined;
+    const defaultFormat = (this.state?.settings?.container ?? 'auto') as OutputFormatChoice;
+    const chosenFormat: OutputFormatChoice = this.selectedFormats.get(item.id) || domFormat || defaultFormat;
+    const resolvedFormat = resolveFormatSelection(chosenFormat, chosenQuality);
+    const hasExplicitFormat = this.selectedFormats.has(item.id) || resolvedFormat.container !== 'auto';
+
     const activeSegment = targetCard?.querySelector
       ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
       : null;
@@ -2123,7 +2204,10 @@ export class PopupController {
       itemId: item.id,
       qualityId: chosenQuality,
       selectedQuality: chosenQuality,
-      audioOnly: chosenQuality === 'audio-only',
+      audioOnly: chosenQuality === 'audio-only' || resolvedFormat.extractAudio,
+      ...(hasExplicitFormat ? { container: resolvedFormat.container } : {}),
+      ...(resolvedFormat.extractAudio ? { extractAudio: true } : {}),
+      ...(resolvedFormat.transcode ? { transcode: true } : {}),
       layout: chosenLayout,
       liveMode,
       liveDurationSeconds,

@@ -19,6 +19,10 @@ export interface StartDownloadParams {
   audioId?: string;
   subtitleIds?: string[];
   container?: Settings['container'];
+  /** When true, strip video and output audio-only (extracting from muxed streams if needed). */
+  extractAudio?: boolean;
+  /** When true, transcode incompatible codecs to match the requested container. */
+  transcode?: boolean;
   /** Download every feed of a presentation group into one multi-track file. */
   mergeGroup?: boolean;
   /** Dual-stream layout for multi-track presentations (default: multi-track). */

@@ -174,7 +174,7 @@ export interface DownloadTask extends TaskInfo {
   interrupted?: boolean;
 }
 
-export type Container = 'auto' | 'mp4' | 'mkv' | 'webm';
+export type Container = 'auto' | 'mp4' | 'mkv' | 'webm' | 'm4a' | 'mp3';
 
 export interface RequestHeaders {
   /**
@@ -246,6 +246,10 @@ export interface NativeDownloadRequest {
   expectedDurationSec?: number;
   /** Dual-stream layout for multi-track presentations (default: multi-track). */
   layout?: DualStreamLayout;
+  /** When true, strip video and output audio-only (extracting from muxed streams if needed). */
+  extractAudio?: boolean;
+  /** When true, transcode incompatible codecs to match the requested container (e.g. MP4 -> H.264/AAC). */
+  transcode?: boolean;
 }
 
 export interface Settings {

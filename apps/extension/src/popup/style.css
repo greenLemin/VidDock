@@ -309,7 +309,7 @@ body {
 
 .media-controls-row .select-wrapper,
 .subtitle-select-wrapper {
-  flex: 1;
+  flex: 1 1 112px;
   min-width: 0;
   position: relative;
   display: inline-block;

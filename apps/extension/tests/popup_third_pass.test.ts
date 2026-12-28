@@ -869,11 +869,17 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
     it('hides a single-choice quality select while keeping it addressable in the DOM', () => {
       const controller = new PopupController();
       const single = internals(controller).createMediaCard(
-        mediaItem({ id: 'single-quality', qualities: [{ id: 'q0', label: '720p', height: 720, ref: 'x' }] }),
+        mediaItem({
+          id: 'single-quality',
+          hasAudio: false,
+          qualities: [{ id: 'q0', label: '720p', height: 720, ref: 'x' }],
+        }),
       );
       const wrapper = single.querySelector('.select-wrapper')!;
       expect(wrapper.classList.contains('hidden')).toBe(true);
-      expect(single.querySelector('.media-controls-row')!.classList.contains('hidden')).toBe(true);
+      // Format picker remains visible in controlsRow even when the single-choice quality select is hidden.
+      expect(single.querySelector('.media-controls-row')!.classList.contains('hidden')).toBe(false);
+      expect(single.querySelector('select.format-select')).not.toBeNull();
       // Compatibility: harness/controller lookups still find the select.
       expect(single.querySelector('select.select-apple')).not.toBeNull();
 

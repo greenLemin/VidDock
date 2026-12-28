@@ -1255,6 +1255,152 @@ seg_init_0.ts
     30_000,
   );
 
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'extracts verified MP3 audio from a muxed direct MP4 stream with no video stream',
+    async () => {
+      const root = await ensureFixtures();
+      const fixtureServer = await new TestServer(root).start();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-muxed-mp3-'));
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+      try {
+        const job = new DownloadJob(
+          {
+            taskId: 'job_muxed_direct_mp3',
+            title: 'Muxed Direct MP3',
+            fileName: 'muxed_direct_mp3',
+            container: 'mp3',
+            extractAudio: true,
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: tmpDir,
+            tracks: [{ type: 'direct', url: `${fixtureServer.url}/sample.mp4`, audioOnly: true }],
+            options: { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 2 },
+          },
+          { workRoot: tmpDir, ffmpeg: ffmpegBin, ffprobe: ffprobeBin, onUpdate: () => {} },
+        );
+        await job.run();
+        expect(job.state).toBe('completed');
+        expect(job.info.outputPath).toMatch(/\.mp3$/);
+        const info = await probe(ffprobeBin!, job.info.outputPath!);
+        expect(info.streams.filter((s) => s.codec_type === 'video')).toHaveLength(0);
+        expect(info.streams.find((s) => s.codec_type === 'audio')?.codec_name).toBe('mp3');
+      } finally {
+        await fixtureServer.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'extracts verified M4A audio from a muxed HLS stream with no separate audio rendition',
+    async () => {
+      const root = await ensureFixtures();
+      const fixtureServer = await new TestServer(root).start();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-muxed-hls-m4a-'));
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+      try {
+        const job = new DownloadJob(
+          {
+            taskId: 'job_muxed_hls_m4a',
+            title: 'Muxed HLS M4A',
+            fileName: 'muxed_hls_m4a',
+            container: 'm4a',
+            extractAudio: true,
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: tmpDir,
+            tracks: [{ type: 'hls', url: `${fixtureServer.url}/hls/master.m3u8`, audioOnly: true }],
+            options: { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 2 },
+          },
+          { workRoot: tmpDir, ffmpeg: ffmpegBin, ffprobe: ffprobeBin, onUpdate: () => {} },
+        );
+        await job.run();
+        expect(job.state).toBe('completed');
+        expect(job.info.outputPath).toMatch(/\.m4a$/);
+        const info = await probe(ffprobeBin!, job.info.outputPath!);
+        expect(info.streams.filter((s) => s.codec_type === 'video')).toHaveLength(0);
+        expect(info.streams.find((s) => s.codec_type === 'audio')?.codec_name).toBe('aac');
+      } finally {
+        await fixtureServer.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'returns a clear actionable MISSING_ENCODER error when local FFmpeg lacks libmp3lame or libx264',
+    async () => {
+      const root = await ensureFixtures();
+      const fixtureServer = await new TestServer(root).start();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-missing-encoder-'));
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+      try {
+        const mp3Job = new DownloadJob(
+          {
+            taskId: 'job_missing_lame',
+            title: 'Missing LAME',
+            fileName: 'missing_lame',
+            container: 'mp3',
+            extractAudio: true,
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: tmpDir,
+            tracks: [{ type: 'direct', url: `${fixtureServer.url}/sample.mp4`, audioOnly: true }],
+            options: { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 1 },
+          },
+          {
+            workRoot: tmpDir,
+            ffmpeg: ffmpegBin,
+            ffprobe: ffprobeBin,
+            runFfmpeg: async () => ({ code: 1, stderr: "Unknown encoder 'libmp3lame'\n" }),
+            onUpdate: () => {},
+          },
+        );
+        await mp3Job.run();
+        expect(mp3Job.state).toBe('failed');
+        expect(mp3Job.info.errorCode).toBe('MISSING_ENCODER');
+        expect(mp3Job.info.error).toContain('libmp3lame');
+        expect(mp3Job.info.error).toContain('Audio (M4A)');
+
+        const x264Job = new DownloadJob(
+          {
+            taskId: 'job_missing_x264',
+            title: 'Missing x264',
+            fileName: 'missing_x264',
+            container: 'mp4',
+            transcode: true,
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            outputDir: tmpDir,
+            tracks: [{ type: 'direct', url: `${fixtureServer.url}/sample.mp4` }],
+            options: { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 1 },
+          },
+          {
+            workRoot: tmpDir,
+            ffmpeg: ffmpegBin,
+            ffprobe: ffprobeBin,
+            runFfmpeg: async () => ({ code: 1, stderr: "Unknown encoder 'libx264'\n" }),
+            onUpdate: () => {},
+          },
+        );
+        await x264Job.run();
+        expect(x264Job.state).toBe('failed');
+        expect(x264Job.info.errorCode).toBe('MISSING_ENCODER');
+        expect(x264Job.info.error).toContain('libx264');
+      } finally {
+        await fixtureServer.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
   it('ProgressTracker allocates weighted stages (0-85% download, 85-95% processing, 95-99% verifying, 100% completed)', () => {
     const tracker = new ProgressTracker();
     tracker.weightedStages = true;
