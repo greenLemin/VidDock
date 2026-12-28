@@ -21,6 +21,7 @@ async function cleanDist() {
   fs.mkdirSync(path.join(extDist, 'popup'), { recursive: true });
   fs.mkdirSync(path.join(extDist, 'dashboard'), { recursive: true });
   fs.mkdirSync(path.join(extDist, 'settings'), { recursive: true });
+  fs.mkdirSync(path.join(extDist, 'offscreen'), { recursive: true });
 }
 
 function copyStaticAssets() {
@@ -52,7 +53,7 @@ function copyStaticAssets() {
   fs.writeFileSync(builtManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   // 4. Copy HTML files
-  for (const view of ['popup', 'dashboard', 'settings']) {
+  for (const view of ['popup', 'dashboard', 'settings', 'offscreen']) {
     const htmlSrc = path.join(extSrc, 'src', view, 'index.html');
     if (fs.existsSync(htmlSrc)) {
       fs.copyFileSync(htmlSrc, path.join(extDist, view, 'index.html'));
@@ -128,6 +129,13 @@ function getBuildConfigs() {
       entryPoints: [path.join(extSrc, 'src', 'settings', 'style.css')],
       outfile: path.join(extDist, 'settings', 'index.css'),
     },
+    // Offscreen Document (MV3 browser HLS fetcher)
+    {
+      ...common,
+      entryPoints: [path.join(extSrc, 'src', 'offscreen', 'index.ts')],
+      outfile: path.join(extDist, 'offscreen', 'index.js'),
+      format: 'esm',
+    },
   ];
 }
 
@@ -175,7 +183,7 @@ export function validateUnpackedExtension(distPath = extDist) {
   }
 
   // Check HTML for inline script tags (strictly prohibited under MV3 CSP)
-  for (const view of ['popup', 'dashboard', 'settings']) {
+  for (const view of ['popup', 'dashboard', 'settings', 'offscreen']) {
     const htmlPath = path.join(distPath, view, 'index.html');
     if (fs.existsSync(htmlPath)) {
       const content = fs.readFileSync(htmlPath, 'utf8');

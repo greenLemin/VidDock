@@ -10,7 +10,7 @@ import type {
   Settings,
   StartDownloadParams,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { assessBrowserHlsEligibility, companionRequirementLabel, isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -768,7 +768,9 @@ export class PopupController {
       if (warningBanner) {
         warningBanner.classList.remove('hidden');
         const text = warningBanner.querySelector('.banner-text');
-        if (text) text.textContent = 'Install the VidDock companion to download HLS, DASH, and Mediasite streams.';
+        if (text) {
+          text.textContent = 'Install the VidDock companion for muxed HLS, live streams, DASH, and Mediasite.';
+        }
       }
     } else {
       pill.classList.add('status-connecting');
@@ -1124,6 +1126,12 @@ export class PopupController {
     badge.textContent = item.source === 'mediasite' ? 'Mediasite' : item.kind.toUpperCase();
     topLeft.appendChild(badge);
 
+    const browserModeBadge = document.createElement('span');
+    browserModeBadge.className = 'badge-browser hidden';
+    browserModeBadge.textContent = 'Browser mode';
+    browserModeBadge.title = 'Downloads directly in Chrome without the native companion';
+    topLeft.appendChild(browserModeBadge);
+
     if (item.isLive) {
       const liveBadge = document.createElement('span');
       liveBadge.className = 'badge-live';
@@ -1474,42 +1482,87 @@ export class PopupController {
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const needsCompanion =
-      this.state?.native !== undefined &&
-      !this.state.native.connected &&
-      (item.kind !== 'direct' || !this.state.settings?.directViaChrome || item.isLive);
-    if (item.unsupportedReason) {
-      btnDownload.disabled = true;
-      btnDownload.style.opacity = '0.6';
-      btnDownload.textContent = item.unsupportedReason;
-    } else if (needsCompanion) {
-      btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
-      btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
-      });
-    } else {
-      btnDownload.innerHTML = item.isLive
-        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
-        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
-      btnDownload.setAttribute(
-        'aria-label',
-        item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
-      );
-      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
-      btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+    const openCompanionSettings = () => {
+      if (typeof chrome.runtime.openOptionsPage === 'function') {
+        void chrome.runtime.openOptionsPage();
+      } else {
+        void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      }
+    };
 
-      btnDownload.addEventListener('click', async () => {
-        await this.downloadMediaItem(item, card);
-        this.scheduleTimer(() => {
-          void this.refreshState();
-        }, 500);
-      });
-    }
+    let currentButtonMode: 'unsupported' | 'companion' | 'download' = 'download';
+
+    const syncDownloadButtonState = (qualityId: string) => {
+      const companionDisconnected = this.state?.native !== undefined && !this.state.native.connected;
+      const browserHlsEligible = companionDisconnected && assessBrowserHlsEligibility(item, { qualityId }).eligible;
+      const isDirectBrowserEligible =
+        item.kind === 'direct' &&
+        Boolean(this.state?.settings?.directViaChrome) &&
+        !item.isLive &&
+        qualityId !== 'audio-only';
+      const needsCompanion = companionDisconnected && !browserHlsEligible && !isDirectBrowserEligible;
+
+      if (browserHlsEligible) {
+        browserModeBadge.classList.remove('hidden');
+      } else {
+        browserModeBadge.classList.add('hidden');
+      }
+
+      if (item.unsupportedReason) {
+        currentButtonMode = 'unsupported';
+        btnDownload.disabled = true;
+        btnDownload.style.opacity = '0.6';
+        btnDownload.textContent = item.unsupportedReason;
+        btnDownload.removeAttribute?.('data-browser-hls');
+      } else if (needsCompanion) {
+        currentButtonMode = 'companion';
+        btnDownload.disabled = false;
+        btnDownload.style.opacity = '';
+        const companionLabel = companionRequirementLabel(item, { qualityId });
+        btnDownload.textContent = companionLabel;
+        btnDownload.setAttribute('aria-label', `${companionLabel} in Settings`);
+        btnDownload.removeAttribute?.('data-browser-hls');
+      } else {
+        currentButtonMode = 'download';
+        btnDownload.disabled = false;
+        btnDownload.style.opacity = '';
+        btnDownload.innerHTML = item.isLive
+          ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
+          : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
+        btnDownload.setAttribute(
+          'aria-label',
+          item.isLive
+            ? `Record live stream: ${item.title}`
+            : browserHlsEligible
+              ? `Download in browser mode: ${item.title}`
+              : `Download: ${item.title}`,
+        );
+        btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+        btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+        if (browserHlsEligible) {
+          btnDownload.setAttribute('data-browser-hls', 'true');
+        } else {
+          btnDownload.removeAttribute?.('data-browser-hls');
+        }
+      }
+    };
+
+    syncDownloadButtonState(selectedQ);
+    select.addEventListener('change', () => {
+      syncDownloadButtonState(select.value);
+    });
+
+    btnDownload.addEventListener('click', async () => {
+      if (currentButtonMode === 'unsupported') return;
+      if (currentButtonMode === 'companion') {
+        openCompanionSettings();
+        return;
+      }
+      await this.downloadMediaItem(item, card);
+      this.scheduleTimer(() => {
+        void this.refreshState();
+      }, 500);
+    });
 
     card.appendChild(btnDownload);
     return card;

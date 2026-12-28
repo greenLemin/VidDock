@@ -1,5 +1,7 @@
 import { DEFAULT_SETTINGS, isActive } from '@viddock/shared';
+import { pruneOrphanedOpfsScratch } from '../offscreen/opfs.ts';
 import { nativeClient } from './native_client.ts';
+import { offscreenManager } from './offscreen_manager.ts';
 import { isWatchdogRelevantTask, taskCoordinator } from './task_coordinator.ts';
 
 export const WATCHDOG_ALARM = 'viddock-watchdog';
@@ -59,9 +61,26 @@ export async function pruneOrphanedSessionMedia(): Promise<void> {
   } catch {}
 }
 
+/**
+ * Remove orphaned OPFS scratch files created by interrupted browser-HLS downloads.
+ * Runs during extension startup/install while preserving any active offscreen runs.
+ */
+export async function pruneOrphanedOpfsFiles(): Promise<number> {
+  try {
+    const activeJobs = await offscreenManager.listActiveTasks();
+    const activeNames = new Set(
+      activeJobs.map((job) => job.scratchName).filter((name): name is string => Boolean(name)),
+    );
+    return await pruneOrphanedOpfsScratch(activeNames);
+  } catch {
+    return 0;
+  }
+}
+
 export const lifecycle = {
   updateWatchdogAlarm,
   pruneOrphanedSessionMedia,
+  pruneOrphanedOpfsFiles,
   onInstalled: async (details: chrome.runtime.InstalledDetails): Promise<void> => {
     try {
       const stored = await chrome.storage.local.get(['settings', 'hasSeenOnboarding']);
@@ -78,6 +97,7 @@ export const lifecycle = {
 
     // Do not create the watchdog unconditionally: arm it only if work already exists.
     await pruneOrphanedSessionMedia();
+    await pruneOrphanedOpfsFiles();
     await updateWatchdogAlarm();
   },
 
@@ -85,6 +105,7 @@ export const lifecycle = {
     nativeClient.connect();
     await taskCoordinator.init();
     await pruneOrphanedSessionMedia();
+    await pruneOrphanedOpfsFiles();
     await updateWatchdogAlarm();
   },
 
