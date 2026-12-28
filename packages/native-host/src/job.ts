@@ -430,28 +430,19 @@ export class DownloadJob {
     let livePreserved = false;
     let warnings: string[] = [];
 
-    if (this.isLive && (liveMode === 'duration' || liveMode === 'until_stopped')) {
-      try {
+    try {
+      if (this.isLive && (liveMode === 'duration' || liveMode === 'until_stopped')) {
         await this.downloadLiveStream(streams, client, signal);
-      } catch (e) {
-        if (this.isTerminalAbort(e)) throw e;
-        if (this.isLive && (signal.aborted || this.stopped)) {
-          livePreserved = true;
-        } else {
-          throw e;
-        }
-      }
-    } else {
-      try {
+      } else {
         const { skippedParts } = await this.downloadParts(allParts, client, signal);
         totalSkipped += skippedParts.size;
-      } catch (e) {
-        if (this.isTerminalAbort(e)) throw e;
-        if (this.isLive && (signal.aborted || this.stopped)) {
-          livePreserved = true;
-        } else {
-          throw e;
-        }
+      }
+    } catch (e) {
+      if (this.isTerminalAbort(e)) throw e;
+      if (this.isLive && (signal.aborted || this.stopped)) {
+        livePreserved = true;
+      } else {
+        throw e;
       }
     }
 
@@ -695,6 +686,59 @@ export class DownloadJob {
     return p;
   }
 
+  private async downloadSegment(
+    part: Part,
+    client: HttpClient,
+    signal: AbortSignal,
+    onTotal?: (totalBytes: number) => void,
+  ): Promise<void> {
+    const cached = await verifiedDownloadedSize(part.dest, part.url);
+    if (cached !== undefined) {
+      this.tracker.addBytes(cached);
+    } else {
+      await fs.promises.rm(part.dest, { force: true });
+      let transform: ((b: Buffer) => Buffer) | undefined;
+      if (part.key) {
+        const key = await this.getKey(part.key.url, client, signal);
+        const iv = part.key.iv ?? defaultIv(part.key.seq);
+        transform = (b) => decryptSegment(b, key, iv);
+      }
+      await client.downloadToFile({ url: part.url, range: part.range }, part.dest, signal, {
+        resume: part.resume,
+        transform,
+        onBytes: (n) => this.tracker.addBytes(n),
+        onTotal,
+      });
+    }
+    this.tracker.segDone += 1;
+    this.emit();
+  }
+
+  private async trySkipMissingSegment(
+    part: Part,
+    index: number,
+    total: number,
+    skippedParts: Set<number>,
+    toleranceRate: number,
+  ): Promise<boolean> {
+    if (part.isInit) return false;
+    const wouldSkip = skippedParts.size + 1;
+    if (wouldSkip / Math.max(1, total) > toleranceRate + 1e-9) return false;
+    skippedParts.add(index);
+    const partialFile = `${part.dest}.part`;
+    await fs.promises.rm(partialFile, { force: true });
+    this.tracker.segDone += 1;
+    this.emit();
+    return true;
+  }
+
+  private missingSegmentError(part: Part, index: number, total: number, toleranceRate: number): UserFacingError {
+    const reason = part.isInit
+      ? 'Initialization segment is missing (HTTP 404)'
+      : `Segment ${index + 1} of ${total} is missing (HTTP 404). Missing segments exceed tolerance (${Math.round(toleranceRate * 100)}%)`;
+    return new UserFacingError(reason, 'SEGMENT_MISSING');
+  }
+
   private async downloadLiveStream(streams: StreamPlan[], client: HttpClient, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
     const conc = this.req.options.segmentConcurrency;
@@ -765,6 +809,66 @@ export class DownloadJob {
     };
     pollController.signal.addEventListener('abort', notifyWorkers, { once: true });
 
+    type LiveSegmentDescriptor = {
+      url: string;
+      range?: Part['range'];
+      duration: number;
+      key?: () => Part['key'];
+      initMap?: {
+        mapKey: string;
+        url: string;
+        range?: Part['range'];
+        key: () => Part['key'];
+      };
+    };
+
+    const enqueueLiveSegments = (s: StreamPlan, segments: LiveSegmentDescriptor[]): boolean => {
+      latestPlaylistUrls.set(s, new Set(segments.map((seg) => seg.url)));
+      let added = false;
+      for (const seg of segments) {
+        if (seenUrls.has(seg.url)) continue;
+        seenUrls.add(seg.url);
+        const partDir = path.dirname(s.parts[0]?.dest ?? s.file);
+        // A live playlist can rotate its EXT-X-MAP (new init section). Insert and decrypt
+        // it before the segment that references it, exactly like the planner does.
+        if (seg.initMap && seg.initMap.mapKey !== s.lastMapKey) {
+          // Same rule as the planner: only decrypt the init map when the key was
+          // already active when the MAP was declared (a MAP before EXT-X-KEY is
+          // plaintext). Falling back to seg.key would corrupt clear init sections.
+          const initPart: Part = {
+            url: seg.initMap.url,
+            range: seg.initMap.range,
+            dest: path.join(partDir, `${pad(s.parts.length)}.seg`),
+            isInit: true,
+            key: seg.initMap.key(),
+          };
+          s.parts.push(initPart);
+          queue.push({ p: initPart, i: partIndex++, s });
+          this.tracker.segTotal++;
+          s.lastMapKey = seg.initMap.mapKey;
+          notifyWorkers();
+        }
+        const newPart: Part = {
+          url: seg.url,
+          range: seg.range,
+          dest: path.join(partDir, `${pad(s.parts.length)}.seg`),
+          key: seg.key?.(),
+        };
+        s.parts.push(newPart);
+        queue.push({ p: newPart, i: partIndex++, s });
+        added = true;
+        this.tracker.segTotal++;
+        streamDurations.set(s, (streamDurations.get(s) ?? 0) + seg.duration);
+        notifyWorkers();
+        if (durationLimitReached()) {
+          pollingEnded = true;
+          break;
+        }
+        if (liveMode === 'duration' && liveDurationLimit && (streamDurations.get(s) ?? 0) >= liveDurationLimit) break;
+      }
+      return added;
+    };
+
     const poller = async () => {
       while (!pollController.signal.aborted && !this.stopped && !pollingEnded) {
         if (durationLimitReached()) {
@@ -793,61 +897,33 @@ export class DownloadJob {
             if (s.type === 'hls') {
               const pl = parseHls(text, finalUrl);
               if (pl.type === 'media') {
-                latestPlaylistUrls.set(s, new Set(pl.segments.map((seg) => seg.url)));
-                for (const seg of pl.segments) {
-                  if (!seenUrls.has(seg.url)) {
-                    seenUrls.add(seg.url);
-                    const partDir = path.dirname(s.parts[0]?.dest ?? s.file);
-                    // A live playlist can rotate its EXT-X-MAP (new init section). Insert and decrypt
-                    // it before the segment that references it, exactly like the planner does.
-                    if (seg.map) {
-                      const mapKey = `${seg.map.url}|${seg.map.byteRange?.offset ?? ''}`;
-                      if (mapKey !== s.lastMapKey) {
-                        // Same rule as the planner: only decrypt the init map when the key was
-                        // already active when the MAP was declared (a MAP before EXT-X-KEY is
-                        // plaintext). Falling back to seg.key would corrupt clear init sections.
-                        const initKey = seg.map.key;
-                        const initPart: Part = {
-                          url: seg.map.url,
-                          range: seg.map.byteRange,
-                          dest: path.join(partDir, `${pad(s.parts.length)}.seg`),
-                          isInit: true,
-                          key: initPartKey(initKey, seg.seq),
-                        };
-                        s.parts.push(initPart);
-                        queue.push({ p: initPart, i: partIndex++, s });
-                        this.tracker.segTotal++;
-                        s.lastMapKey = mapKey;
-                        notifyWorkers();
-                      }
-                    }
-                    const dest = path.join(partDir, `${pad(s.parts.length)}.seg`);
-                    const encrypted = seg.key && seg.key.method === 'AES-128' && seg.key.url;
-                    const newPart: Part = {
-                      url: seg.url,
-                      range: seg.byteRange,
-                      dest,
-                      key: encrypted
-                        ? { url: seg.key?.url as string, iv: hexIv(seg.key?.iv), seq: seg.seq }
-                        : undefined,
-                    };
-                    s.parts.push(newPart);
-                    queue.push({ p: newPart, i: partIndex++, s });
-                    addedThisCycle = true;
-                    this.tracker.segTotal++;
-                    streamDurations.set(s, (streamDurations.get(s) ?? 0) + seg.duration);
-                    notifyWorkers();
-                    if (durationLimitReached()) {
-                      pollingEnded = true;
-                      break;
-                    }
-                    if (
-                      liveMode === 'duration' &&
-                      liveDurationLimit &&
-                      (streamDurations.get(s) ?? 0) >= liveDurationLimit
-                    )
-                      break;
-                  }
+                if (
+                  enqueueLiveSegments(
+                    s,
+                    pl.segments.map((seg) => {
+                      const segKey = seg.key;
+                      const map = seg.map;
+                      return {
+                        url: seg.url,
+                        range: seg.byteRange,
+                        duration: seg.duration,
+                        key:
+                          segKey && segKey.method === 'AES-128' && segKey.url
+                            ? () => ({ url: segKey.url as string, iv: hexIv(segKey.iv), seq: seg.seq })
+                            : undefined,
+                        initMap: map
+                          ? {
+                              mapKey: `${map.url}|${map.byteRange?.offset ?? ''}`,
+                              url: map.url,
+                              range: map.byteRange,
+                              key: () => initPartKey(map.key, seg.seq),
+                            }
+                          : undefined,
+                      };
+                    }),
+                  )
+                ) {
+                  addedThisCycle = true;
                 }
                 if (pl.endList) pollingEnded = true;
               }
@@ -856,35 +932,18 @@ export class DownloadJob {
               const period = mpd.periods[0];
               const reps = period?.adaptations.flatMap((a) => a.representations) ?? [];
               const matched = (s.dashRepId ? reps.find((r) => r.id === s.dashRepId) : reps[0]) ?? reps[0];
-              if (matched) {
-                latestPlaylistUrls.set(s, new Set(matched.segments.map((seg) => seg.url)));
-                for (const seg of matched.segments) {
-                  if (!seenUrls.has(seg.url)) {
-                    seenUrls.add(seg.url);
-                    const dest = path.join(path.dirname(s.parts[0]?.dest ?? s.file), `${pad(s.parts.length)}.seg`);
-                    const newPart: Part = {
-                      url: seg.url,
-                      range: parseRange(seg.range),
-                      dest,
-                    };
-                    s.parts.push(newPart);
-                    queue.push({ p: newPart, i: partIndex++, s });
-                    addedThisCycle = true;
-                    this.tracker.segTotal++;
-                    streamDurations.set(s, (streamDurations.get(s) ?? 0) + seg.duration);
-                    notifyWorkers();
-                    if (durationLimitReached()) {
-                      pollingEnded = true;
-                      break;
-                    }
-                    if (
-                      liveMode === 'duration' &&
-                      liveDurationLimit &&
-                      (streamDurations.get(s) ?? 0) >= liveDurationLimit
-                    )
-                      break;
-                  }
-                }
+              if (
+                matched &&
+                enqueueLiveSegments(
+                  s,
+                  matched.segments.map((seg) => ({
+                    url: seg.url,
+                    range: parseRange(seg.range),
+                    duration: seg.duration,
+                  })),
+                )
+              ) {
+                addedThisCycle = true;
               }
               if (!mpd.isLive) pollingEnded = true;
             }
@@ -947,20 +1006,11 @@ export class DownloadJob {
           const playlistUrls = latestPlaylistUrls.get(rItem.s);
           const hasAdvancedPast = playlistUrls && !playlistUrls.has(rItem.p.url);
           if (hasAdvancedPast) {
-            const wouldSkip = skippedParts.size + 1;
-            if (wouldSkip / Math.max(1, queue.length) <= toleranceRate + 1e-9) {
-              skippedParts.add(rItem.i);
-              const partialFile = `${rItem.p.dest}.part`;
-              await fs.promises.rm(partialFile, { force: true });
-              this.tracker.segDone += 1;
-              this.emit();
+            if (await this.trySkipMissingSegment(rItem.p, rItem.i, queue.length, skippedParts, toleranceRate)) {
               continue;
             }
             if (workerFailure === undefined) {
-              const reason = rItem.p.isInit
-                ? 'Initialization segment is missing (HTTP 404)'
-                : `Segment ${rItem.i + 1} of ${queue.length} is missing (HTTP 404). Missing segments exceed tolerance (${Math.round(toleranceRate * 100)}%)`;
-              workerFailure = new UserFacingError(reason, 'SEGMENT_MISSING');
+              workerFailure = this.missingSegmentError(rItem.p, rItem.i, queue.length, toleranceRate);
             }
             pollController.abort();
             notifyWorkers();
@@ -974,25 +1024,7 @@ export class DownloadJob {
         if (item) {
           const { p, i, s } = item;
           try {
-            const cached = await verifiedDownloadedSize(p.dest, p.url);
-            if (cached !== undefined) {
-              this.tracker.addBytes(cached);
-            } else {
-              await fs.promises.rm(p.dest, { force: true });
-              let transform: ((b: Buffer) => Buffer) | undefined;
-              if (p.key) {
-                const key = await this.getKey(p.key.url, client, signal);
-                const iv = p.key.iv ?? defaultIv(p.key.seq);
-                transform = (b) => decryptSegment(b, key, iv);
-              }
-              await client.downloadToFile({ url: p.url, range: p.range }, p.dest, signal, {
-                resume: p.resume,
-                transform,
-                onBytes: (n) => this.tracker.addBytes(n),
-              });
-            }
-            this.tracker.segDone += 1;
-            this.emit();
+            await this.downloadSegment(p, client, signal);
           } catch (e) {
             if (signal.aborted || this.stopped || e instanceof AbortedError) return;
             const is404 = e instanceof HttpError && e.status === 404;
@@ -1006,25 +1038,12 @@ export class DownloadJob {
                 continue;
               }
 
-              const wouldSkip = skippedParts.size + 1;
-              if (wouldSkip / Math.max(1, queue.length) <= toleranceRate + 1e-9) {
-                skippedParts.add(i);
-                const partialFile = `${p.dest}.part`;
-                await fs.promises.rm(partialFile, { force: true });
-                this.tracker.segDone += 1;
-                this.emit();
+              if (await this.trySkipMissingSegment(p, i, queue.length, skippedParts, toleranceRate)) {
                 continue;
               }
             }
             if (workerFailure === undefined) {
-              if (is404) {
-                const reason = p.isInit
-                  ? 'Initialization segment is missing (HTTP 404)'
-                  : `Segment ${i + 1} of ${queue.length} is missing (HTTP 404). Missing segments exceed tolerance (${Math.round(toleranceRate * 100)}%)`;
-                workerFailure = new UserFacingError(reason, 'SEGMENT_MISSING');
-              } else {
-                workerFailure = e;
-              }
+              workerFailure = is404 ? this.missingSegmentError(p, i, queue.length, toleranceRate) : e;
             }
             pollController.abort();
             notifyWorkers();
@@ -1109,49 +1128,20 @@ export class DownloadJob {
         if (!item) return;
         const { p, i } = item;
         try {
-          const cached = await verifiedDownloadedSize(p.dest, p.url);
-          if (cached !== undefined) {
-            this.tracker.addBytes(cached);
-          } else {
-            await fs.promises.rm(p.dest, { force: true });
-            let transform: ((b: Buffer) => Buffer) | undefined;
-            if (p.key) {
-              const key = await this.getKey(p.key.url, client, inner.signal);
-              const iv = p.key.iv ?? defaultIv(p.key.seq);
-              transform = (b) => decryptSegment(b, key, iv);
-            }
-            await client.downloadToFile({ url: p.url, range: p.range }, p.dest, inner.signal, {
-              resume: p.resume,
-              transform,
-              onBytes: (n) => this.tracker.addBytes(n),
-              onTotal: total === 1 ? (t) => (this.tracker.totalBytes = t) : undefined,
-            });
-          }
-          this.tracker.segDone += 1;
-          this.emit();
+          await this.downloadSegment(
+            p,
+            client,
+            inner.signal,
+            total === 1 ? (t) => (this.tracker.totalBytes = t) : undefined,
+          );
         } catch (e) {
           if (e instanceof AbortedError) return;
           const is404 = e instanceof HttpError && e.status === 404;
-          if (is404 && !p.isInit) {
-            const wouldSkip = skippedParts.size + 1;
-            if (wouldSkip / total <= toleranceRate + 1e-9) {
-              skippedParts.add(i);
-              const partialFile = `${p.dest}.part`;
-              await fs.promises.rm(partialFile, { force: true });
-              this.tracker.segDone += 1;
-              this.emit();
-              continue;
-            }
+          if (is404 && (await this.trySkipMissingSegment(p, i, total, skippedParts, toleranceRate))) {
+            continue;
           }
           if (failure === undefined) {
-            if (is404) {
-              const reason = p.isInit
-                ? 'Initialization segment is missing (HTTP 404)'
-                : `Segment ${i + 1} of ${total} is missing (HTTP 404). Missing segments exceed tolerance (${Math.round(toleranceRate * 100)}%)`;
-              failure = new UserFacingError(reason, 'SEGMENT_MISSING');
-            } else {
-              failure = e;
-            }
+            failure = is404 ? this.missingSegmentError(p, i, total, toleranceRate) : e;
             inner.abort('failure');
           }
           return;
