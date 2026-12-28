@@ -72,9 +72,9 @@ describe('Context Menu Download Actions', () => {
         addListener: onClickedAddListenerSpy,
       },
     };
-    mockChrome.notifications.create = notificationCreateSpy;
-    mockChrome.tabs.create = tabsCreateSpy;
-    mockChrome.tabs.query = tabsQuerySpy;
+    mockChrome.notifications.create = notificationCreateSpy as unknown as typeof mockChrome.notifications.create;
+    mockChrome.tabs.create = tabsCreateSpy as unknown as typeof mockChrome.tabs.create;
+    mockChrome.tabs.query = tabsQuerySpy as unknown as typeof mockChrome.tabs.query;
     (mockChrome as Record<string, unknown>).windows = {
       create: vi.fn().mockResolvedValue({ id: 1 }),
       update: vi.fn().mockResolvedValue({ id: 1 }),

@@ -899,14 +899,17 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
     it('hides per-card selection controls for a single detected item and restores them for many', () => {
       const controller = new PopupController();
       const api = internals(controller);
-      api.state = popupState({ items: [mediaItem({ id: 'only-one' })] });
+      api.state = popupState({ items: [mediaItem({ id: 'only-one' })], native: { connected: true } });
       api.renderMediaList();
 
       expect(page.mediaList.querySelectorAll('.media-select-checkbox').length).toBe(0);
       expect(page.doc.getElementById('select-all-container')!.classList.contains('hidden')).toBe(true);
       expect(page.doc.getElementById('btn-download-all')!.classList.contains('hidden')).toBe(true);
 
-      api.state = popupState({ items: [mediaItem({ id: 'one' }), mediaItem({ id: 'two' })] });
+      api.state = popupState({
+        items: [mediaItem({ id: 'one' }), mediaItem({ id: 'two' })],
+        native: { connected: true },
+      });
       api.renderMediaList();
 
       expect(page.mediaList.querySelectorAll('.media-select-checkbox').length).toBe(2);
