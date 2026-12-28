@@ -1,4 +1,4 @@
-import type { BgResponse, DownloadTask, PopupState } from '@viddock/shared';
+import type { BgResponse, DownloadTask, PopupState, StorageStatus } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import {
   computeReconnectDelay,
@@ -8,6 +8,7 @@ import {
   formatEta,
   formatSpeed,
 } from '../ui/formatters.ts';
+import { applyStorageBanner, buildStorageBannerViewModel } from '../ui/storage_banner.ts';
 
 function describeUiError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -204,6 +205,7 @@ export class DashboardController {
   private loading = true;
   private stateError: string | null = null;
   private reconnecting = false;
+  private storageStatus: StorageStatus = { healthy: true };
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -366,6 +368,11 @@ export class DashboardController {
     document.getElementById('btn-dashboard-retry')?.addEventListener('click', () => {
       void this.retryLoad();
     });
+
+    // Storage health warning recovery action (one-click completed-only cleanup).
+    document.getElementById('btn-dashboard-storage-action')?.addEventListener('click', () => {
+      void this.handleStorageBannerAction();
+    });
   }
 
   private connectStreamingPort(): void {
@@ -376,7 +383,13 @@ export class DashboardController {
       this.uiPort = port;
 
       port.onMessage.addListener(
-        (msg: { type: string; tasks?: DownloadTask[]; task?: DownloadTask; taskId?: string }) => {
+        (msg: {
+          type: string;
+          tasks?: DownloadTask[];
+          task?: DownloadTask;
+          taskId?: string;
+          storage?: StorageStatus;
+        }) => {
           // Ignore late messages from a port that already disconnected.
           if (this.uiPort !== port) return;
           // A live message proves the port is healthy again.
@@ -386,8 +399,14 @@ export class DashboardController {
 
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks)) {
             this.stateError = null;
+            if (msg.storage) {
+              this.storageStatus = msg.storage;
+            }
             this.applyTasks(msg.tasks);
             this.updateStatusPanels();
+          } else if (msg.type === 'storage.status' && msg.storage) {
+            this.storageStatus = msg.storage;
+            this.renderStorageBanner();
           } else if (msg.type === 'task.update' && msg.task) {
             const idx = this.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -477,6 +496,43 @@ export class DashboardController {
     errorBanner?.classList.toggle('hidden', this.stateError === null);
     document.getElementById('dashboard-loading')?.classList.toggle('hidden', !this.loading);
     document.getElementById('dashboard-reconnect-status')?.classList.toggle('hidden', !this.reconnecting);
+    this.renderStorageBanner();
+  }
+
+  private renderStorageBanner(): void {
+    const model = buildStorageBannerViewModel({
+      surface: 'dashboard',
+      storage: this.storageStatus,
+      tasks: this.tasks,
+    });
+    applyStorageBanner(
+      {
+        banner: document.getElementById('dashboard-storage-banner'),
+        text: document.getElementById('dashboard-storage-text'),
+        actionButton: document.getElementById('btn-dashboard-storage-action') as HTMLButtonElement | null,
+      },
+      model,
+    );
+  }
+
+  private async handleStorageBannerAction(): Promise<void> {
+    const actionButton = document.getElementById('btn-dashboard-storage-action') as HTMLButtonElement | null;
+    const action = actionButton?.getAttribute('data-storage-action');
+    if (action !== 'clear-completed') return;
+
+    const counts = countFinishedTasks(this.tasks);
+    if (counts.completed === 0) {
+      this.renderStorageBanner();
+      return;
+    }
+
+    if (actionButton) actionButton.disabled = true;
+    try {
+      await this.sendClearFinished(['completed'], counts.completed);
+    } finally {
+      if (actionButton) actionButton.disabled = false;
+      this.renderStorageBanner();
+    }
   }
 
   private async refreshTasks(): Promise<void> {
@@ -489,6 +545,9 @@ export class DashboardController {
       if (res && res.ok && res.data) {
         this.stateError = null;
         this.setReconnecting(false);
+        if (res.data.storage) {
+          this.storageStatus = res.data.storage;
+        }
         this.applyTasks(res.data.tasks || []);
       } else {
         // Keep the last known snapshot; polling/reconnect will retry.
@@ -546,6 +605,7 @@ export class DashboardController {
   private render(): void {
     this.renderStats();
     this.updateClearButtons();
+    this.renderStorageBanner();
     this.renderTasks();
     this.syncPolling();
   }

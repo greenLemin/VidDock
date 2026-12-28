@@ -2182,6 +2182,18 @@ export class TaskCoordinator {
     }
   }
 
+  private broadcastStorageStatus(): void {
+    const storage = this.getStorageStatus();
+    for (const port of this.uiPorts) {
+      try {
+        port.postMessage({ type: 'storage.status', storage });
+      } catch {
+        this.uiPorts.delete(port);
+        this.updateChromePolling();
+      }
+    }
+  }
+
   private notificationButtonsFor(task: DownloadTask): string[] | undefined {
     if (task.state === 'completed') return ['Open file', 'Show in folder'];
     if (task.state === 'failed') return ['Retry', 'Open dashboard'];
@@ -2362,14 +2374,23 @@ export class TaskCoordinator {
   }
 
   private markStorageHealthy(): void {
+    const changed = !this.storageHealthy || this.persistWarning !== undefined;
     this.storageHealthy = true;
     this.persistWarning = undefined;
+    if (changed) {
+      this.broadcastStorageStatus();
+    }
   }
 
   private markStorageUnhealthy(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
+    const nextWarning = `Storage write failed${message ? `: ${message}` : ''}. Changes may not survive a restart.`;
+    const changed = this.storageHealthy || this.persistWarning !== nextWarning;
     this.storageHealthy = false;
-    this.persistWarning = `Storage write failed${message ? `: ${message}` : ''}. Changes may not survive a restart.`;
+    this.persistWarning = nextWarning;
+    if (changed) {
+      this.broadcastStorageStatus();
+    }
   }
 
   /** Write chrome.storage.local with one bounded retry; failures surface via getStorageStatus(). */
