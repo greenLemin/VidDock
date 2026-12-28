@@ -90,14 +90,18 @@ session.
 VidDock makes HTTP(S) requests only to:
 
 1. media URLs, segments, keys, and manifests on sites where you start a download;
-2. HLS/DASH manifests that must be fetched to discover the segment URLs for a stream you selected;
-3. **first-party** poster/thumbnail images for detected media, and only when the image host is the same
+2. media URLs, HLS manifests, and segments when you explicitly click **Preview** on a detected stream card
+   in the popup (opening the popup never autoplays or prefetches video or manifest data; preview requests
+   block non-HTTP(S) schemes, embedded credentials, HTTP downgrades on HTTPS pages, and private, loopback,
+   or link-local hosts, and are aborted immediately when you close the preview or popup);
+3. HLS/DASH manifests that must be fetched to discover the segment URLs for a stream you selected;
+4. **first-party** poster/thumbnail images for detected media, and only when the image host is the same
    host as the page or media URL (https only, or http only on an http page). Cross-origin, private,
    loopback, and `data:`/`file:` poster URLs are never loaded — a built-in placeholder is shown instead.
 
 There are no requests to VidDock developer servers, analytics endpoints, CDNs, or update services. The
 extension does not use `chrome.storage.sync` (no Google-account upload of settings). It has no remote
-code: all JavaScript is bundled inside the extension package.
+code: all JavaScript — including the on-demand HLS preview player — is bundled inside the extension package.
 
 ## Third Parties, Sharing, and Sale
 

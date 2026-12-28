@@ -92,11 +92,15 @@ function getBuildConfigs() {
       outfile: path.join(extDist, 'content_mediasite.js'),
       format: 'iife',
     },
-    // Popup (JS & CSS)
+    // Popup (JS & CSS) — ESM splitting keeps popup/index.js lean and loads the
+    // locally bundled HLS MSE preview player chunk strictly on demand.
     {
       ...common,
       entryPoints: [path.join(extSrc, 'src', 'popup', 'index.ts')],
-      outfile: path.join(extDist, 'popup', 'index.js'),
+      outdir: path.join(extDist, 'popup'),
+      entryNames: '[name]',
+      chunkNames: 'chunks/[name]-[hash]',
+      splitting: true,
       format: 'esm',
     },
     {

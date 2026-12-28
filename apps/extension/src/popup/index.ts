@@ -12,6 +12,34 @@ import type {
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+import {
+  PreviewManager,
+  isPreviewableItem,
+  resolvePreviewUrl,
+  type HlsPreviewStarter,
+  type PreviewFeed,
+} from './preview.ts';
+import {
+  isPrivateHostname,
+  sanitizePosterUrl,
+  sanitizePreviewUrl,
+  validatePreviewUrl,
+  type PosterUrlContext,
+  type PreviewBlockReason,
+  type PreviewUrlContext,
+  type PreviewUrlValidationResult,
+} from './url_sanitizer.ts';
+
+export {
+  isPrivateHostname,
+  sanitizePosterUrl,
+  sanitizePreviewUrl,
+  validatePreviewUrl,
+  type PosterUrlContext,
+  type PreviewBlockReason,
+  type PreviewUrlContext,
+  type PreviewUrlValidationResult,
+};
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -63,102 +91,6 @@ const FOCUS_ITEM_ATTR = 'data-focus-item';
 interface FocusSnapshot {
   key: string;
   itemId: string;
-}
-
-export interface PosterUrlContext {
-  pageUrl?: string;
-  mediaUrl?: string;
-}
-
-function normalizeHostname(hostname: string): string {
-  return hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.$/, '');
-}
-
-/** Private, loopback, link-local, CGNAT, localhost and unspecified hosts. */
-function isPrivateHostname(hostname: string): boolean {
-  const host = normalizeHostname(hostname);
-  if (!host) return true;
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (/^fe[89ab]/.test(host)) return true; // fe80::/10 link-local
-    if (/^f[cd]/.test(host)) return true; // fc00::/7 unique-local
-    if (host.startsWith('::ffff:')) return isPrivateHostname(host.slice('::ffff:'.length));
-    return false;
-  }
-  const octets = host.split('.');
-  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
-    const first = Number(octets[0]);
-    const second = Number(octets[1]);
-    return (
-      first === 0 ||
-      first === 10 ||
-      first === 127 ||
-      (first === 100 && second >= 64 && second <= 127) ||
-      (first === 169 && second === 254) ||
-      (first === 172 && second >= 16 && second <= 31) ||
-      (first === 192 && second === 168)
-    );
-  }
-  return false;
-}
-
-function hostnameOf(raw: string | undefined): string | null {
-  if (typeof raw !== 'string' || raw.length === 0) return null;
-  try {
-    const host = normalizeHostname(new URL(raw).hostname);
-    return host || null;
-  } catch {
-    return null;
-  }
-}
-
-function schemeOf(raw: string | undefined): string | null {
-  if (typeof raw !== 'string' || raw.length === 0) return null;
-  try {
-    return new URL(raw).protocol;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Defense-in-depth for poster thumbnails. A thumbnail is rendered only when
- * all of these hold: absolute https (or http on an http page) URL, no embedded
- * credentials, no private/loopback/link-local host, and the thumbnail host is
- * the item page or media host. This stops a hostile page's poster metadata from
- * turning the popup into a cross-origin beacon. Otherwise the caller renders
- * the inline-SVG fallback and no img.src is ever assigned.
- */
-export function sanitizePosterUrl(raw: unknown, context: PosterUrlContext = {}): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  if (parsed.username || parsed.password) return null;
-
-  const host = normalizeHostname(parsed.hostname);
-  if (!host || isPrivateHostname(host)) return null;
-
-  const allowedHosts = new Set(
-    [hostnameOf(context.pageUrl), hostnameOf(context.mediaUrl)].filter((value): value is string => value !== null),
-  );
-  if (allowedHosts.size === 0 || !allowedHosts.has(host)) return null;
-
-  // Plain http is only acceptable when the page itself is plain http.
-  if (parsed.protocol === 'http:' && schemeOf(context.pageUrl) !== 'http:') return null;
-
-  return parsed.href;
 }
 
 /**
@@ -214,6 +146,11 @@ export class PopupController {
   private lastDockSignature = '';
   private onboardingOpener: HTMLElement | null = null;
   private onboardingListenerBound = false;
+  private previewManager: PreviewManager;
+
+  constructor(options?: { hlsLoader?: () => Promise<HlsPreviewStarter> }) {
+    this.previewManager = new PreviewManager(options?.hlsLoader);
+  }
 
   async init(): Promise<void> {
     this.bindStaticEvents();
@@ -226,9 +163,10 @@ export class PopupController {
     this.startNativeStatusPolling();
   }
 
-  /** Release timers when the popup document is unloaded. */
+  /** Release timers and active media previews when the popup document is unloaded. */
   dispose(): void {
     this.disposed = true;
+    this.previewManager.close({ restoreFocus: false });
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -459,6 +397,12 @@ export class PopupController {
             }
           }
         }
+        return;
+      }
+
+      if (e.key === 'Escape' && this.previewManager.isOpen()) {
+        e.preventDefault?.();
+        this.previewManager.close({ restoreFocus: true });
         return;
       }
 
@@ -961,6 +905,7 @@ export class PopupController {
     const scrollTop = this.captureScrollTop(mediaList);
 
     const items = this.state.items || [];
+    this.previewManager.close({ restoreFocus: false });
     if (items.length === 0) {
       if (countBadge) countBadge.textContent = '0';
       mediaList.innerHTML = '';
@@ -1080,6 +1025,27 @@ export class PopupController {
       button.classList.toggle('active', isActive);
       button.setAttribute('aria-checked', isActive ? 'true' : 'false');
     }
+  }
+
+  private createPreviewButton(
+    cardId: string,
+    title: string,
+    onClick: (btn: HTMLButtonElement) => void,
+  ): HTMLButtonElement {
+    const btnPreview = document.createElement('button');
+    btnPreview.type = 'button';
+    btnPreview.className = 'btn-secondary btn-preview';
+    btnPreview.setAttribute('aria-expanded', 'false');
+    btnPreview.setAttribute('aria-label', `Preview ${title}`);
+    btnPreview.setAttribute(FOCUS_KEY_ATTR, 'preview');
+    btnPreview.setAttribute(FOCUS_ITEM_ATTR, cardId);
+    btnPreview.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'preview-btn-label';
+    labelSpan.textContent = 'Preview';
+    btnPreview.appendChild(labelSpan);
+    btnPreview.addEventListener('click', () => onClick(btnPreview));
+    return btnPreview;
   }
 
   private createMediaCard(item: MediaItem, showSelection = true): HTMLElement {
@@ -1443,6 +1409,32 @@ export class PopupController {
         )
       : undefined;
 
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'media-actions-row';
+
+    if (isPreviewableItem(item)) {
+      const btnPreview = this.createPreviewButton(item.id, item.title, (button) => {
+        const chosenQuality = this.selectedQualities.get(item.id) || selectedQ;
+        const previewUrl = resolvePreviewUrl(item, chosenQuality);
+        this.previewManager.toggle({
+          cardId: item.id,
+          title: item.title,
+          card,
+          toggleButton: button,
+          insertBefore: actionsRow,
+          feeds: [
+            {
+              id: item.id,
+              label: item.trackLabel || (item.hasVideo ? 'Video' : 'Audio'),
+              item,
+              url: previewUrl,
+            },
+          ],
+        });
+      });
+      actionsRow.appendChild(btnPreview);
+    }
+
     if (activeLiveTask) {
       const btnStop = document.createElement('button');
       btnStop.type = 'button';
@@ -1464,7 +1456,8 @@ export class PopupController {
           void this.refreshState();
         }, 500);
       });
-      card.appendChild(btnStop);
+      actionsRow.appendChild(btnStop);
+      card.appendChild(actionsRow);
       return card;
     }
 
@@ -1511,7 +1504,8 @@ export class PopupController {
       });
     }
 
-    card.appendChild(btnDownload);
+    actionsRow.appendChild(btnDownload);
+    card.appendChild(actionsRow);
     return card;
   }
 
@@ -1769,13 +1763,47 @@ export class PopupController {
     layoutGroup.appendChild(segmented);
     card.appendChild(layoutGroup);
 
+    // Actions Row: Preview + Download Presentation
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'media-actions-row';
+
+    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
+    const playableFeeds: PreviewFeed[] = !unsupported
+      ? items.filter(isPreviewableItem).map((feed, idx) => ({
+          id: feed.id,
+          label: feed.trackLabel || (feed.hasVideo ? `Feed ${idx + 1}` : 'Audio'),
+          item: feed,
+          url: resolvePreviewUrl(feed, this.selectedQualities.get(groupId) || selectedQ),
+        }))
+      : [];
+
+    if (playableFeeds.length > 0) {
+      const btnPreview = this.createPreviewButton(groupId, titleText, (button) => {
+        const chosenQuality = this.selectedQualities.get(groupId) || selectedQ;
+        const freshFeeds: PreviewFeed[] = items.filter(isPreviewableItem).map((feed, idx) => ({
+          id: feed.id,
+          label: feed.trackLabel || (feed.hasVideo ? `Feed ${idx + 1}` : 'Audio'),
+          item: feed,
+          url: resolvePreviewUrl(feed, chosenQuality),
+        }));
+        this.previewManager.toggle({
+          cardId: groupId,
+          title: titleText,
+          card,
+          toggleButton: button,
+          insertBefore: actionsRow,
+          feeds: freshFeeds,
+        });
+      });
+      actionsRow.appendChild(btnPreview);
+    }
+
     // Download Button
     const btnDownload = document.createElement('button');
     btnDownload.type = 'button';
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
     const needsCompanion = this.state?.native !== undefined && !this.state.native.connected;
     if (unsupported) {
       btnDownload.disabled = true;
@@ -1804,7 +1832,8 @@ export class PopupController {
       });
     }
 
-    card.appendChild(btnDownload);
+    actionsRow.appendChild(btnDownload);
+    card.appendChild(actionsRow);
     return card;
   }
 
