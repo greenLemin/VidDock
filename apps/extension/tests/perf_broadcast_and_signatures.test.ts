@@ -473,7 +473,7 @@ describe('Narrow popup signatures', () => {
         baseSig,
       );
 
-      // The three rendered settings
+      // Rendered settings & companion connectivity
       expect(
         computeMediaListSignature(makePopupState({ settings: { ...DEFAULT_SETTINGS, preferredQuality: 720 } })),
       ).not.toBe(baseSig);
@@ -483,6 +483,13 @@ describe('Narrow popup signatures', () => {
       expect(
         computeMediaListSignature(makePopupState({ settings: { ...DEFAULT_SETTINGS, dualStreamLayout: 'pip' } })),
       ).not.toBe(baseSig);
+      expect(
+        computeMediaListSignature(
+          makePopupState({ settings: { ...DEFAULT_SETTINGS, directViaChrome: !DEFAULT_SETTINGS.directViaChrome } }),
+        ),
+      ).not.toBe(baseSig);
+      expect(computeMediaListSignature(makePopupState({ native: { connected: false } }))).not.toBe(baseSig);
+      expect(computeMediaListSignature(makePopupState({ native: undefined }))).not.toBe(baseSig);
 
       // Active live task IDs
       expect(
