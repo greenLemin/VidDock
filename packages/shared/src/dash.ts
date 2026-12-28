@@ -125,6 +125,12 @@ export function baseCodec(codec?: string): string {
   return codec.split('.')[0]!.trim().toLowerCase();
 }
 
+export type DashMediaKind = 'video' | 'audio';
+
+export type DashMultiPeriodChainResult =
+  | { ok: true; representations: DashRepresentation[] }
+  | { ok: false; code: 'BAD_MANIFEST' | 'UNSUPPORTED_MULTIPERIOD'; message: string };
+
 export function areCodecsCompatible(c1?: string, c2?: string): boolean {
   if (!c1 || !c2) return true;
   const b1 = baseCodec(c1);
@@ -132,6 +138,158 @@ export function areCodecsCompatible(c1?: string, c2?: string): boolean {
   if (b1 === b2) return true;
   if ((b1 === 'hvc1' || b1 === 'hev1') && (b2 === 'hvc1' || b2 === 'hev1')) return true;
   return false;
+}
+
+export function getPeriodRepresentations(period: DashPeriod | undefined, kind: DashMediaKind): DashRepresentation[] {
+  return period?.adaptations.filter((a) => a.contentType === kind).flatMap((a) => a.representations) ?? [];
+}
+
+function initKey(rep: DashRepresentation): string | undefined {
+  return rep.init ? `${rep.init}|${rep.initRange ?? ''}` : undefined;
+}
+
+function mimeFamily(mime: string | undefined): string | undefined {
+  return mime?.split(';')[0]?.trim().toLowerCase();
+}
+
+/**
+ * Validate multi-period DASH media presence and codec compatibility across periods for UI
+ * description. Checks periods in order and media kinds in order so `unsupportedReason`
+ * matches historical `describeDash` behavior.
+ */
+export function getMultiPeriodCompatibilityError(
+  periods: DashPeriod[],
+  kinds: readonly DashMediaKind[] = ['video', 'audio'],
+): string | undefined {
+  if (periods.length <= 1) return undefined;
+  const p0ByKind = kinds.map((kind) => ({
+    kind,
+    reps: getPeriodRepresentations(periods[0], kind),
+  }));
+
+  for (let i = 1; i < periods.length; i++) {
+    const pi = periods[i];
+    for (const { kind, reps: p0Reps } of p0ByKind) {
+      if (p0Reps.length === 0) continue;
+      const piReps = getPeriodRepresentations(pi, kind);
+      if (piReps.length === 0) {
+        return `Multi-period manifest has missing ${kind} in period ${i + 1}`;
+      }
+      const hasCompatible = p0Reps.some((r0) => piReps.some((ri) => areCodecsCompatible(r0.codecs, ri.codecs)));
+      if (!hasCompatible) {
+        return `Multi-period manifest has incompatible ${kind} codecs across periods`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Chain a selected Period 1 representation across subsequent periods by exact ID, compatible
+ * codec filter, and closest candidate sort (height then bandwidth for video, bandwidth for audio).
+ */
+export function chainMultiPeriodRepresentations(
+  periods: DashPeriod[],
+  firstRep: DashRepresentation,
+  kind: DashMediaKind,
+): DashMultiPeriodChainResult {
+  const representations: DashRepresentation[] = [firstRep];
+  for (let i = 1; i < periods.length; i++) {
+    const periodReps = getPeriodRepresentations(periods[i], kind);
+    if (periodReps.length === 0) {
+      return {
+        ok: false,
+        code: 'BAD_MANIFEST',
+        message: `Period ${i + 1} has no ${kind} adaptation sets`,
+      };
+    }
+    let matched = periodReps.find((r) => r.id === firstRep.id);
+    if (!matched) {
+      const compatible = periodReps.filter((r) => areCodecsCompatible(firstRep.codecs, r.codecs));
+      const candidates = compatible.length > 0 ? compatible : periodReps;
+      matched = candidates.slice().sort((a, b) => {
+        const diffA =
+          kind === 'video'
+            ? Math.abs((a.height ?? 0) - (firstRep.height ?? 0)) || Math.abs(a.bandwidth - firstRep.bandwidth)
+            : Math.abs(a.bandwidth - firstRep.bandwidth);
+        const diffB =
+          kind === 'video'
+            ? Math.abs((b.height ?? 0) - (firstRep.height ?? 0)) || Math.abs(b.bandwidth - firstRep.bandwidth)
+            : Math.abs(b.bandwidth - firstRep.bandwidth);
+        return diffA - diffB;
+      })[0];
+    }
+    if (!matched) {
+      return {
+        ok: false,
+        code: 'BAD_MANIFEST',
+        message: `Period ${i + 1} has no compatible ${kind} representation`,
+      };
+    }
+    if (!areCodecsCompatible(firstRep.codecs, matched.codecs)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_MULTIPERIOD',
+        message: `Period ${i + 1} ${kind} codec (${matched.codecs ?? 'unknown'}) is incompatible with Period 1 (${firstRep.codecs ?? 'unknown'}); joining would corrupt the output`,
+      };
+    }
+    representations.push(matched);
+  }
+  return { ok: true, representations };
+}
+
+/**
+ * Raw concatenation of DASH periods is only safe when every period shares the same initialization
+ * segment, codecs, container family and a contiguous presentation timeline. Returns an
+ * incompatibility message when joining is unsafe, or `undefined` when joinable.
+ */
+export function getMultiPeriodJoinIncompatibility(
+  periods: DashPeriod[],
+  reps: DashRepresentation[],
+  kind: DashMediaKind,
+): string | undefined {
+  if (periods.length <= 1) return undefined;
+  if (reps.length !== periods.length) {
+    return `Cannot join ${kind} periods: period coverage is incomplete`;
+  }
+  const firstInit = initKey(reps[0]!);
+  if (!firstInit) {
+    return `Multi-period ${kind} has no initialization segment; the periods cannot be joined safely`;
+  }
+  for (let i = 0; i < reps.length; i++) {
+    const rep = reps[i]!;
+    if (rep.singleFile) {
+      return `Period ${i + 1} ${kind} is a separate whole-file representation; multi-period files cannot be joined safely`;
+    }
+    if (initKey(rep) !== firstInit) {
+      return `Period ${i + 1} ${kind} uses a different initialization segment than Period 1; joining would corrupt the output`;
+    }
+  }
+  for (let i = 1; i < reps.length; i++) {
+    const prev = reps[i - 1]!;
+    const cur = reps[i]!;
+    if (!areCodecsCompatible(prev.codecs, cur.codecs)) {
+      return `Period ${i + 1} ${kind} codec (${cur.codecs ?? 'unknown'}) is incompatible with Period ${i} (${prev.codecs ?? 'unknown'}); joining would corrupt the output`;
+    }
+    const prevMime = mimeFamily(prev.mimeType);
+    const curMime = mimeFamily(cur.mimeType);
+    if (prevMime && curMime && prevMime !== curMime) {
+      return `Period ${i + 1} ${kind} container (${curMime}) is incompatible with Period ${i} (${prevMime}); joining would corrupt the output`;
+    }
+
+    const prevPeriod = periods[i - 1]!;
+    const curPeriod = periods[i]!;
+    const prevDuration = prevPeriod.durationSec || prev.timelineDurationSec || 0;
+    const prevEnd = (prevPeriod.startSec ?? 0) + prevDuration;
+    const curStart = curPeriod.startSec ?? prevEnd;
+    const candidates =
+      cur.timelineStartSec !== undefined ? [curStart + cur.timelineStartSec, cur.timelineStartSec] : [curStart];
+    const tolerance = Math.max(0.5, Math.min(2, Math.max(prevDuration, 1) * 0.02));
+    if (!candidates.some((c) => Number.isFinite(c) && Math.abs(c - prevEnd) <= tolerance)) {
+      return `Period ${i + 1} ${kind} starts at ${candidates[0]!.toFixed(2)}s but Period ${i} ends at ${prevEnd.toFixed(2)}s; the timeline is not contiguous and cannot be joined safely`;
+    }
+  }
+  return undefined;
 }
 
 function arr<T = Node>(v: T | T[] | undefined): T[] {

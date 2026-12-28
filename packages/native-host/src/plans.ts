@@ -1,8 +1,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { areCodecsCompatible, isAudioUrlOrMime, parseHls, parseMpd, pickQuality, sortQualities } from '@viddock/shared';
+import {
+  chainMultiPeriodRepresentations,
+  getMultiPeriodJoinIncompatibility,
+  getPeriodRepresentations,
+  isAudioUrlOrMime,
+  parseHls,
+  parseMpd,
+  pickQuality,
+  sortQualities,
+} from '@viddock/shared';
 import type {
+  DashMediaKind,
   DashPeriod,
   DashRepresentation,
   HlsKey,
@@ -274,14 +284,6 @@ function unsupportedMultiPeriod(message: string): never {
   throw new UserFacingError(message, UNSUPPORTED_MULTIPERIOD);
 }
 
-function initKey(rep: DashRepresentation): string | undefined {
-  return rep.init ? `${rep.init}|${rep.initRange ?? ''}` : undefined;
-}
-
-function mimeFamily(mime: string | undefined): string | undefined {
-  return mime?.split(';')[0]?.trim().toLowerCase();
-}
-
 /**
  * Raw concatenation of DASH periods is only safe when every period shares the same initialization
  * segment, codecs, container family and a contiguous presentation timeline. Anything else is
@@ -292,57 +294,19 @@ export function assertMultiPeriodJoinable(
   reps: DashRepresentation[],
   kind: 'video' | 'audio',
 ): void {
-  if (periods.length <= 1) return;
-  if (reps.length !== periods.length) {
-    unsupportedMultiPeriod(`Cannot join ${kind} periods: period coverage is incomplete`);
-  }
-  const firstInit = initKey(reps[0]!);
-  if (!firstInit) {
-    unsupportedMultiPeriod(`Multi-period ${kind} has no initialization segment; the periods cannot be joined safely`);
-  }
-  for (let i = 0; i < reps.length; i++) {
-    const rep = reps[i]!;
-    if (rep.singleFile) {
-      unsupportedMultiPeriod(
-        `Period ${i + 1} ${kind} is a separate whole-file representation; multi-period files cannot be joined safely`,
-      );
-    }
-    if (initKey(rep) !== firstInit) {
-      unsupportedMultiPeriod(
-        `Period ${i + 1} ${kind} uses a different initialization segment than Period 1; joining would corrupt the output`,
-      );
-    }
-  }
-  for (let i = 1; i < reps.length; i++) {
-    const prev = reps[i - 1]!;
-    const cur = reps[i]!;
-    if (!areCodecsCompatible(prev.codecs, cur.codecs)) {
-      unsupportedMultiPeriod(
-        `Period ${i + 1} ${kind} codec (${cur.codecs ?? 'unknown'}) is incompatible with Period ${i} (${prev.codecs ?? 'unknown'}); joining would corrupt the output`,
-      );
-    }
-    const prevMime = mimeFamily(prev.mimeType);
-    const curMime = mimeFamily(cur.mimeType);
-    if (prevMime && curMime && prevMime !== curMime) {
-      unsupportedMultiPeriod(
-        `Period ${i + 1} ${kind} container (${curMime}) is incompatible with Period ${i} (${prevMime}); joining would corrupt the output`,
-      );
-    }
+  const reason = getMultiPeriodJoinIncompatibility(periods, reps, kind);
+  if (reason) unsupportedMultiPeriod(reason);
+}
 
-    const prevPeriod = periods[i - 1]!;
-    const curPeriod = periods[i]!;
-    const prevDuration = prevPeriod.durationSec || prev.timelineDurationSec || 0;
-    const prevEnd = (prevPeriod.startSec ?? 0) + prevDuration;
-    const curStart = curPeriod.startSec ?? prevEnd;
-    const candidates =
-      cur.timelineStartSec !== undefined ? [curStart + cur.timelineStartSec, cur.timelineStartSec] : [curStart];
-    const tolerance = Math.max(0.5, Math.min(2, Math.max(prevDuration, 1) * 0.02));
-    if (!candidates.some((c) => Number.isFinite(c) && Math.abs(c - prevEnd) <= tolerance)) {
-      unsupportedMultiPeriod(
-        `Period ${i + 1} ${kind} starts at ${candidates[0]!.toFixed(2)}s but Period ${i} ends at ${prevEnd.toFixed(2)}s; the timeline is not contiguous and cannot be joined safely`,
-      );
-    }
-  }
+function chainMultiPeriodOrThrow(
+  periods: DashPeriod[],
+  firstRep: DashRepresentation | undefined,
+  kind: DashMediaKind,
+): DashRepresentation[] {
+  if (!firstRep) return [];
+  const result = chainMultiPeriodRepresentations(periods, firstRep, kind);
+  if (!result.ok) throw new UserFacingError(result.message, result.code);
+  return result.representations;
 }
 
 function dashStream(
@@ -423,9 +387,8 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
   if (mpd.drm) throw new UserFacingError(`${mpd.drm}. VidDock does not bypass DRM.`, 'DRM');
   if (mpd.periods.length === 0) throw new UserFacingError('Manifest contains no periods', 'BAD_MANIFEST');
 
-  const p0Adaptations = mpd.periods[0]?.adaptations ?? [];
-  const p0VideoReps = p0Adaptations.filter((a) => a.contentType === 'video').flatMap((a) => a.representations);
-  const p0AudioReps = p0Adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations);
+  const p0VideoReps = getPeriodRepresentations(mpd.periods[0], 'video');
+  const p0AudioReps = getPeriodRepresentations(mpd.periods[0], 'audio');
 
   let p0Video: DashRepresentation | undefined;
   if (!track.audioOnly && p0VideoReps.length > 0) {
@@ -449,63 +412,8 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
 
   if (!p0Video && !p0Audio) throw new UserFacingError('Manifest has no downloadable representations', 'BAD_MANIFEST');
 
-  const videoRepsToChain: DashRepresentation[] = [];
-  if (p0Video) {
-    videoRepsToChain.push(p0Video);
-    for (let i = 1; i < mpd.periods.length; i++) {
-      const pi = mpd.periods[i]!;
-      const piVideoReps = pi.adaptations.filter((a) => a.contentType === 'video').flatMap((a) => a.representations);
-      if (piVideoReps.length === 0) {
-        throw new UserFacingError(`Period ${i + 1} has no video adaptation sets`, 'BAD_MANIFEST');
-      }
-      let matched = piVideoReps.find((r) => r.id === p0Video!.id);
-      if (!matched) {
-        const compatible = piVideoReps.filter((r) => areCodecsCompatible(p0Video!.codecs, r.codecs));
-        const candidates = compatible.length > 0 ? compatible : piVideoReps;
-        matched = candidates.slice().sort((a, b) => {
-          const diffA =
-            Math.abs((a.height ?? 0) - (p0Video!.height ?? 0)) || Math.abs(a.bandwidth - p0Video!.bandwidth);
-          const diffB =
-            Math.abs((b.height ?? 0) - (p0Video!.height ?? 0)) || Math.abs(b.bandwidth - p0Video!.bandwidth);
-          return diffA - diffB;
-        })[0];
-      }
-      if (!matched) throw new UserFacingError(`Period ${i + 1} has no compatible video representation`, 'BAD_MANIFEST');
-      if (!areCodecsCompatible(p0Video.codecs, matched.codecs)) {
-        unsupportedMultiPeriod(
-          `Period ${i + 1} video codec (${matched.codecs ?? 'unknown'}) is incompatible with Period 1 (${p0Video.codecs ?? 'unknown'}); joining would corrupt the output`,
-        );
-      }
-      videoRepsToChain.push(matched);
-    }
-  }
-
-  const audioRepsToChain: DashRepresentation[] = [];
-  if (p0Audio) {
-    audioRepsToChain.push(p0Audio);
-    for (let i = 1; i < mpd.periods.length; i++) {
-      const pi = mpd.periods[i]!;
-      const piAudioReps = pi.adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations);
-      if (piAudioReps.length === 0) {
-        throw new UserFacingError(`Period ${i + 1} has no audio adaptation sets`, 'BAD_MANIFEST');
-      }
-      let matched = piAudioReps.find((r) => r.id === p0Audio!.id);
-      if (!matched) {
-        const compatible = piAudioReps.filter((r) => areCodecsCompatible(p0Audio!.codecs, r.codecs));
-        const candidates = compatible.length > 0 ? compatible : piAudioReps;
-        matched = candidates
-          .slice()
-          .sort((a, b) => Math.abs(a.bandwidth - p0Audio!.bandwidth) - Math.abs(b.bandwidth - p0Audio!.bandwidth))[0];
-      }
-      if (!matched) throw new UserFacingError(`Period ${i + 1} has no compatible audio representation`, 'BAD_MANIFEST');
-      if (!areCodecsCompatible(p0Audio.codecs, matched.codecs)) {
-        unsupportedMultiPeriod(
-          `Period ${i + 1} audio codec (${matched.codecs ?? 'unknown'}) is incompatible with Period 1 (${p0Audio.codecs ?? 'unknown'}); joining would corrupt the output`,
-        );
-      }
-      audioRepsToChain.push(matched);
-    }
-  }
+  const videoRepsToChain = chainMultiPeriodOrThrow(mpd.periods, p0Video, 'video');
+  const audioRepsToChain = chainMultiPeriodOrThrow(mpd.periods, p0Audio, 'audio');
 
   if (mpd.periods.length > 1) {
     if (videoRepsToChain.length > 0) assertMultiPeriodJoinable(mpd.periods, videoRepsToChain, 'video');

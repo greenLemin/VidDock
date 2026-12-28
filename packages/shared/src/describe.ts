@@ -1,5 +1,5 @@
 /** Turn parsed manifests into the quality/audio/subtitle model shown in the UI. */
-import { areCodecsCompatible, parseMpd } from './dash.ts';
+import { getMultiPeriodCompatibilityError, parseMpd } from './dash.ts';
 import { parseHls } from './hls.ts';
 import { dedupeQualities, qualityLabel, sortQualities } from './quality.ts';
 import type { AudioTrack, Quality, SubtitleTrack } from './types.ts';
@@ -100,44 +100,7 @@ export function describeDash(text: string, url: string): DescribedMedia {
   let unsupportedReason: string | undefined = mpd.drm;
 
   if (!unsupportedReason && mpd.periods.length > 1) {
-    const p0Videos =
-      mpd.periods[0]?.adaptations.filter((a) => a.contentType === 'video').flatMap((a) => a.representations) ?? [];
-    const p0Audios =
-      mpd.periods[0]?.adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations) ?? [];
-
-    for (let i = 1; i < mpd.periods.length; i++) {
-      const pi = mpd.periods[i]!;
-      const piVideos = pi.adaptations.filter((a) => a.contentType === 'video').flatMap((a) => a.representations);
-      const piAudios = pi.adaptations.filter((a) => a.contentType === 'audio').flatMap((a) => a.representations);
-
-      if (p0Videos.length > 0) {
-        if (piVideos.length === 0) {
-          unsupportedReason = `Multi-period manifest has missing video in period ${i + 1}`;
-          break;
-        }
-        const hasCompatibleVideo = p0Videos.some((v0) =>
-          piVideos.some((vi) => areCodecsCompatible(v0.codecs, vi.codecs)),
-        );
-        if (!hasCompatibleVideo) {
-          unsupportedReason = 'Multi-period manifest has incompatible video codecs across periods';
-          break;
-        }
-      }
-
-      if (p0Audios.length > 0) {
-        if (piAudios.length === 0) {
-          unsupportedReason = `Multi-period manifest has missing audio in period ${i + 1}`;
-          break;
-        }
-        const hasCompatibleAudio = p0Audios.some((a0) =>
-          piAudios.some((ai) => areCodecsCompatible(a0.codecs, ai.codecs)),
-        );
-        if (!hasCompatibleAudio) {
-          unsupportedReason = 'Multi-period manifest has incompatible audio codecs across periods';
-          break;
-        }
-      }
-    }
+    unsupportedReason = getMultiPeriodCompatibilityError(mpd.periods);
   }
   const videos = period?.adaptations.filter((a) => a.contentType === 'video') ?? [];
   const audios = period?.adaptations.filter((a) => a.contentType === 'audio') ?? [];
