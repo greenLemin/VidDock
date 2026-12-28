@@ -60,6 +60,9 @@ jobs:
           echo "pkg_tag=${PKG_TAG}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Restore verification screenshots before packaging
+        run: git checkout -- docs/verification
+
       - name: Build release packages
         run: npm run package
 

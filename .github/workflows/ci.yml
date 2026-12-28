@@ -70,6 +70,9 @@ jobs:
       - name: Empirical Chromium accessibility/stress checks
         run: npm run test:empirical
 
+      - name: Restore verification screenshots before packaging
+        run: git checkout -- docs/verification
+
       - name: Build release packages
         run: npm run package
 

@@ -32,6 +32,41 @@ function mk(...p: string[]): string {
   return d;
 }
 
+const LOCK_DIR = `${FIXTURE_ROOT}.lock`;
+const LOCK_STALE_MS = 120_000;
+const LOCK_TIMEOUT_MS = 120_000;
+const LOCK_POLL_MS = 100;
+
+let inFlight: Promise<string> | null = null;
+
+function tryAcquireLock(): boolean {
+  fs.mkdirSync(path.dirname(LOCK_DIR), { recursive: true });
+  try {
+    fs.mkdirSync(LOCK_DIR);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EEXIST') throw err;
+    try {
+      const stat = fs.statSync(LOCK_DIR);
+      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        fs.rmSync(LOCK_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    } catch {
+      // Lock was released between EEXIST and stat/rm; retry on next poll.
+    }
+    return false;
+  }
+}
+
+function releaseLock(): void {
+  try {
+    fs.rmSync(LOCK_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {
+    // Ignore cleanup errors if already removed.
+  }
+}
+
 /** Build deterministic, locally generated media fixtures (no third-party media). Cached under .tmp/fixtures. */
 export async function ensureFixtures(): Promise<string> {
   const marker = path.join(FIXTURE_ROOT, '.complete-v2');
@@ -39,7 +74,43 @@ export async function ensureFixtures(): Promise<string> {
     ensureMultiPeriodManifest();
     return FIXTURE_ROOT;
   }
-  fs.rmSync(FIXTURE_ROOT, { recursive: true, force: true });
+  if (!inFlight) {
+    inFlight = ensureFixturesLocked(marker).finally(() => {
+      inFlight = null;
+    });
+  }
+  return inFlight;
+}
+
+async function ensureFixturesLocked(marker: string): Promise<string> {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (true) {
+    if (fs.existsSync(marker)) {
+      ensureMultiPeriodManifest();
+      return FIXTURE_ROOT;
+    }
+    if (tryAcquireLock()) {
+      break;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for fixture generation lock at ${LOCK_DIR}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+  }
+
+  try {
+    if (fs.existsSync(marker)) {
+      ensureMultiPeriodManifest();
+      return FIXTURE_ROOT;
+    }
+    await buildFixtures(marker);
+    return FIXTURE_ROOT;
+  } finally {
+    releaseLock();
+  }
+}
+
+async function buildFixtures(marker: string): Promise<void> {
   mk();
   const enc = await pickH264();
   const gop = ['-g', '25', '-keyint_min', '25', '-sc_threshold', '0'];
@@ -228,7 +299,6 @@ export async function ensureFixtures(): Promise<string> {
   ensureMultiPeriodManifest();
 
   fs.writeFileSync(marker, new Date().toISOString());
-  return FIXTURE_ROOT;
 }
 
 export function ensureMultiPeriodManifest(): void {
@@ -303,7 +373,18 @@ export function ensureMultiPeriodManifest(): void {
 </MPD>
 `;
     fs.mkdirSync(path.dirname(multiPath), { recursive: true });
-    fs.writeFileSync(multiPath, multiMpd);
+    const tmpPath = `${multiPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, multiMpd);
+    try {
+      fs.renameSync(tmpPath, multiPath);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup error.
+      }
+      if (!fs.existsSync(multiPath)) throw err;
+    }
   }
 }
 
