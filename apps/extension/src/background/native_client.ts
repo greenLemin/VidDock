@@ -254,7 +254,7 @@ export class NativeClient {
     }
 
     const port = this.port;
-    const id = (crypto?.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)) as string;
+    const id = crypto.randomUUID();
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
