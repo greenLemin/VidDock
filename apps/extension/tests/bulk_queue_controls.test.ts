@@ -132,6 +132,7 @@ describe('TaskCoordinator.handleBulkTaskAction', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network disabled in unit tests'));
     mockEnv = setupChromeMock();
     (mockEnv.mockChrome.runtime as unknown as { id: string }).id = 'viddock-id';
     nativeClient.disconnect();
@@ -253,13 +254,30 @@ describe('TaskCoordinator.handleBulkTaskAction', () => {
   });
 
   it('cancels all non-terminal tasks (including live) in one storage write and prevents in-flight resurrection', async () => {
+    let holdCookies = true;
     const cookieResolvers: Array<() => void> = [];
-    vi.spyOn(chrome.cookies, 'getAll').mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          cookieResolvers.push(() => resolve([]));
-        }),
-    );
+    let notifyCookiesBlocked: (() => void) | undefined;
+    const waitForBlockedCookies = (count: number) =>
+      new Promise<void>((resolve) => {
+        if (cookieResolvers.length >= count) {
+          resolve();
+          return;
+        }
+        notifyCookiesBlocked = () => {
+          if (cookieResolvers.length >= count) {
+            notifyCookiesBlocked = undefined;
+            resolve();
+          }
+        };
+      });
+
+    vi.spyOn(chrome.cookies, 'getAll').mockImplementation(() => {
+      if (!holdCookies) return Promise.resolve([]);
+      return new Promise((resolve) => {
+        cookieResolvers.push(() => resolve([]));
+        notifyCookiesBlocked?.();
+      });
+    });
 
     const client = new MockNativeClient();
     const { coordinator } = await createCoordinatorWithTasks(
@@ -275,16 +293,10 @@ describe('TaskCoordinator.handleBulkTaskAction', () => {
       client,
     );
 
-    // Start a retry on `failed-retrying` so it blocks awaiting cookie collection.
+    // Start a retry on `failed-retrying` and a force-start on `queued-1` so both block awaiting cookie collection.
     const retryPromise = coordinator.handleTaskAction('failed-retrying', 'retry');
-    // Wait a tick for cancelHostRun -> attachCookies to block.
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Also make `failed-retrying` non-terminal? It's still 'failed' until attachCookies completes,
-    // so let's also verify a queued task's in-flight retry or bumpTaskGeneration on non-terminal tasks.
-    // Even better: trigger retry on a queued task (via 'force-start') which is non-terminal!
     const forceStartPromise = coordinator.handleTaskAction('queued-1', 'force-start');
-    await new Promise((r) => setTimeout(r, 10));
+    await waitForBlockedCookies(2);
 
     const cancelSpy = vi.spyOn(chrome.downloads, 'cancel');
     const storageSetSpy = vi.spyOn(chrome.storage.local, 'set');
@@ -306,6 +318,7 @@ describe('TaskCoordinator.handleBulkTaskAction', () => {
     expect(cancelSpy).toHaveBeenCalledWith(99);
 
     // Release the blocked cookie collection: queued-1 MUST NOT resurrect!
+    holdCookies = false;
     while (cookieResolvers.length > 0) cookieResolvers.shift()?.();
     await Promise.all([retryPromise, forceStartPromise]);
 
