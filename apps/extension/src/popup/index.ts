@@ -9,9 +9,11 @@ import type {
   Quality,
   Settings,
   StartDownloadParams,
+  StorageStatus,
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+import { applyStorageBanner, buildStorageBannerViewModel } from '../ui/storage_banner.ts';
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -209,6 +211,7 @@ export class PopupController {
   private loading = true;
   private stateError: string | null = null;
   private reconnecting = false;
+  private storageStatus: StorageStatus = { healthy: true };
   private lastHostAnnouncement = '';
   private lastMediaRenderSignature = '';
   private lastDockSignature = '';
@@ -407,6 +410,10 @@ export class PopupController {
       chrome.tabs.create({ url: chrome.runtime.getURL('dashboard/index.html') });
     });
 
+    document.getElementById('btn-popup-storage-action')?.addEventListener('click', () => {
+      void this.handleStorageBannerAction();
+    });
+
     const chkSelectAll = document.getElementById('chk-select-all') as HTMLInputElement | null;
     chkSelectAll?.addEventListener('change', () => {
       this.toggleSelectAll(Boolean(chkSelectAll.checked));
@@ -493,6 +500,7 @@ export class PopupController {
           taskId?: string;
           tabId?: number;
           item?: MediaItem;
+          storage?: StorageStatus;
           native?: NativeStatus;
         }) => {
           // Ignore late messages from a port that already disconnected.
@@ -502,14 +510,28 @@ export class PopupController {
           this.clearReconnectTimer();
           this.setReconnecting(false);
 
-          if (msg.type === 'snapshot' && Array.isArray(msg.tasks) && this.state) {
-            this.state.tasks = msg.tasks;
-            if (msg.native) {
-              this.state.native = msg.native;
-              this.renderHostStatus(msg.native);
-              this.renderMediaList();
+          if (msg.type === 'snapshot') {
+            if (msg.storage) {
+              this.storageStatus = msg.storage;
+              if (this.state) this.state.storage = msg.storage;
             }
-            this.renderTasksDock();
+            if (Array.isArray(msg.tasks) && this.state) {
+              this.state.tasks = msg.tasks;
+              if (msg.native) {
+                this.state.native = msg.native;
+                this.renderHostStatus(msg.native);
+                this.renderMediaList();
+              }
+              this.renderTasksDock();
+            } else if (msg.native) {
+              if (this.state) this.state.native = msg.native;
+              this.renderHostStatus(msg.native);
+            }
+            this.renderStorageBanner();
+          } else if (msg.type === 'storage.status' && msg.storage) {
+            this.storageStatus = msg.storage;
+            if (this.state) this.state.storage = msg.storage;
+            this.renderStorageBanner();
           } else if (msg.type === 'native.status' && msg.native) {
             if (this.state) {
               this.state.native = msg.native;
@@ -526,9 +548,11 @@ export class PopupController {
               this.state.tasks.push(msg.task);
             }
             this.renderTasksDock();
+            this.renderStorageBanner();
           } else if (msg.type === 'task.remove' && msg.taskId && this.state) {
             this.state.tasks = this.state.tasks.filter((t) => t.id !== msg.taskId);
             this.renderTasksDock();
+            this.renderStorageBanner();
           } else if (msg.type === 'media.detected' && msg.item && this.state && msg.tabId === this.state.tabId) {
             const idx = this.state.items.findIndex((i) => i.id === msg.item!.id);
             if (idx >= 0) {
@@ -625,6 +649,9 @@ export class PopupController {
       });
       if (response && response.ok && response.data) {
         this.state = response.data;
+        if (response.data.storage) {
+          this.storageStatus = response.data.storage;
+        }
         this.stateError = null;
         this.setReconnecting(false);
         this.render();
@@ -734,8 +761,53 @@ export class PopupController {
   private render(): void {
     if (!this.state) return;
     this.renderHostStatus();
+    this.renderStorageBanner();
     this.renderMediaList();
     this.renderTasksDock();
+  }
+
+  private renderStorageBanner(): void {
+    const model = buildStorageBannerViewModel({
+      surface: 'popup',
+      storage: this.storageStatus,
+      tasks: this.state?.tasks ?? [],
+    });
+    applyStorageBanner(
+      {
+        banner: document.getElementById('popup-storage-banner'),
+        text: document.getElementById('popup-storage-text'),
+        actionButton: document.getElementById('btn-popup-storage-action') as HTMLButtonElement | null,
+      },
+      model,
+    );
+  }
+
+  private async handleStorageBannerAction(): Promise<void> {
+    const actionButton = document.getElementById('btn-popup-storage-action') as HTMLButtonElement | null;
+    const action = actionButton?.getAttribute('data-storage-action');
+    if (action === 'open-dashboard') {
+      chrome.tabs.create({ url: chrome.runtime.getURL('dashboard/index.html') });
+      return;
+    }
+    if (action !== 'clear-completed') return;
+
+    if (actionButton) actionButton.disabled = true;
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'clearFinished',
+        scopes: ['completed'],
+      })) as BgResponse<{ removed?: number }> | undefined;
+      if (res && !res.ok) return;
+      if (this.state) {
+        this.state.tasks = this.state.tasks.filter((task) => task.state !== 'completed');
+        this.renderTasksDock();
+      }
+    } catch {
+      // Keep the banner visible so the user can retry or open the dashboard.
+    } finally {
+      if (actionButton) actionButton.disabled = false;
+      this.renderStorageBanner();
+    }
   }
 
   renderHostStatus(nativeStatus?: NativeStatus): void {
