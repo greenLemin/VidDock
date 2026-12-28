@@ -188,6 +188,40 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(statesSeen).toContain('completed');
   });
 
+  it('finishes async workDir cleanup before emitting completed state', async () => {
+    const originalRm = fs.promises.rm.bind(fs.promises);
+    const workDirPath = path.join(workRoot, 'slow_cleanup_1');
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (targetPath, options) => {
+      if (String(targetPath) === workDirPath) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      return originalRm(targetPath, options);
+    });
+
+    let workDirExistsAtCompletedEmit: boolean | undefined;
+    const manager = new TaskManager({
+      workRoot,
+      ffmpeg: '',
+      ffprobe: '',
+      onUpdate: (info) => {
+        if (info.id === 'slow_cleanup_1' && info.state === 'completed') {
+          workDirExistsAtCompletedEmit = fs.existsSync(workDirPath);
+        }
+      },
+    });
+
+    manager.submit(makeRequest('slow_cleanup_1', '/direct-ok.mp4'));
+
+    const deadline = Date.now() + 4000;
+    while (manager.get('slow_cleanup_1')?.state !== 'completed' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(manager.get('slow_cleanup_1')?.state).toBe('completed');
+    expect(workDirExistsAtCompletedEmit).toBe(false);
+    expect(fs.existsSync(workDirPath)).toBe(false);
+  });
+
   it('echoes the request runId on every task update', async () => {
     const updates: TaskInfo[] = [];
     const manager = new TaskManager({
