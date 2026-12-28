@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DomMediaReport, MediaDetectedReport, MediaItem, NativeDownloadRequest } from '@viddock/shared';
+import type {
+  DomMediaReport,
+  DownloadTask,
+  MediaDetectedReport,
+  MediaItem,
+  NativeDownloadRequest,
+} from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
-import { lifecycle } from '../src/background/lifecycle.ts';
+import { lifecycle, WATCHDOG_ALARM } from '../src/background/lifecycle.ts';
 import { mediaStore } from '../src/background/media_store.ts';
 import { NativeClient, nativeClient } from '../src/background/native_client.ts';
 import { MediaSniffer } from '../src/background/sniffer.ts';
@@ -520,6 +526,297 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
       await coordinator.setSettings({ directViaChrome: false });
       const { taskId: directNativeId } = await coordinator.startDownload({ itemId: 'direct_item_2' });
       expect(coordinator.getTask(directNativeId)?.engine).toBe('native');
+
+      client.disconnect();
+    });
+
+    it('does not re-submit a normal queued native task on WATCHDOG_ALARM and preserves runId for host promotion', async () => {
+      await taskCoordinator.init();
+      const internals = taskCoordinator as unknown as {
+        tasks: Map<string, DownloadTask>;
+        nativeConnected: boolean;
+      };
+      const prevConnected = internals.nativeConnected;
+      const prevTasks = new Map(internals.tasks);
+      const now = Date.now();
+
+      const makeRequest = (taskId: string, runId: string): NativeDownloadRequest => ({
+        taskId,
+        runId,
+        title: `Task ${taskId}`,
+        fileName: `${taskId}.mp4`,
+        container: 'mp4',
+        tracks: [{ type: 'hls', url: `https://cdn.example.com/${taskId}.m3u8` }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 1000 },
+      });
+
+      const activeTask: DownloadTask = {
+        id: 'active_native_1',
+        runId: 'run-active',
+        engine: 'native',
+        kind: 'hls',
+        title: 'Active Lecture',
+        sourceUrl: 'https://cdn.example.com/active_native_1.m3u8',
+        pageUrl: 'https://university.edu/watch',
+        state: 'downloading',
+        interrupted: false,
+        request: makeRequest('active_native_1', 'run-active'),
+        progress: {
+          bytesDownloaded: 2048,
+          bytesPerSec: 1024,
+          segmentsDone: 2,
+          segmentsTotal: 10,
+          percent: 20,
+          elapsedMs: 2000,
+        },
+        createdAt: now - 5000,
+        updatedAt: now - 1000,
+      };
+
+      const queuedTask: DownloadTask = {
+        id: 'queued_native_1',
+        runId: 'run-1',
+        engine: 'native',
+        kind: 'hls',
+        title: 'Queued Lecture',
+        sourceUrl: 'https://cdn.example.com/queued_native_1.m3u8',
+        pageUrl: 'https://university.edu/watch',
+        state: 'queued',
+        interrupted: false,
+        request: makeRequest('queued_native_1', 'run-1'),
+        progress: {
+          bytesDownloaded: 0,
+          bytesPerSec: 0,
+          segmentsDone: 0,
+          segmentsTotal: 0,
+          percent: 0,
+          elapsedMs: 0,
+        },
+        createdAt: now - 4000,
+        updatedAt: now - 4000,
+      };
+
+      try {
+        internals.tasks.clear();
+        internals.tasks.set(activeTask.id, activeTask);
+        internals.tasks.set(queuedTask.id, queuedTask);
+        internals.nativeConnected = true;
+
+        vi.spyOn(nativeClient, 'getStatus').mockReturnValue({ connected: true, version: '1.0.0' });
+        const sendReqSpy = vi.spyOn(nativeClient, 'sendRequest').mockResolvedValue({});
+
+        await lifecycle.onAlarm({ name: WATCHDOG_ALARM, scheduledTime: Date.now() });
+
+        taskCoordinator.handleNativeTaskUpdate({
+          id: 'queued_native_1',
+          runId: 'run-1',
+          title: 'Queued Lecture',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 1024,
+            bytesPerSec: 512,
+            segmentsDone: 1,
+            segmentsTotal: 10,
+            percent: 10,
+            elapsedMs: 1000,
+          },
+          createdAt: now - 4000,
+          updatedAt: Date.now(),
+        });
+
+        const startCalls = sendReqSpy.mock.calls.filter(
+          ([req]) => (req as { type?: string }).type === 'download.start',
+        );
+        expect(startCalls).toHaveLength(0);
+
+        const promoted = taskCoordinator.getTask('queued_native_1');
+        expect(promoted?.runId).toBe('run-1');
+        expect(promoted?.state).toBe('downloading');
+      } finally {
+        internals.tasks.clear();
+        for (const [id, task] of prevTasks.entries()) {
+          internals.tasks.set(id, task);
+        }
+        internals.nativeConnected = prevConnected;
+      }
+    });
+
+    it('aborts resumeQueuedTasks if a host promotion update arrives while attachCookies is in flight', async () => {
+      const now = Date.now();
+      const request: NativeDownloadRequest = {
+        taskId: 'interrupted_queued_1',
+        runId: 'run-1',
+        title: 'Interrupted Lecture',
+        fileName: 'interrupted_queued_1.mp4',
+        container: 'mp4',
+        tracks: [{ type: 'hls', url: 'https://cdn.example.com/interrupted.m3u8' }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 1000 },
+      };
+
+      await chrome.storage.local.set({
+        tasks: {
+          interrupted_queued_1: {
+            id: 'interrupted_queued_1',
+            runId: 'run-1',
+            engine: 'native',
+            kind: 'hls',
+            title: 'Interrupted Lecture',
+            sourceUrl: 'https://cdn.example.com/interrupted.m3u8',
+            pageUrl: 'https://university.edu/watch',
+            state: 'queued',
+            interrupted: true,
+            request,
+            progress: {
+              bytesDownloaded: 0,
+              bytesPerSec: 0,
+              segmentsDone: 0,
+              segmentsTotal: 0,
+              percent: 0,
+              elapsedMs: 0,
+            },
+            createdAt: now - 5000,
+            updatedAt: now - 5000,
+          } satisfies DownloadTask,
+        },
+      });
+
+      const client = new NativeClient();
+      const sendReqSpy = vi.spyOn(client, 'sendRequest').mockResolvedValue({});
+      const coordinator = new TaskCoordinator(client);
+      await coordinator.init();
+      (coordinator as unknown as { nativeConnected: boolean }).nativeConnected = true;
+
+      const proto = Object.getPrototypeOf(coordinator) as {
+        attachCookies: (req: NativeDownloadRequest) => Promise<void>;
+      };
+      const originalAttach = proto.attachCookies;
+      let releaseCookies!: () => void;
+      let markCookiesStarted!: () => void;
+      const cookieGate = new Promise<void>((resolve) => {
+        releaseCookies = resolve;
+      });
+      const cookiesStarted = new Promise<void>((resolve) => {
+        markCookiesStarted = resolve;
+      });
+
+      const attachSpy = vi.spyOn(proto, 'attachCookies').mockImplementation(async (req: NativeDownloadRequest) => {
+        markCookiesStarted();
+        await cookieGate;
+        return originalAttach.call(coordinator, req);
+      });
+
+      try {
+        const resumePromise = coordinator.resumeQueuedTasks();
+        await cookiesStarted;
+
+        // Host promotes the task while attachCookies() is still pending.
+        coordinator.handleNativeTaskUpdate({
+          id: 'interrupted_queued_1',
+          runId: 'run-1',
+          title: 'Interrupted Lecture',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 2048,
+            bytesPerSec: 1024,
+            segmentsDone: 2,
+            segmentsTotal: 10,
+            percent: 20,
+            elapsedMs: 1500,
+          },
+          createdAt: now - 5000,
+          updatedAt: Date.now(),
+        });
+
+        releaseCookies();
+        await resumePromise;
+
+        const startCalls = sendReqSpy.mock.calls.filter(
+          ([req]) => (req as { type?: string }).type === 'download.start',
+        );
+        expect(startCalls).toHaveLength(0);
+
+        const task = coordinator.getTask('interrupted_queued_1');
+        expect(task?.runId).toBe('run-1');
+        expect(task?.state).toBe('downloading');
+      } finally {
+        attachSpy.mockRestore();
+        client.disconnect();
+      }
+    });
+
+    it('marks task pending in restartNativeTask so an immediate watchdog tick does not duplicate download.start', async () => {
+      const now = Date.now();
+      const request: NativeDownloadRequest = {
+        taskId: 'restart_queued_1',
+        runId: 'run-old',
+        title: 'Restarted Lecture',
+        fileName: 'restart_queued_1.mp4',
+        container: 'mp4',
+        tracks: [{ type: 'hls', url: 'https://cdn.example.com/restart.m3u8' }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 1000 },
+      };
+
+      await chrome.storage.local.set({
+        tasks: {
+          restart_queued_1: {
+            id: 'restart_queued_1',
+            runId: 'run-old',
+            engine: 'native',
+            kind: 'hls',
+            title: 'Restarted Lecture',
+            sourceUrl: 'https://cdn.example.com/restart.m3u8',
+            pageUrl: 'https://university.edu/watch',
+            state: 'queued',
+            interrupted: false,
+            request,
+            progress: {
+              bytesDownloaded: 0,
+              bytesPerSec: 0,
+              segmentsDone: 0,
+              segmentsTotal: 0,
+              percent: 0,
+              elapsedMs: 0,
+            },
+            createdAt: now - 5000,
+            updatedAt: now - 5000,
+          } satisfies DownloadTask,
+        },
+      });
+
+      const client = new NativeClient();
+      const sendReqSpy = vi.spyOn(client, 'sendRequest').mockResolvedValue({});
+      const coordinator = new TaskCoordinator(client);
+      await coordinator.init();
+
+      const internals = coordinator as unknown as {
+        nativeConnected: boolean;
+        nativeStartsPending: Set<string>;
+        tasks: Map<string, DownloadTask>;
+        restartNativeTask: (task: DownloadTask, generation: number) => Promise<void>;
+      };
+      internals.nativeConnected = true;
+
+      const task = internals.tasks.get('restart_queued_1')!;
+      await internals.restartNativeTask(task, 0);
+
+      expect(internals.nativeStartsPending.has('restart_queued_1')).toBe(true);
+
+      // Even if a watchdog tick runs immediately before host acknowledgment (and even if interrupted),
+      // nativeStartsPending prevents any duplicate download.start submission.
+      task.interrupted = true;
+      await coordinator.resumeQueuedTasks();
+
+      const startCalls = sendReqSpy.mock.calls.filter(([req]) => (req as { type?: string }).type === 'download.start');
+      expect(startCalls).toHaveLength(1);
 
       client.disconnect();
     });
