@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
+import { emptyProgress, expandRepresentationSegments, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
 import type { NativeDownloadRequest, TaskInfo, TaskProgress, TaskState } from '@viddock/shared';
 import { findBinary, probe, runFfmpeg } from './ffmpeg.ts';
 import type { FfmpegResult } from './ffmpeg.ts';
@@ -758,13 +758,14 @@ export class DownloadJob {
                 if (pl.endList) pollingEnded = true;
               }
             } else if (s.type === 'dash') {
-              const mpd = parseMpd(text, finalUrl);
+              const mpd = parseMpd(text, finalUrl, { expandSegments: false });
               const period = mpd.periods[0];
               const reps = period?.adaptations.flatMap((a) => a.representations) ?? [];
               const matched = (s.dashRepId ? reps.find((r) => r.id === s.dashRepId) : reps[0]) ?? reps[0];
               if (matched) {
-                latestPlaylistUrls.set(s, new Set(matched.segments.map((seg) => seg.url)));
-                for (const seg of matched.segments) {
+                const segments = expandRepresentationSegments(matched);
+                latestPlaylistUrls.set(s, new Set(segments.map((seg) => seg.url)));
+                for (const seg of segments) {
                   if (!seenUrls.has(seg.url)) {
                     seenUrls.add(seg.url);
                     const dest = path.join(path.dirname(s.parts[0]?.dest ?? s.file), `${pad(s.parts.length)}.seg`);

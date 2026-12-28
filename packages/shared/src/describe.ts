@@ -95,7 +95,7 @@ export function describeHls(text: string, url: string): DescribedMedia {
 }
 
 export function describeDash(text: string, url: string): DescribedMedia {
-  const mpd = parseMpd(text, url);
+  const mpd = parseMpd(text, url, { expandSegments: false });
   const period = mpd.periods[0];
   let unsupportedReason: string | undefined = mpd.drm;
 
