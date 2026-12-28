@@ -2265,7 +2265,7 @@ export class PopupController {
       } else {
         const errorMessage = res?.error || 'Error starting download';
         if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
+          btnDownload.textContent = res?.error || 'Error starting download';
           btnDownload.disabled = false;
         }
         return { ok: false, error: errorMessage };

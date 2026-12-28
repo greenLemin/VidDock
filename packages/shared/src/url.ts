@@ -314,6 +314,21 @@ export function isPrivateOrLocalHostname(rawHostname: string): boolean {
   return false;
 }
 
+/**
+ * True when `value` is an `http:` or `https:` URL pointing to a public hostname
+ * (not loopback, link-local, RFC1918, or other private/local address) and carries
+ * no embedded username or password credentials.
+ */
+export function isPublicHttpUrl(value: string): boolean {
+  if (!isHttpUrl(value)) return false;
+  const parsed = parseUrl(value);
+  if (!parsed) return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host || isPrivateOrLocalHostname(host)) return false;
+  return true;
+}
+
 export interface ThumbnailContext {
   /** Base URI used to resolve a relative poster reference. */
   base?: string;

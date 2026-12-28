@@ -89,6 +89,8 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 const base = `http://127.0.0.1:${port}`;
+// Public-looking hostname mapped to loopback for Chromium so background manifest fetches pass SSRF guards.
+const publicBase = `http://e2e.viddock.test:${port}`;
 
 async function launchExtension() {
   return chromium.launchPersistentContext(profile, {
@@ -98,6 +100,7 @@ async function launchExtension() {
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
+      '--host-resolver-rules=MAP e2e.viddock.test 127.0.0.1',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-component-update',
@@ -149,12 +152,12 @@ try {
 
   // --- Real HLS sniff + manifest parsing ---
   const hlsPage = await context.newPage();
-  await hlsPage.goto(`${base}/hls-page.html`, { waitUntil: 'load' });
+  await hlsPage.goto(`${publicBase}/hls-page.html`, { waitUntil: 'load' });
   await hlsPage.waitForTimeout(2500);
   const hlsTab = await sw.evaluate(async (url) => {
     const tabs = await chrome.tabs.query({});
     return tabs.find((t) => t.url === url) ?? null;
-  }, `${base}/hls-page.html`);
+  }, `${publicBase}/hls-page.html`);
   const hlsStorage = hlsTab?.id
     ? await sw.evaluate(async (tabId) => {
         const key = `media_tab_${tabId}`;

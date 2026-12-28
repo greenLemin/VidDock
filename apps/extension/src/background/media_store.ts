@@ -352,6 +352,11 @@ export class TabMediaStore {
     if (incoming.groupId && !existing.groupId) existing.groupId = incoming.groupId;
     if (incoming.trackLabel && !existing.trackLabel) existing.trackLabel = incoming.trackLabel;
     if (incoming.layout && !existing.layout) existing.layout = incoming.layout;
+    if (incoming.source === 'network' && existing.derivedFromSmooth) {
+      delete existing.derivedFromSmooth;
+    } else if (incoming.derivedFromSmooth && existing.source !== 'network') {
+      existing.derivedFromSmooth = true;
+    }
 
     // A richer manifest replaces the placeholder "Default" quality; otherwise merge refinements.
     existing.qualities =

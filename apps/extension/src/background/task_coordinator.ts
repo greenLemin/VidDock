@@ -19,6 +19,7 @@ import {
   emptyProgress,
   isActive,
   isHttpUrl,
+  isPublicHttpUrl,
   isTerminal,
   sanitizeFilename,
 } from '@viddock/shared';
@@ -30,6 +31,8 @@ const CHROME_POLL_INTERVAL_MS = 750;
 const MAX_BUFFERED_DELTAS_PER_ID = 64;
 /** Bound best-effort cleanup of a previous host run so retry cannot hang on a dead host. */
 const HOST_RUN_CLEANUP_TIMEOUT_MS = 1500;
+/** Timeout for verifying a derived Smooth Streaming HLS URL when the user starts a download. */
+const SMOOTH_VERIFY_TIMEOUT_MS = 5000;
 
 export class HostNotInstalledError extends Error {
   readonly code = 'HOST_NOT_INSTALLED';
@@ -500,6 +503,46 @@ export class TaskCoordinator {
     return { ...this.settings };
   }
 
+  private async verifyDerivedSmoothUrl(url: string): Promise<boolean> {
+    if (!isPublicHttpUrl(url)) return false;
+    const fetchBounded = async (init: RequestInit): Promise<Response> => {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new DOMException('Request timed out', 'AbortError'));
+        }, SMOOTH_VERIFY_TIMEOUT_MS);
+      });
+      try {
+        return await Promise.race([fetch(url, { ...init, signal: controller.signal }), timeout]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const discard = async (response: Response): Promise<void> => {
+      try {
+        await response.body?.cancel();
+      } catch {}
+    };
+
+    try {
+      const head = await fetchBounded({ method: 'HEAD', credentials: 'include' });
+      const ok = head.ok;
+      await discard(head);
+      if (ok) return true;
+    } catch {}
+
+    try {
+      const get = await fetchBounded({ credentials: 'include' });
+      const ok = get.ok;
+      await discard(get);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   async startDownload(params: StartDownloadParams): Promise<{ taskId: string }> {
     await this.init();
     const item = await mediaStore.getItemById(params.itemId);
@@ -516,31 +559,42 @@ export class TaskCoordinator {
     }
 
     const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
+    const groupItems = item.groupId
+      ? (await mediaStore.getTabMedia(item.tabId)).filter((m) => m.groupId === item.groupId)
+      : [];
+    const itemsToVerify = groupItems.length > 1 ? groupItems : [item];
 
-    if (item.groupId) {
-      const tabMedia = await mediaStore.getTabMedia(item.tabId);
-      const groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
+    for (const candidate of itemsToVerify) {
+      if (!candidate.derivedFromSmooth) continue;
+      if (!isPublicHttpUrl(candidate.url)) {
+        throw new Error('Derived Smooth Streaming HLS URL is blocked because it is not a public HTTP(S) URL.');
+      }
+      if (!(await this.verifyDerivedSmoothUrl(candidate.url))) {
+        throw new Error(
+          'Derived Smooth Streaming HLS endpoint could not be reached. The server may not offer an HLS stream for this presentation.',
+        );
+      }
+    }
 
-      if (groupItems.length > 1) {
-        if (layout === 'separate') {
-          let firstTaskId = '';
-          for (const feedItem of groupItems) {
-            const { taskId } = await this.startSingleStreamDownload(
-              feedItem,
-              {
-                ...params,
-                itemId: feedItem.id,
-                qualityId: feedItem.id === item.id ? params.qualityId : undefined,
-                layout: 'separate',
-              },
-              'separate',
-            );
-            if (!firstTaskId) firstTaskId = taskId;
-          }
-          return { taskId: firstTaskId };
-        } else {
-          return this.startBundledMediasiteDownload(item, groupItems, params, layout);
+    if (groupItems.length > 1) {
+      if (layout === 'separate') {
+        let firstTaskId = '';
+        for (const feedItem of groupItems) {
+          const { taskId } = await this.startSingleStreamDownload(
+            feedItem,
+            {
+              ...params,
+              itemId: feedItem.id,
+              qualityId: feedItem.id === item.id ? params.qualityId : undefined,
+              layout: 'separate',
+            },
+            'separate',
+          );
+          if (!firstTaskId) firstTaskId = taskId;
         }
+        return { taskId: firstTaskId };
+      } else {
+        return this.startBundledMediasiteDownload(item, groupItems, params, layout);
       }
     }
 

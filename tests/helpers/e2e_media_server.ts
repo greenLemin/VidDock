@@ -280,6 +280,9 @@ segment0.ts
 
     // Mediasite JSON Endpoints
     if (pathname === '/PlayerService.svc/json/GetPlayerOptions' || pathname === '/api/v1/player/options') {
+      // parsePlayerOptions enforces public HTTP(S) URLs (rejecting loopback 127.0.0.1),
+      // so the mock presentation advertises a public test origin while preserving paths.
+      const mediaOrigin = 'https://mediasite.e2e.test';
       const options = {
         d: {
           Presentation: {
@@ -292,7 +295,7 @@ segment0.ts
                 StreamType: 0,
                 VideoUrls: [
                   {
-                    Location: `${this.url}/mediasite/camera.mp4`,
+                    Location: `${mediaOrigin}/mediasite/camera.mp4`,
                     MimeType: 'video/mp4',
                   },
                 ],
@@ -301,20 +304,20 @@ segment0.ts
                 StreamType: 1,
                 VideoUrls: [
                   {
-                    Location: `${this.url}/mediasite/screen.mp4`,
+                    Location: `${mediaOrigin}/mediasite/screen.mp4`,
                     MimeType: 'video/mp4',
                   },
                 ],
               },
             ],
             Slides: [
-              { Index: 0, TimeMs: 0, Title: 'Introduction', ThumbnailUrl: `${this.url}/sample.mp4` },
-              { Index: 1, TimeMs: 3000, Title: 'Architecture', ThumbnailUrl: `${this.url}/sample.mp4` },
+              { Index: 0, TimeMs: 0, Title: 'Introduction', ThumbnailUrl: `${mediaOrigin}/sample.mp4` },
+              { Index: 1, TimeMs: 3000, Title: 'Architecture', ThumbnailUrl: `${mediaOrigin}/sample.mp4` },
             ],
             Transcripts: [
               {
                 Language: 'eng',
-                Location: `${this.url}/subtitles.srt`,
+                Location: `${mediaOrigin}/subtitles.srt`,
               },
             ],
           },
