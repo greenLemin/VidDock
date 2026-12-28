@@ -137,6 +137,15 @@ npm run format:check
 npm run format
 ```
 
+### Automatic Git Hooks
+
+Running `npm install` automatically configures **Husky** git hooks (skipped cleanly in CI environments or when `.git` is absent):
+
+- **Pre-commit (`.husky/pre-commit`)**: Runs `lint-staged` on staged files only (`eslint` on `.ts`, `.js`, and `.mjs` files, and `prettier --check` on staged Prettier-supported files). Unstaged changes in partially staged files are preserved safely.
+- **Pre-push (`.husky/pre-push`)**: Runs `npm run typecheck` to block pushes when TypeScript errors exist.
+
+For the complete list of local verification scripts and runtime prerequisites (Node.js `>=22.18.0`, FFmpeg, Playwright Chromium), see [`AGENTS.md`](AGENTS.md).
+
 ---
 
 ## Testing Requirements
@@ -175,13 +184,13 @@ npm run test:e2e
 
 ### 4. Full Quality Gate Verification
 
-Before committing changes or opening a pull request, run the single-command verification gate:
+Before opening a pull request, run the single-command verification gate (see [`AGENTS.md`](AGENTS.md) for all individual checks and prerequisites):
 
 ```bash
 npm run verify
 ```
 
-This runs `format:check`, `lint`, `typecheck`, all tests, and a production build. All checks must pass cleanly.
+This runs `format:check`, `lint`, `typecheck`, unit and integration tests, builds, E2E/browser checks, and release version verification. All checks must pass cleanly.
 
 ---
 
