@@ -1,12 +1,22 @@
 /** Quality labelling and selection. */
 import type { Quality } from './types.ts';
 
-export function qualityLabel(height?: number, bandwidth?: number, frameRate?: number): string {
-  if (height) {
-    const fps = frameRate && frameRate > 30 ? `${Math.round(frameRate)}` : '';
-    return `${height}p${fps}`;
+function formatBitrate(bandwidth?: number): string | null {
+  if (typeof bandwidth !== 'number' || !Number.isFinite(bandwidth) || bandwidth <= 0) return null;
+  if (bandwidth >= 1_000_000) {
+    return `${(bandwidth / 1_000_000).toFixed(1)} Mbps`;
   }
-  if (bandwidth) return `${Math.round(bandwidth / 1000)} kbps`;
+  return `${Math.max(1, Math.round(bandwidth / 1000))} kbps`;
+}
+
+export function qualityLabel(height?: number, bandwidth?: number, frameRate?: number): string {
+  const bitrate = formatBitrate(bandwidth);
+  if (typeof height === 'number' && Number.isFinite(height) && height > 0) {
+    const fps = frameRate && frameRate > 30 ? `${Math.round(frameRate)}` : '';
+    const base = `${height}p${fps}`;
+    return bitrate ? `${base} (${bitrate})` : base;
+  }
+  if (bitrate) return bitrate;
   return 'Original';
 }
 

@@ -126,6 +126,84 @@ function schemeOf(raw: string | undefined): string | null {
   }
 }
 
+/** Resolve the display/filter hostname for an item, falling back to pageUrl. */
+function itemDomain(item: Pick<MediaItem, 'url' | 'pageUrl'>): string | null {
+  return hostnameOf(item.url) ?? hostnameOf(item.pageUrl);
+}
+
+/** Map raw HLS/DASH codec strings to a compact user-facing tag (e.g. H.264, HEVC, VP9, AV1, AAC). */
+export function formatCodecLabel(codecs?: string): string | null {
+  if (typeof codecs !== 'string' || codecs.trim().length === 0) return null;
+  const tokens = codecs
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  let audioTag: string | null = null;
+  for (const token of tokens) {
+    if (/^(avc[13]|h\.?264)/.test(token)) return 'H.264';
+    if (/^(hev1|hvc1|hevc|h\.?265)/.test(token)) return 'HEVC';
+    if (/^vp0?9/.test(token)) return 'VP9';
+    if (/^vp0?8/.test(token)) return 'VP8';
+    if (/^av0?1/.test(token)) return 'AV1';
+
+    if (!audioTag) {
+      if (/^mp4a\.40\.34/.test(token) || /^mp3/.test(token)) audioTag = 'MP3';
+      else if (/^(mp4a|aac)/.test(token)) audioTag = 'AAC';
+      else if (/^opus/.test(token)) audioTag = 'Opus';
+      else if (/^ec-?3/.test(token)) audioTag = 'E-AC-3';
+      else if (/^ac-?3/.test(token)) audioTag = 'AC-3';
+      else if (/^flac/.test(token)) audioTag = 'FLAC';
+      else if (/^vorbis/.test(token)) audioTag = 'Vorbis';
+    }
+  }
+  return audioTag;
+}
+
+function formatPositiveBytes(bytes?: number): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null;
+  return formatBytes(bytes);
+}
+
+function formatQualityOptionLabel(quality: Pick<Quality, 'label' | 'codecs' | 'sizeBytes'>): string {
+  const parts = [quality.label];
+  const codec = formatCodecLabel(quality.codecs);
+  if (codec) parts.push(codec);
+  const size = formatPositiveBytes(quality.sizeBytes);
+  if (size) parts.push(size);
+  return parts.join(' • ');
+}
+
+function resolveActiveSizeBytes(
+  item: MediaItem,
+  qualities: readonly Pick<Quality, 'id' | 'sizeBytes'>[],
+  qualityId: string,
+): number | undefined {
+  if (qualityId === 'audio-only') return undefined;
+  const activeQuality = qualities.find((q) => q.id === qualityId);
+  if (
+    activeQuality &&
+    typeof activeQuality.sizeBytes === 'number' &&
+    Number.isFinite(activeQuality.sizeBytes) &&
+    activeQuality.sizeBytes > 0
+  ) {
+    return activeQuality.sizeBytes;
+  }
+  const hasPerQualitySizes = qualities.some(
+    (q) => typeof q.sizeBytes === 'number' && Number.isFinite(q.sizeBytes) && q.sizeBytes > 0,
+  );
+  if (
+    (!hasPerQualitySizes || qualities.length <= 1) &&
+    typeof item.sizeBytes === 'number' &&
+    Number.isFinite(item.sizeBytes) &&
+    item.sizeBytes > 0
+  ) {
+    return item.sizeBytes;
+  }
+  return undefined;
+}
+
 /**
  * Defense-in-depth for poster thumbnails. A thumbnail is rendered only when
  * all of these hold: absolute https (or http on an http page) URL, no embedded
@@ -212,6 +290,8 @@ export class PopupController {
   private lastHostAnnouncement = '';
   private lastMediaRenderSignature = '';
   private lastDockSignature = '';
+  private selectedDomain = '';
+  private lastDomainOptionsSignature = '';
   private onboardingOpener: HTMLElement | null = null;
   private onboardingListenerBound = false;
 
@@ -412,6 +492,12 @@ export class PopupController {
       this.toggleSelectAll(Boolean(chkSelectAll.checked));
     });
 
+    const domainFilter = document.getElementById('domain-filter') as HTMLSelectElement | null;
+    domainFilter?.addEventListener('change', () => {
+      this.selectedDomain = domainFilter.value;
+      this.renderMediaList();
+    });
+
     const btnDownloadAll = document.getElementById('btn-download-all');
     if (
       btnDownloadAll &&
@@ -527,6 +613,7 @@ export class PopupController {
             this.state.items = [];
             this.selectedItemIds.clear();
             this.unselectedItemIds.clear();
+            this.selectedDomain = '';
             this.renderMediaList();
           }
         },
@@ -806,11 +893,63 @@ export class PopupController {
     this.updateBatchSelectionUI();
   }
 
+  private getVisibleItems(): MediaItem[] {
+    const items = this.state?.items || [];
+    if (!this.selectedDomain) return items;
+    return items.filter((item) => itemDomain(item) === this.selectedDomain);
+  }
+
+  private syncDomainFilter(items: readonly MediaItem[]): void {
+    const domains = Array.from(
+      new Set(items.map((item) => itemDomain(item)).filter((host): host is string => host !== null)),
+    ).sort();
+
+    if (domains.length < 2 || (this.selectedDomain && !domains.includes(this.selectedDomain))) {
+      this.selectedDomain = '';
+    }
+
+    const domainFilter = document.getElementById('domain-filter') as HTMLSelectElement | null;
+    if (!domainFilter) return;
+
+    if (domains.length < 2) {
+      domainFilter.classList.add('hidden');
+      domainFilter.value = '';
+      this.lastDomainOptionsSignature = '';
+      return;
+    }
+
+    domainFilter.classList.remove('hidden');
+    const optionsSignature = domains.join('|');
+    if (optionsSignature !== this.lastDomainOptionsSignature) {
+      this.lastDomainOptionsSignature = optionsSignature;
+      domainFilter.innerHTML = '';
+
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All domains';
+      if (this.selectedDomain === '') allOpt.selected = true;
+      domainFilter.appendChild(allOpt);
+
+      for (const domain of domains) {
+        const opt = document.createElement('option');
+        opt.value = domain;
+        opt.textContent = domain;
+        if (this.selectedDomain === domain) opt.selected = true;
+        domainFilter.appendChild(opt);
+      }
+    } else {
+      for (const opt of Array.from(domainFilter.querySelectorAll('option'))) {
+        opt.selected = opt.value === this.selectedDomain;
+      }
+    }
+    domainFilter.value = this.selectedDomain;
+  }
+
   getDownloadableIds(): string[] {
     if (!this.state?.items) return [];
     const ids: string[] = [];
     const mediasiteGroups = new Map<string, MediaItem[]>();
-    for (const item of this.state.items) {
+    for (const item of this.getVisibleItems()) {
       if (item.source === 'mediasite' && item.groupId) {
         const g = mediasiteGroups.get(item.groupId) || [];
         g.push(item);
@@ -878,6 +1017,7 @@ export class PopupController {
     const settings = this.state.settings;
     const payload = {
       items: this.state.items,
+      selectedDomain: this.selectedDomain,
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
       dualStreamLayout: settings?.dualStreamLayout,
@@ -950,6 +1090,9 @@ export class PopupController {
     const btnDownloadAll = document.getElementById('btn-download-all') as HTMLButtonElement | null;
     if (!mediaList || !emptyState) return;
 
+    const allItems = this.state.items || [];
+    this.syncDomainFilter(allItems);
+
     const signature = this.mediaListSignature();
     if (!force && signature === this.lastMediaRenderSignature) {
       // Identical state: keep the existing DOM (and keyboard focus) untouched.
@@ -960,7 +1103,7 @@ export class PopupController {
     const focusSnapshot = this.captureFocusSnapshot(mediaList);
     const scrollTop = this.captureScrollTop(mediaList);
 
-    const items = this.state.items || [];
+    const items = this.getVisibleItems();
     if (items.length === 0) {
       if (countBadge) countBadge.textContent = '0';
       mediaList.innerHTML = '';
@@ -1132,53 +1275,8 @@ export class PopupController {
     }
     topRow.appendChild(topLeft);
 
-    if (item.durationSec) {
-      const duration = document.createElement('span');
-      duration.className = 'media-duration';
-      duration.textContent = formatDuration(item.durationSec);
-      topRow.appendChild(duration);
-    }
-    card.appendChild(topRow);
-
-    // Body Row: Video Poster Thumbnail (if present) and Title
-    const posterUrl = (item as unknown as { posterUrl?: string }).posterUrl || item.thumbnail;
-    const title = document.createElement('h3');
-    title.className = 'media-title';
-    title.textContent = item.title;
-    title.title = item.title;
-
-    if (posterUrl) {
-      const bodyRow = document.createElement('div');
-      bodyRow.className = 'media-body-row';
-      bodyRow.appendChild(
-        this.createPosterThumbnail(posterUrl, `Thumbnail for ${item.title}`, {
-          pageUrl: item.pageUrl,
-          mediaUrl: item.url,
-        }),
-      );
-
-      const contentCol = document.createElement('div');
-      contentCol.className = 'media-body-content';
-      contentCol.appendChild(title);
-      bodyRow.appendChild(contentCol);
-
-      card.appendChild(bodyRow);
-    } else {
-      card.appendChild(title);
-    }
-
-    // Quality Selector Dropdown
-    const controlsRow = document.createElement('div');
-    controlsRow.className = 'media-controls-row';
-
-    const selectWrapper = document.createElement('div');
-    selectWrapper.className = 'select-wrapper';
-
-    const select = document.createElement('select');
-    select.className = 'select-apple';
-    select.setAttribute('aria-label', `Select quality for ${item.title}`);
-
-    const qualities = item.qualities && item.qualities.length > 0 ? item.qualities : [{ id: 'q0', label: 'Default' }];
+    const qualities: Pick<Quality, 'id' | 'label' | 'codecs' | 'sizeBytes'>[] =
+      item.qualities && item.qualities.length > 0 ? item.qualities : [{ id: 'q0', label: 'Default' }];
 
     const preferredQuality = selectPreferredQuality(
       item.qualities ?? [],
@@ -1199,11 +1297,100 @@ export class PopupController {
         (rememberedQuality === 'audio-only' && canOfferAudioOnly))
         ? rememberedQuality
         : preferredQuality?.id || qualities[0]?.id || 'q0';
+    const qualitySelectHidden = qualities.length <= 1 && !canOfferAudioOnly;
+
+    const topRight = document.createElement('div');
+    topRight.className = 'media-top-right';
+
+    const sizeEl = document.createElement('span');
+    sizeEl.className = 'media-size hidden';
+    const updateActiveSize = (qualityId: string): void => {
+      const sizeText = formatPositiveBytes(resolveActiveSizeBytes(item, qualities, qualityId));
+      sizeEl.textContent = sizeText ?? '';
+      if (sizeText) {
+        sizeEl.classList.remove('hidden');
+      } else {
+        sizeEl.classList.add('hidden');
+      }
+    };
+    updateActiveSize(selectedQ);
+    topRight.appendChild(sizeEl);
+
+    if (item.durationSec) {
+      const duration = document.createElement('span');
+      duration.className = 'media-duration';
+      duration.textContent = formatDuration(item.durationSec);
+      topRight.appendChild(duration);
+    }
+    topRow.appendChild(topRight);
+    card.appendChild(topRow);
+
+    // Body Row: Video Poster Thumbnail (if present), Title, and Compact Meta Line
+    const posterUrl = (item as unknown as { posterUrl?: string }).posterUrl || item.thumbnail;
+    const title = document.createElement('h3');
+    title.className = 'media-title';
+    title.textContent = item.title;
+    title.title = item.title;
+
+    const activeQuality = qualities.find((q) => q.id === selectedQ) ?? qualities[0];
+    const metaParts: string[] = [];
+    const host = itemDomain(item);
+    if (host) metaParts.push(host);
+    if (qualitySelectHidden) {
+      const activeCodec = formatCodecLabel(activeQuality?.codecs);
+      if (activeCodec) metaParts.push(activeCodec);
+    }
+    let metaLine: HTMLElement | null = null;
+    if (metaParts.length > 0) {
+      metaLine = document.createElement('div');
+      metaLine.className = 'media-meta-line';
+      const metaText = metaParts.join(' • ');
+      metaLine.textContent = metaText;
+      metaLine.title = metaText;
+    }
+
+    if (posterUrl) {
+      const bodyRow = document.createElement('div');
+      bodyRow.className = 'media-body-row';
+      bodyRow.appendChild(
+        this.createPosterThumbnail(posterUrl, `Thumbnail for ${item.title}`, {
+          pageUrl: item.pageUrl,
+          mediaUrl: item.url,
+        }),
+      );
+
+      const contentCol = document.createElement('div');
+      contentCol.className = 'media-body-content';
+      contentCol.appendChild(title);
+      if (metaLine) contentCol.appendChild(metaLine);
+      bodyRow.appendChild(contentCol);
+
+      card.appendChild(bodyRow);
+    } else if (metaLine) {
+      const contentCol = document.createElement('div');
+      contentCol.className = 'media-body-content';
+      contentCol.appendChild(title);
+      contentCol.appendChild(metaLine);
+      card.appendChild(contentCol);
+    } else {
+      card.appendChild(title);
+    }
+
+    // Quality Selector Dropdown
+    const controlsRow = document.createElement('div');
+    controlsRow.className = 'media-controls-row';
+
+    const selectWrapper = document.createElement('div');
+    selectWrapper.className = 'select-wrapper';
+
+    const select = document.createElement('select');
+    select.className = 'select-apple';
+    select.setAttribute('aria-label', `Select quality for ${item.title}`);
 
     for (const q of qualities) {
       const opt = document.createElement('option');
       opt.value = q.id;
-      opt.textContent = q.label;
+      opt.textContent = formatQualityOptionLabel(q);
       if (q.id === selectedQ) opt.selected = true;
       select.appendChild(opt);
     }
@@ -1218,6 +1405,7 @@ export class PopupController {
 
     select.addEventListener('change', () => {
       this.selectedQualities.set(item.id, select.value);
+      updateActiveSize(select.value);
     });
     select.setAttribute(FOCUS_KEY_ATTR, 'quality');
     select.setAttribute(FOCUS_ITEM_ATTR, item.id);
@@ -1231,7 +1419,7 @@ export class PopupController {
     // A single-choice quality control is noise: hide it and keep the implicit
     // preference. (It stays in the DOM so existing harness/controller lookups
     // and the audio-only edge case keep working.)
-    if (qualities.length <= 1 && !canOfferAudioOnly) {
+    if (qualitySelectHidden) {
       selectWrapper.classList.add('hidden');
     }
     controlsRow.appendChild(selectWrapper);
@@ -1992,7 +2180,7 @@ export class PopupController {
     }
 
     try {
-      const items = this.state.items || [];
+      const items = this.getVisibleItems();
       const mediasiteGroups = new Map<string, MediaItem[]>();
       const otherItems: MediaItem[] = [];
 

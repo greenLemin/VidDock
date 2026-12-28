@@ -260,10 +260,15 @@ audio.m3u8
 });
 
 describe('Quality helpers (packages/shared/src/quality.ts)', () => {
-  it('formats quality labels with fps and bandwidth fallback', () => {
-    expect(qualityLabel(1080, 5000000, 60)).toBe('1080p60');
-    expect(qualityLabel(720, 2000000, 30)).toBe('720p');
+  it('formats quality labels with fps and bitrate', () => {
+    expect(qualityLabel(1080, 5000000, 60)).toBe('1080p60 (5.0 Mbps)');
+    expect(qualityLabel(720, 2000000, 30)).toBe('720p (2.0 Mbps)');
+    expect(qualityLabel(480, 850000)).toBe('480p (850 kbps)');
+    expect(qualityLabel(1080)).toBe('1080p');
+    expect(qualityLabel(1080, 0)).toBe('1080p');
     expect(qualityLabel(undefined, 256000)).toBe('256 kbps');
+    expect(qualityLabel(undefined, 2500000)).toBe('2.5 Mbps');
+    expect(qualityLabel(0, 0)).toBe('Original');
     expect(qualityLabel()).toBe('Original');
   });
 

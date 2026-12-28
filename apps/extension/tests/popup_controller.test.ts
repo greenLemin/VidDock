@@ -4,7 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadTask, MediaItem, NativeStatus, PopupState, Quality } from '@viddock/shared';
 import { DashboardController } from '../src/dashboard/index.ts';
-import { PopupController, defaultSubtitleSelection, selectPreferredQuality } from '../src/popup/index.ts';
+import {
+  PopupController,
+  defaultSubtitleSelection,
+  formatCodecLabel,
+  selectPreferredQuality,
+} from '../src/popup/index.ts';
 import { computeReconnectDelay } from '../src/ui/formatters.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
@@ -215,6 +220,9 @@ describe('Popup Controller & Host Warning Tests', () => {
       'btn-refresh-media',
       'btn-empty-rescan',
       'btn-download-all',
+      'domain-filter',
+      'select-all-container',
+      'chk-select-all',
       'dock-view-all',
       'media-count',
       'media-list',
@@ -231,6 +239,8 @@ describe('Popup Controller & Host Warning Tests', () => {
       const el = createMockElement(id);
       if (
         id === 'btn-download-all' ||
+        id === 'domain-filter' ||
+        id === 'select-all-container' ||
         id === 'ffmpeg-warning-banner' ||
         id === 'empty-state' ||
         id === 'dashboard-empty-state' ||
@@ -1154,5 +1164,256 @@ describe('Popup Controller & Host Warning Tests', () => {
 
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
+  });
+
+  it('maps raw codec strings to compact codec labels', () => {
+    expect(formatCodecLabel('avc1.640028,mp4a.40.2')).toBe('H.264');
+    expect(formatCodecLabel('hvc1.1.6.L93.B0')).toBe('HEVC');
+    expect(formatCodecLabel('hev1.1.6.L120.90, mp4a.40.2')).toBe('HEVC');
+    expect(formatCodecLabel('vp09.00.41.08')).toBe('VP9');
+    expect(formatCodecLabel('av01.0.08M.08')).toBe('AV1');
+    expect(formatCodecLabel('mp4a.40.2')).toBe('AAC');
+    expect(formatCodecLabel('opus')).toBe('Opus');
+    expect(formatCodecLabel('')).toBeNull();
+    expect(formatCodecLabel(undefined)).toBeNull();
+    expect(formatCodecLabel('unknown-codec')).toBeNull();
+  });
+
+  it('renders file size, codec tags, host metadata, and updates active size on quality change', () => {
+    const controller = new PopupController();
+    const multiQualityItem: MediaItem = {
+      id: 'multi-q-item',
+      url: 'https://cdn.example.edu/lectures/master.m3u8',
+      pageUrl: 'https://courses.example.edu/watch/1',
+      tabId: 1,
+      title: 'Systems Lecture',
+      kind: 'hls',
+      source: 'network',
+      durationSec: 1200,
+      sizeBytes: 52_428_800,
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        {
+          id: 'q1080',
+          label: '1080p60 (5.0 Mbps)',
+          height: 1080,
+          bandwidth: 5_000_000,
+          codecs: 'avc1.640028,mp4a.40.2',
+          sizeBytes: 52_428_800,
+          ref: 'https://cdn.example.edu/1080.m3u8',
+        },
+        {
+          id: 'q720',
+          label: '720p (2.0 Mbps)',
+          height: 720,
+          bandwidth: 2_000_000,
+          codecs: 'vp09.00.31.08',
+          sizeBytes: 20_971_520,
+          ref: 'https://cdn.example.edu/720.m3u8',
+        },
+        {
+          id: 'q480',
+          label: '480p (850 kbps)',
+          height: 480,
+          bandwidth: 850_000,
+          sizeBytes: 0,
+          ref: 'https://cdn.example.edu/480.m3u8',
+        },
+      ],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [multiQualityItem],
+      tasks: [],
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      multiQualityItem,
+    );
+
+    const sizeEl = card.querySelector('.media-size')!;
+    expect(sizeEl.classList.contains('hidden')).toBe(false);
+    expect(sizeEl.textContent).toBe('50.0 MB');
+
+    const metaLine = card.querySelector('.media-meta-line')!;
+    // Quality selector is visible, so meta line shows only the stream host
+    expect(metaLine.textContent).toBe('cdn.example.edu');
+
+    const select = card.querySelector('select.select-apple')!;
+    const options = select.querySelectorAll('option');
+    expect(options[0]!.textContent).toBe('1080p60 (5.0 Mbps) • H.264 • 50.0 MB');
+    expect(options[1]!.textContent).toBe('720p (2.0 Mbps) • VP9 • 20.0 MB');
+    // Zero sizeBytes and missing codecs are omitted cleanly (never "0 B")
+    expect(options[2]!.textContent).toBe('480p (850 kbps)');
+    expect(options[2]!.textContent).not.toContain('0 B');
+
+    // Changing quality updates active stream size in media-card-top
+    select.value = 'q720';
+    select.dispatchEvent({ type: 'change' });
+    expect(sizeEl.classList.contains('hidden')).toBe(false);
+    expect(sizeEl.textContent).toBe('20.0 MB');
+
+    // Selecting a quality without a positive size hides the size badge cleanly
+    select.value = 'q480';
+    select.dispatchEvent({ type: 'change' });
+    expect(sizeEl.classList.contains('hidden')).toBe(true);
+    expect(sizeEl.textContent).toBe('');
+  });
+
+  it('shows host fallback and active codec in media-meta-line when quality selector is hidden, and omits zero size', () => {
+    const controller = new PopupController();
+    const singleChoiceItem: MediaItem = {
+      id: 'single-choice-item',
+      url: 'not-a-valid-url',
+      pageUrl: 'https://videos.example.org/clip/1',
+      tabId: 1,
+      title: 'Single Choice Clip',
+      kind: 'direct',
+      source: 'dom',
+      sizeBytes: 0,
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: 'Original', codecs: 'av01.0.08M.08', ref: 'not-a-valid-url' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [singleChoiceItem],
+      tasks: [],
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+
+    const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
+      singleChoiceItem,
+    );
+
+    const sizeEl = card.querySelector('.media-size')!;
+    expect(sizeEl.classList.contains('hidden')).toBe(true);
+    expect(sizeEl.textContent).toBe('');
+
+    const metaLine = card.querySelector('.media-meta-line')!;
+    expect(metaLine.textContent).toBe('videos.example.org • AV1');
+  });
+
+  it('keeps #domain-filter hidden on single-domain pages', () => {
+    const controller = new PopupController();
+    const mkItem = (id: string, url: string): MediaItem => ({
+      id,
+      url,
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title: `Video ${id}`,
+      kind: 'direct',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: '1080p', ref: url }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    });
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      tabId: 1,
+      items: [mkItem('v1', 'https://cdn.example.com/a.mp4'), mkItem('v2', 'https://cdn.example.com/b.mp4')],
+      tasks: [],
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+
+    (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+    const domainFilter = elements.get('domain-filter')!;
+    expect(domainFilter.classList.contains('hidden')).toBe(true);
+    expect(elements.get('media-count')!.textContent).toBe('2');
+  });
+
+  it('reveals #domain-filter on multi-domain pages, scopes batch selection and Download All, and resets when rescan removes active host', async () => {
+    const controller = new PopupController();
+    (controller as unknown as { bindStaticEvents: () => void })['bindStaticEvents']();
+
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 'task-1' } } as never);
+
+    const mkItem = (id: string, url: string): MediaItem => ({
+      id,
+      url,
+      pageUrl: 'https://player.example.com/page',
+      tabId: 1,
+      title: `Stream ${id}`,
+      kind: 'direct',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: '720p', ref: url }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    });
+
+    const itemA1 = mkItem('a1', 'https://cdn-a.example.com/1.mp4');
+    const itemA2 = mkItem('a2', 'https://cdn-a.example.com/2.mp4');
+    const itemB1 = mkItem('b1', 'https://ads.other.net/promo.mp4');
+
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      tabId: 1,
+      items: [itemA1, itemA2, itemB1],
+      tasks: [],
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+
+    (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+    const domainFilter = elements.get('domain-filter')!;
+    expect(domainFilter.classList.contains('hidden')).toBe(false);
+    expect(domainFilter.querySelectorAll('option').map((o) => o.value)).toEqual([
+      '',
+      'ads.other.net',
+      'cdn-a.example.com',
+    ]);
+    expect(elements.get('media-count')!.textContent).toBe('3');
+    expect(controller.getDownloadableIds()).toEqual(['a1', 'a2', 'b1']);
+
+    // Filter to cdn-a.example.com
+    domainFilter.value = 'cdn-a.example.com';
+    domainFilter.dispatchEvent({ type: 'change' });
+
+    expect(elements.get('media-count')!.textContent).toBe('2');
+    expect(controller.getDownloadableIds()).toEqual(['a1', 'a2']);
+    const renderedIds = elements
+      .get('media-list')!
+      .querySelectorAll('.media-card')
+      .map((card) => card.getAttribute('data-item-id'));
+    expect(renderedIds).toEqual(['a1', 'a2']);
+
+    // Download All only targets visible items under cdn-a.example.com
+    await controller.downloadAll();
+    const downloadedIds = sendSpy.mock.calls
+      .filter((call) => (call[0] as { type?: string })?.type === 'startDownload')
+      .map((call) => (call[0] as { params?: { itemId?: string } }).params?.itemId);
+    expect(downloadedIds).toEqual(['a1', 'a2']);
+
+    // Rescan removes cdn-a.example.com -> selectedDomain resets to all domains
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      tabId: 1,
+      items: [itemB1, mkItem('c1', 'https://cdn-c.example.org/3.mp4')],
+      tasks: [],
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+    (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+    expect(domainFilter.classList.contains('hidden')).toBe(false);
+    expect(domainFilter.value).toBe('');
+    expect(elements.get('media-count')!.textContent).toBe('2');
+    expect(controller.getDownloadableIds()).toEqual(['b1', 'c1']);
+
+    controller.dispose();
   });
 });
