@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
 import { SettingsController, parseBoundedNumber } from '../src/settings/index.ts';
+import { THEME_STORAGE_KEY, applyColorSchemeMeta, initColorTheme } from '../src/ui/theme.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -635,5 +636,123 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('disables hover lift and visual hover changes on static settings-section glass cards', () => {
+    const cssPath = path.resolve(__dirname, '../src/settings/style.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    const match = css.match(/\.settings-section\.glass-card:hover\s*\{([^}]*)\}/);
+    expect(match).not.toBeNull();
+    const block = match![1];
+    expect(block).toMatch(/transform:\s*none;/);
+    expect(block).toMatch(/box-shadow:\s*none;/);
+    expect(block).toMatch(/background:\s*var\(--bg-glass-card\);/);
+    expect(block).toMatch(/border-color:\s*var\(--border-subtle\);/);
+  });
+
+  it('live-syncs meta[name="color-scheme"] across storage events and cleared storage', () => {
+    const meta = { content: 'light dark' };
+    const storageListeners: ((e: StorageEvent) => void)[] = [];
+    const store = new Map<string, string>([[THEME_STORAGE_KEY, 'dark']]);
+
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: (selector: string) => (selector === 'meta[name="color-scheme"]' ? meta : null),
+    };
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+    };
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener: (type: string, fn: (e: StorageEvent) => void) => {
+        if (type === 'storage') storageListeners.push(fn);
+      },
+      removeEventListener: (type: string, fn: (e: StorageEvent) => void) => {
+        if (type !== 'storage') return;
+        const idx = storageListeners.indexOf(fn);
+        if (idx >= 0) storageListeners.splice(idx, 1);
+      },
+    };
+
+    const onThemeChange = vi.fn();
+    let cleanup = () => {};
+    try {
+      cleanup = initColorTheme(onThemeChange);
+      expect(meta.content).toBe('dark');
+      expect(storageListeners).toHaveLength(1);
+
+      const dispatchStorage = (key: string | null, newValue: string | null) => {
+        for (const listener of [...storageListeners]) {
+          listener({ key, newValue } as StorageEvent);
+        }
+      };
+
+      dispatchStorage(THEME_STORAGE_KEY, 'light');
+      expect(meta.content).toBe('light');
+      expect(onThemeChange).toHaveBeenLastCalledWith('light');
+
+      dispatchStorage(THEME_STORAGE_KEY, 'dark');
+      expect(meta.content).toBe('dark');
+      expect(onThemeChange).toHaveBeenLastCalledWith('dark');
+
+      dispatchStorage(THEME_STORAGE_KEY, 'system');
+      expect(meta.content).toBe('light dark');
+      expect(onThemeChange).toHaveBeenLastCalledWith('system');
+
+      dispatchStorage(THEME_STORAGE_KEY, 'dark');
+      expect(meta.content).toBe('dark');
+
+      // Clearing localStorage dispatches a StorageEvent with key === null.
+      dispatchStorage(null, null);
+      expect(meta.content).toBe('light dark');
+      expect(onThemeChange).toHaveBeenLastCalledWith('system');
+
+      // Unrelated keys must be ignored.
+      const callsBefore = onThemeChange.mock.calls.length;
+      dispatchStorage('unrelated_key', 'dark');
+      expect(meta.content).toBe('light dark');
+      expect(onThemeChange).toHaveBeenCalledTimes(callsBefore);
+
+      // Unknown values normalize to system ('light dark').
+      expect(applyColorSchemeMeta('unexpected')).toBe('system');
+      expect(meta.content).toBe('light dark');
+
+      cleanup();
+      expect(storageListeners).toHaveLength(0);
+    } finally {
+      cleanup();
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  });
+
+  it('does not throw when localStorage access fails during initColorTheme', () => {
+    const meta = { content: 'dark' };
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: (selector: string) => (selector === 'meta[name="color-scheme"]' ? meta : null),
+    };
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+    };
+    (globalThis as Record<string, unknown>).window = undefined;
+
+    try {
+      expect(() => initColorTheme()).not.toThrow();
+      expect(meta.content).toBe('light dark');
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
   });
 });

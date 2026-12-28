@@ -1,5 +1,6 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import { THEME_STORAGE_KEY, applyColorSchemeMeta, initColorTheme, type ThemePreference } from '../ui/theme.ts';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -73,16 +74,19 @@ function describeUiError(error: unknown): string {
   return 'The background service did not respond.';
 }
 
-function initColorTheme(): void {
-  try {
-    const saved = localStorage.getItem('viddock_theme');
-    const meta = document.querySelector('meta[name="color-scheme"]') as HTMLMetaElement | null;
-    if (meta && (saved === 'light' || saved === 'dark')) {
-      meta.content = saved;
-    }
-  } catch {}
+function syncThemeSegmentedControl(theme: ThemePreference): void {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn').forEach((b) => {
+    const active = b.getAttribute('data-theme') === theme;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', active ? 'true' : 'false');
+    b.tabIndex = active ? 0 : -1;
+  });
 }
-initColorTheme();
+
+initColorTheme((theme) => {
+  syncThemeSegmentedControl(theme);
+});
 
 export class SettingsController {
   private settings: Settings = { ...DEFAULT_SETTINGS };
@@ -507,21 +511,13 @@ export class SettingsController {
     if (errorEl) errorEl.textContent = '';
   }
 
-  private applyTheme(theme: 'system' | 'light' | 'dark'): void {
+  private applyTheme(theme: ThemePreference): void {
     try {
-      localStorage.setItem('viddock_theme', theme);
-      const meta = document.querySelector('meta[name="color-scheme"]') as HTMLMetaElement;
-      if (meta) {
-        meta.content = theme === 'system' ? 'light dark' : theme;
-      }
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {}
 
-    document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn').forEach((b) => {
-      const active = b.getAttribute('data-theme') === theme;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-checked', active ? 'true' : 'false');
-      b.tabIndex = active ? 0 : -1;
-    });
+    applyColorSchemeMeta(theme);
+    syncThemeSegmentedControl(theme);
   }
 
   private applyMediasiteLayout(layout: DualStreamLayout): void {

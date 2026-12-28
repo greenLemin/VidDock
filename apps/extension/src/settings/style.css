@@ -119,6 +119,13 @@ body {
   gap: 16px;
 }
 
+.settings-section.glass-card:hover {
+  transform: none;
+  box-shadow: none;
+  background: var(--bg-glass-card);
+  border-color: var(--border-subtle);
+}
+
 .section-heading {
   font-size: var(--text-sm);
   font-weight: var(--weight-bold);
