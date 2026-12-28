@@ -75,9 +75,10 @@ export class HostServer {
   private closePromise?: Promise<void>;
   private fatalProtocolError?: Error;
   private finishStart?: () => void;
-  /** Cached hello payload (also the extension keepalive): binary discovery runs once per host. */
+  /** Cached hello payload (also the extension keepalive): binary discovery runs once per host unless refreshed. */
   private helloCache?: HelloData;
   private helloInFlight?: Promise<HelloData>;
+  private helloGeneration = 0;
   private readonly exec: ExecFileRunner;
   private readonly shutdownFallbackMs: number;
   private readonly flushTimeoutMs: number;
@@ -321,7 +322,11 @@ export class HostServer {
           break;
         }
         case 'diagnostics':
-          this.reply(id, { ...(await this.hello()), tasks: this.manager.list().length, node: process.version });
+          this.reply(id, {
+            ...(await this.hello({ refresh: true })),
+            tasks: this.manager.list().length,
+            node: process.version,
+          });
           break;
         case 'cache.info':
           this.reply(id, this.manager.getCacheInfo());
@@ -344,21 +349,33 @@ export class HostServer {
 
   /**
    * Hello is also the extension keepalive command (sent every ~20 s). Binary discovery spawns child
-   * processes, so compute the payload once and serve the cached value (single-flight) afterwards.
+   * processes, so compute the payload once and serve the cached value (single-flight) afterwards
+   * unless an explicit refresh is requested (e.g. via `diagnostics`).
    */
-  private hello(): Promise<HelloData> {
-    if (this.helloCache) return Promise.resolve(this.helloCache);
-    if (!this.helloInFlight) {
-      this.helloInFlight = this.computeHello()
-        .then((hello) => {
-          this.helloCache = hello;
-          return hello;
-        })
-        .finally(() => {
-          this.helloInFlight = undefined;
-        });
+  private hello(options?: { refresh?: boolean }): Promise<HelloData> {
+    const refresh = options?.refresh === true;
+    if (!refresh && this.helloCache) return Promise.resolve(this.helloCache);
+    if (!refresh && this.helloInFlight) return this.helloInFlight;
+
+    if (refresh) {
+      this.helloCache = undefined;
     }
-    return this.helloInFlight;
+
+    const generation = ++this.helloGeneration;
+    const run = this.computeHello()
+      .then((hello) => {
+        if (generation === this.helloGeneration) {
+          this.helloCache = hello;
+        }
+        return hello;
+      })
+      .finally(() => {
+        if (generation === this.helloGeneration) {
+          this.helloInFlight = undefined;
+        }
+      });
+    this.helloInFlight = run;
+    return run;
   }
 
   private async computeHello(): Promise<HelloData> {

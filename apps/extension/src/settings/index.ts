@@ -462,6 +462,7 @@ export class SettingsController {
         await this.loadNativeStatus();
         await this.loadCacheInfo();
       } catch (error) {
+        await this.loadNativeStatus();
         this.setCompanionTestError(
           error instanceof Error && error.message ? error.message : 'Could not reach the native companion.',
         );
@@ -648,11 +649,11 @@ export class SettingsController {
     document.getElementById('settings-loading')?.classList.toggle('hidden', !this.loading);
   }
 
-  private setCompanionTestError(message: string | null): void {
+  private setCompanionTestError(message: string | null, prefix = 'Connection test failed: '): void {
     const banner = document.getElementById('companion-test-error');
     const text = document.getElementById('companion-test-error-text');
     if (text) {
-      text.textContent = message ? `Connection test failed: ${message}` : '';
+      text.textContent = message ? `${prefix}${message}` : '';
     }
     banner?.classList.toggle('hidden', message === null);
   }
@@ -817,9 +818,11 @@ export class SettingsController {
   renderExtensionId(): void {
     const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
     const extIdEl = document.getElementById('diag-extension-id');
+    const extVersionEl = document.getElementById('diag-extension-version');
     const helpExtIdEl = document.getElementById('companion-help-ext-id');
     const cmdEl = document.getElementById('companion-install-cmd');
     if (extIdEl) extIdEl.textContent = extId || '--';
+    if (extVersionEl) extVersionEl.textContent = this.getExtensionVersionLabel();
     if (helpExtIdEl) helpExtIdEl.textContent = extId || '--';
     this.renderCompanionCommand(extId);
 
@@ -855,6 +858,21 @@ export class SettingsController {
     }
   }
 
+  private getExtensionVersionLabel(): string {
+    const extVersion =
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+        ? chrome.runtime.getManifest()?.version
+        : undefined;
+    return extVersion ? `v${extVersion}` : '--';
+  }
+
+  private getHostVersionLabel(): string {
+    const version = this.nativeStatus.version ? `v${this.nativeStatus.version}` : '';
+    const protocol = typeof this.nativeStatus.protocol === 'number' ? `protocol v${this.nativeStatus.protocol}` : '';
+    if (version && protocol) return `${version} (${protocol})`;
+    return version || protocol || '--';
+  }
+
   renderNativeStatus(status?: NativeStatus): void {
     if (status) {
       this.nativeStatus = status;
@@ -862,6 +880,8 @@ export class SettingsController {
     const badge = document.getElementById('companion-badge');
     const statusText = document.getElementById('companion-status-text');
     const versionEl = document.getElementById('diag-host-version');
+    const extVersionEl = document.getElementById('diag-extension-version');
+    const nodeVersionEl = document.getElementById('diag-node-version');
     const outputDirEl = document.getElementById('diag-output-dir');
     const ffmpegEl = document.getElementById('diag-ffmpeg');
     const ffprobeEl = document.getElementById('diag-ffprobe');
@@ -882,21 +902,26 @@ export class SettingsController {
         if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
       }
       if (helpBox) helpBox.classList.add('hidden');
+      this.setCompanionTestError(null);
     } else if (this.nativeStatus.error) {
       badge.className = 'status-pill status-disconnected';
       statusText.textContent = 'Disconnected';
       if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
       if (helpBox) helpBox.classList.remove('hidden');
+      this.setCompanionTestError(this.nativeStatus.error, '');
     } else {
       badge.className = 'status-pill status-connecting';
       statusText.textContent = 'Connecting...';
       if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
       if (helpBox) helpBox.classList.add('hidden');
+      this.setCompanionTestError(null);
     }
 
     const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
     this.renderCompanionCommand(extId);
-    if (versionEl) versionEl.textContent = this.nativeStatus.version ? `v${this.nativeStatus.version}` : '--';
+    if (versionEl) versionEl.textContent = this.getHostVersionLabel();
+    if (extVersionEl) extVersionEl.textContent = this.getExtensionVersionLabel();
+    if (nodeVersionEl) nodeVersionEl.textContent = this.nativeStatus.node || '--';
     if (outputDirEl) outputDirEl.textContent = this.nativeStatus.defaultOutputDir || '--';
     const outputDirInput = document.getElementById('pref-output-dir') as HTMLInputElement | null;
     if (outputDirInput) {

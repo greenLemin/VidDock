@@ -6,6 +6,7 @@ export interface NativeStatus {
   /** Native protocol version reported by the companion host handshake. */
   protocol?: number;
   version?: string;
+  node?: string;
   ffmpeg?: string;
   ffprobe?: string;
   platform?: string;

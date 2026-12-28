@@ -338,8 +338,8 @@ describe('Background Message Routing & Handlers', () => {
 
     it('handles nativeStatus and native RPC calls', async () => {
       vi.spyOn(nativeClient, 'getStatus').mockReturnValue({ connected: true, version: '1.2.3' });
+      const runDiagSpy = vi.spyOn(nativeClient, 'runDiagnostics').mockResolvedValue({ ffmpeg: 'ffmpeg 7.1' } as never);
       const sendReqSpy = vi.spyOn(nativeClient, 'sendRequest').mockImplementation(async (req: { type: string }) => {
-        if (req.type === 'diagnostics') return { ffmpeg: true };
         if (req.type === 'cache.info') return { size: 1024 };
         if (req.type === 'cache.clear') return { cleared: true };
         return {};
@@ -357,7 +357,8 @@ describe('Background Message Routing & Handlers', () => {
         handleRuntimeMessage({ type: 'diagnostics' }, extensionSender, (r) => resolve(r as TestResponse));
       });
       expect(diagRes.ok).toBe(true);
-      expect(diagRes.data).toEqual({ ffmpeg: true });
+      expect(diagRes.data).toEqual({ ffmpeg: 'ffmpeg 7.1' });
+      expect(runDiagSpy).toHaveBeenCalledTimes(1);
 
       const infoRes = await new Promise<TestResponse>((resolve) => {
         handleRuntimeMessage({ type: 'cacheInfo' }, extensionSender, (r) => resolve(r as TestResponse));
@@ -370,7 +371,7 @@ describe('Background Message Routing & Handlers', () => {
       });
       expect(clearRes.ok).toBe(true);
       expect(clearRes.data).toEqual({ cleared: true });
-      expect(sendReqSpy).toHaveBeenCalledTimes(3);
+      expect(sendReqSpy).toHaveBeenCalledTimes(2);
     });
 
     it('returns error on unhandled request type', async () => {

@@ -363,7 +363,7 @@ export function handleRuntimeMessage(
         }
 
         case 'diagnostics': {
-          const diag = await nativeClient.sendRequest({ type: 'diagnostics' });
+          const diag = await nativeClient.runDiagnostics();
           sendResponse({ ok: true, data: diag });
           break;
         }

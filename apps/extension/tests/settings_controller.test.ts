@@ -116,6 +116,8 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'settings-save-error-text',
       'btn-settings-retry',
       'diag-host-version',
+      'diag-extension-version',
+      'diag-node-version',
       'diag-output-dir',
       'diag-ffmpeg',
       'diag-ffprobe',
@@ -294,6 +296,10 @@ describe('Settings Controller & Diagnostics Tests', () => {
     // TASK-P2-02 check: Cache elements
     expect(htmlContent).toContain('diag-cache-size');
     expect(htmlContent).toContain('btn-clear-cache');
+
+    // Diagnostic version elements
+    expect(htmlContent).toContain('diag-extension-version');
+    expect(htmlContent).toContain('diag-node-version');
   });
 
   it('exposes and persists every supported download setting in the settings page', () => {
@@ -635,5 +641,83 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('surfaces nativeStatus.error in the companion error banner on initial load and hides it when connected', () => {
+    const controller = new SettingsController();
+    controller.renderNativeStatus({
+      connected: false,
+      error: 'Companion host protocol v2 incompatible (need v3). Reinstall/update the companion host.',
+    });
+
+    const banner = elements.get('companion-test-error')!;
+    const bannerText = elements.get('companion-test-error-text')!;
+    expect(banner.classList.contains('hidden')).toBe(false);
+    expect(bannerText.textContent).toBe(
+      'Companion host protocol v2 incompatible (need v3). Reinstall/update the companion host.',
+    );
+
+    controller.renderNativeStatus({
+      connected: true,
+      protocol: 3,
+      version: '1.1.0',
+      node: 'v22.18.0',
+      ffmpeg: 'ffmpeg version 7.1',
+      ffprobe: 'ffprobe version 7.1',
+      defaultOutputDir: '/Users/test/Downloads',
+    });
+
+    expect(banner.classList.contains('hidden')).toBe(true);
+    expect(bannerText.textContent).toBe('');
+  });
+
+  it('displays host version with protocol, Node.js version, and extension version in the diagnostics grid', () => {
+    const controller = new SettingsController();
+    controller.renderNativeStatus({
+      connected: true,
+      protocol: 3,
+      version: '1.0.0',
+      node: 'v22.18.0',
+      platform: 'darwin',
+      ffmpeg: 'ffmpeg version 7.1',
+      ffprobe: 'ffprobe version 7.1',
+      defaultOutputDir: '/Users/test/Downloads',
+    });
+
+    expect(elements.get('diag-host-version')!.textContent).toBe('v1.0.0 (protocol v3)');
+    expect(elements.get('diag-node-version')!.textContent).toBe('v22.18.0');
+    expect(elements.get('diag-extension-version')!.textContent).toBe('v1.1.0');
+  });
+
+  it('reloads nativeStatus on Test Connection failure and updates badge, diagnostics, and error banner', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const type = (msg as { type?: string }).type;
+      if (type === 'diagnostics') {
+        return { ok: false, error: 'Companion host protocol v2 incompatible (need v3).' };
+      }
+      if (type === 'nativeStatus') {
+        return {
+          ok: true,
+          data: {
+            connected: false,
+            error: 'Companion host protocol v2 incompatible (need v3).',
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    elements.get('btn-test-companion')!.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({ type: 'diagnostics' });
+      expect(sendSpy).toHaveBeenCalledWith({ type: 'nativeStatus' });
+      expect(elements.get('companion-status-text')!.textContent).toBe('Disconnected');
+      expect(elements.get('companion-test-error')!.classList.contains('hidden')).toBe(false);
+      expect(elements.get('companion-test-error-text')!.textContent).toContain('protocol v2 incompatible');
+    });
   });
 });
