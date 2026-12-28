@@ -4,14 +4,20 @@ Instructions for coding agents and contributors working on VidDock.
 
 ## Prerequisites
 
-- **Node.js:** >= 22.18.0 (CI uses Node 22)
-- **Dependencies:** `npm ci`
-- **FFmpeg & ffprobe:** Required for integration tests and the E2E suite
+- **Node.js:** `>=22.18.0` (CI runs Node.js 22)
+- **Dependencies:** Install workspace packages with `npm ci`
+- **FFmpeg & ffprobe:** Required for unit/integration tests and the E2E suite. Both `ffmpeg` and `ffprobe` must be installed and available on `PATH` (or in standard OS package-manager locations such as Homebrew on macOS or Chocolatey `C:\ProgramData\chocolatey\bin` on Windows). Verify with:
+
+  ```bash
+  ffmpeg -version
+  ffprobe -version
+  ```
+
 - **Playwright Chromium:** Required for browser suites (`npx playwright install --with-deps chromium` on Linux, or `npx playwright install chromium` when system libraries are already present)
 
 ## Local Commands Matching CI Jobs
 
-The Ubuntu CI workflow in `.github/workflows/ci.yml` splits verification into five focused jobs plus a `validate` aggregator. Run the exact matching commands locally:
+The Ubuntu CI workflow in `.github/workflows/ci.yml` splits verification into five focused jobs plus a `validate` aggregator. Run the exact matching commands from the repository root:
 
 ### 1. Static Checks (`static-checks`)
 
@@ -47,7 +53,7 @@ npm run build:prod
 
 ### 3. Unit & Integration Tests (`unit-integration`)
 
-Requires FFmpeg and a completed `npm run build` (some tests verify `apps/extension/dist`):
+Requires FFmpeg (`ffmpeg` and `ffprobe`) and a completed `npm run build`:
 
 ```bash
 npm run test:ci
@@ -59,10 +65,17 @@ Other test commands:
 
 ```bash
 npm test                  # Runs pretest (npm run build) followed by unit + integration tests
-npm run test:unit         # Unit tests only
-npm run test:integration  # Integration tests only (requires FFmpeg + build)
+npm run test:unit         # Unit tests only (requires prior npm run build + FFmpeg)
+npm run test:integration  # Integration tests only (requires prior npm run build + FFmpeg)
 npm run test:coverage     # Unit test coverage report
 ```
+
+#### Important Prerequisite for `npm run test:unit` and `npm run test:ci`
+
+Both `npm run build` and the FFmpeg binaries (`ffmpeg` and `ffprobe`) are required **before** running `npm run test:unit` or `npm run test:ci`:
+
+- Unlike `npm test`, which triggers the `pretest` script (`npm run build`) in `package.json`, `npm run test:unit` and `npm run test:ci` bypass `pretest`. Without a prior `npm run build`, `apps/extension/tests/challenger_m2.test.ts` fails because `apps/extension/dist` does not contain the built extension HTML files.
+- Without `ffmpeg` and `ffprobe`, `packages/native-host/tests/job.test.ts` fails with `NO_FFMPEG` errors and skips FFmpeg-dependent tests.
 
 ### 4. E2E & Browser Suites (`e2e-browser`)
 
