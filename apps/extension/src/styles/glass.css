@@ -26,6 +26,7 @@
 }
 
 .glass-input {
+  box-sizing: border-box;
   background: var(--bg-surface-secondary);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);

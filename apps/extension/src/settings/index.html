@@ -57,13 +57,7 @@
               <label class="setting-label">Theme Mode</label>
               <p class="setting-description">Follow your system appearance or select a persistent theme.</p>
             </div>
-            <div
-              id="theme-segmented"
-              class="segmented-control"
-              role="radiogroup"
-              aria-label="Theme"
-              style="width: 240px"
-            >
+            <div id="theme-segmented" class="segmented-control theme-segmented" role="radiogroup" aria-label="Theme">
               <button class="segment-btn active" data-theme="system" role="radio" aria-checked="true">System</button>
               <button class="segment-btn" data-theme="light" role="radio" aria-checked="false">Light</button>
               <button class="segment-btn" data-theme="dark" role="radio" aria-checked="false">Dark</button>
@@ -80,7 +74,7 @@
               <label for="pref-quality" class="setting-label">Preferred Video Quality</label>
               <p class="setting-description">Default resolution selected when multiple stream qualities are found.</p>
             </div>
-            <div class="select-wrapper" style="width: 200px">
+            <div class="select-wrapper setting-select">
               <select id="pref-quality" class="select-apple">
                 <option value="best">Best Available</option>
                 <option value="1080">1080p Full HD</option>
@@ -101,7 +95,7 @@
               <label for="pref-container" class="setting-label">Output Container Format</label>
               <p class="setting-description">Container for remuxing streams without quality loss.</p>
             </div>
-            <div class="select-wrapper" style="width: 200px">
+            <div class="select-wrapper setting-select">
               <select id="pref-container" class="select-apple">
                 <option value="auto">Auto (Preserve Stream)</option>
                 <option value="mp4">MP4 (.mp4)</option>
@@ -353,10 +347,9 @@
               <input
                 id="filename-template-input"
                 type="text"
-                class="glass-input"
+                class="glass-input template-input"
                 placeholder="{title} - {quality}"
                 aria-label="Filename template format"
-                style="width: 100%; padding: 8px 12px; font-size: var(--text-sm)"
               />
             </div>
             <div class="token-chips">

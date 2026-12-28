@@ -1025,6 +1025,144 @@ async function verifySettingsControls(page) {
   );
 
   await verifySwitchOffContrast(page, 'light');
+  await verifySettingsDesktopLayout(page);
+}
+
+async function verifySettingsDesktopLayout(page) {
+  const layout = await page.evaluate(() => {
+    const templateInput = document.getElementById('filename-template-input');
+    const templateSection = templateInput?.closest('.settings-section');
+    let templateBounds = null;
+    if (templateInput && templateSection) {
+      const inputRect = templateInput.getBoundingClientRect();
+      const sectionRect = templateSection.getBoundingClientRect();
+      const cs = getComputedStyle(templateSection);
+      const contentLeft = sectionRect.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+      const contentRight = sectionRect.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight);
+      templateBounds = {
+        fitsContentBox: inputRect.left >= contentLeft - 1 && inputRect.right <= contentRight + 1,
+        inputWidth: Math.round(inputRect.width),
+        contentWidth: Math.round(contentRight - contentLeft),
+        overflowPx: Math.round(inputRect.right - contentRight),
+      };
+    }
+
+    const sections = Array.from(document.querySelectorAll('.settings-section'));
+    const cardAlignments = [];
+    for (const section of sections) {
+      const heading = section.querySelector('.section-heading')?.textContent?.trim() ?? 'unknown';
+      const controls = Array.from(section.querySelectorAll('.setting-control, .setting-select, .theme-segmented'));
+      if (controls.length === 0) continue;
+      const rects = controls.map((el) => el.getBoundingClientRect());
+      const lefts = rects.map((r) => r.left);
+      const widths = rects.map((r) => r.width);
+      const minLeft = Math.min(...lefts);
+      const maxLeft = Math.max(...lefts);
+      const minWidth = Math.min(...widths);
+      const maxWidth = Math.max(...widths);
+      cardAlignments.push({
+        heading,
+        count: controls.length,
+        aligned: maxLeft - minLeft <= 1,
+        uniformWidth: Math.abs(minWidth - 240) <= 1 && Math.abs(maxWidth - 240) <= 1,
+        minLeft: Math.round(minLeft),
+        maxLeft: Math.round(maxLeft),
+        minWidth: Math.round(minWidth),
+        maxWidth: Math.round(maxWidth),
+      });
+    }
+
+    return { templateBounds, cardAlignments };
+  });
+
+  record(
+    'settings desktop: #filename-template-input stays inside its card content box',
+    layout.templateBounds !== null && layout.templateBounds.fitsContentBox,
+    layout.templateBounds
+      ? `input=${layout.templateBounds.inputWidth}px content=${layout.templateBounds.contentWidth}px overflow=${layout.templateBounds.overflowPx}px`
+      : 'template input not found',
+  );
+
+  const allAligned =
+    layout.cardAlignments.length >= 3 && layout.cardAlignments.every((card) => card.aligned && card.uniformWidth);
+  record(
+    'settings desktop: controls share aligned left edges and 240px width per card',
+    allAligned,
+    layout.cardAlignments
+      .map(
+        (card) =>
+          `${card.heading}(n=${card.count}, left=${card.minLeft}-${card.maxLeft}, w=${card.minWidth}-${card.maxWidth})`,
+      )
+      .join('; '),
+  );
+}
+
+async function verifySettingsNarrowLayout(page) {
+  const layout = await page.evaluate(() => {
+    const templateInput = document.getElementById('filename-template-input');
+    const templateSection = templateInput?.closest('.settings-section');
+    let templateBounds = null;
+    if (templateInput && templateSection) {
+      const inputRect = templateInput.getBoundingClientRect();
+      const sectionRect = templateSection.getBoundingClientRect();
+      const cs = getComputedStyle(templateSection);
+      const contentLeft = sectionRect.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+      const contentRight = sectionRect.right - parseFloat(cs.borderRightWidth) - parseFloat(cs.paddingRight);
+      templateBounds = {
+        fitsContentBox: inputRect.left >= contentLeft - 1 && inputRect.right <= contentRight + 1,
+        inputWidth: Math.round(inputRect.width),
+        contentWidth: Math.round(contentRight - contentLeft),
+        overflowPx: Math.round(inputRect.right - contentRight),
+      };
+    }
+
+    const controls = Array.from(
+      document.querySelectorAll('.theme-segmented, .setting-select, .setting-control, .mediasite-segmented'),
+    );
+    const controlChecks = controls.map((el) => {
+      const row = el.closest('.setting-row');
+      const rect = el.getBoundingClientRect();
+      const rowRect = row ? row.getBoundingClientRect() : null;
+      const fillsRow = rowRect !== null && Math.abs(rect.width - rowRect.width) <= 1.5;
+      const withinRow = rowRect !== null && rect.left >= rowRect.left - 1 && rect.right <= rowRect.right + 1;
+      return {
+        id: el.id || el.querySelector('select, input')?.id || el.className,
+        width: Math.round(rect.width),
+        rowWidth: rowRect ? Math.round(rowRect.width) : 0,
+        fillsRow,
+        withinRow,
+      };
+    });
+
+    return {
+      templateBounds,
+      controlChecks,
+      noHorizontalScroll: document.documentElement.scrollWidth <= window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    };
+  });
+
+  record(
+    'settings narrow (420px): #filename-template-input stays inside its card content box',
+    layout.templateBounds !== null && layout.templateBounds.fitsContentBox,
+    layout.templateBounds
+      ? `input=${layout.templateBounds.inputWidth}px content=${layout.templateBounds.contentWidth}px overflow=${layout.templateBounds.overflowPx}px`
+      : 'template input not found',
+  );
+
+  const allFillWidth =
+    layout.controlChecks.length > 0 && layout.controlChecks.every((item) => item.fillsRow && item.withinRow);
+  const failingControls = layout.controlChecks
+    .filter((item) => !item.fillsRow || !item.withinRow)
+    .map((item) => `${item.id}(${item.width}/${item.rowWidth}px)`);
+  record(
+    'settings narrow (420px): controls fill 100% row width without overflow',
+    allFillWidth && layout.noHorizontalScroll,
+    failingControls.length === 0
+      ? `checked=${layout.controlChecks.length} scroll=${layout.scrollWidth}/${layout.innerWidth}px`
+      : `mismatched=[${failingControls.join(', ')}] scroll=${layout.scrollWidth}/${layout.innerWidth}px`,
+  );
 }
 
 async function verifySwitchOffContrast(page, theme) {
@@ -1280,6 +1418,7 @@ async function run() {
       url: `${baseUrl}/settings/index.html`,
       fullPage: true,
       screenshot: 'settings-light-420.png',
+      interact: verifySettingsNarrowLayout,
     },
   ];
 
