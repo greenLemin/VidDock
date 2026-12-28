@@ -39,7 +39,7 @@ export interface JobContext {
    * its work dir instead of deleting it directly, so a superseded run cannot delete the work dir of
    * a replacement job that shares `workRoot/<taskId>`.
    */
-  releaseWorkDir?: (taskId: string, job: DownloadJob) => void;
+  releaseWorkDir?: (taskId: string, job: DownloadJob) => Promise<void> | void;
   onUpdate: (info: TaskInfo) => void;
 }
 
@@ -97,12 +97,13 @@ export class ProgressTracker {
   }
 }
 
-function reserveFile(dir: string, base: string, ext: string): string {
+async function reserveFile(dir: string, base: string, ext: string): Promise<string> {
   for (let i = 1; i < 10_000; i++) {
     const name = i === 1 ? `${base}.${ext}` : `${base} (${i}).${ext}`;
     const full = path.join(dir, name);
     try {
-      fs.closeSync(fs.openSync(full, 'wx'));
+      const fh = await fs.promises.open(full, 'wx');
+      await fh.close();
       return full;
     } catch (e) {
       if ((e as { code?: string }).code === 'EEXIST') continue;
@@ -112,13 +113,18 @@ function reserveFile(dir: string, base: string, ext: string): string {
   throw new UserFacingError('Could not find a free file name', 'PATH_ERROR');
 }
 
-function moveFile(src: string, dest: string): void {
+export async function moveFile(src: string, dest: string): Promise<void> {
   try {
-    fs.renameSync(src, dest);
+    await fs.promises.rename(src, dest);
   } catch (e) {
     if ((e as { code?: string }).code === 'EXDEV') {
-      fs.copyFileSync(src, dest);
-      fs.rmSync(src, { force: true });
+      try {
+        await fs.promises.copyFile(src, dest);
+      } catch (copyErr) {
+        await fs.promises.rm(dest, { force: true }).catch(() => {});
+        throw copyErr;
+      }
+      await fs.promises.rm(src, { force: true });
     } else throw e;
   }
 }
@@ -130,17 +136,22 @@ function moveFile(src: string, dest: string): void {
  * between reserve and move, EACCES/ENOSPC on cross-device copy, ...) the reservation must not leak
  * an empty file into the user's folder. A file that was successfully published is never removed.
  */
-export function publishReservedOutput(finalTmp: string, outDir: string, base: string, ext: string): string {
-  const finalPath = reserveFile(outDir, base, ext);
+export async function publishReservedOutput(
+  finalTmp: string,
+  outDir: string,
+  base: string,
+  ext: string,
+): Promise<string> {
+  const finalPath = await reserveFile(outDir, base, ext);
   let published = false;
   try {
-    moveFile(finalTmp, finalPath);
+    await moveFile(finalTmp, finalPath);
     published = true;
     return finalPath;
   } finally {
     if (!published) {
       try {
-        fs.rmSync(finalPath, { force: true });
+        await fs.promises.rm(finalPath, { force: true });
       } catch {
         /* best-effort cleanup of the reservation */
       }
@@ -227,12 +238,16 @@ export class DownloadJob {
     }
   }
 
-  cleanup(): void {
+  async cleanup(): Promise<void> {
     if (this.ctx.releaseWorkDir) {
-      this.ctx.releaseWorkDir(this.req.taskId, this);
+      await this.ctx.releaseWorkDir(this.req.taskId, this);
       return;
     }
-    fs.rmSync(this.workDir, { recursive: true, force: true });
+    try {
+      await fs.promises.rm(this.workDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
   }
 
   /** Pause/cancel/shutdown must propagate; only an explicit stop may finalize a partial live capture. */
@@ -267,11 +282,11 @@ export class DownloadJob {
     try {
       this.setState('preparing', { error: undefined, errorCode: undefined, warnings: undefined });
       const outputPath = await this.pipeline(signal);
-      const size = fs.statSync(outputPath).size;
+      const size = (await fs.promises.stat(outputPath)).size;
       this.tracker.stage = 'Done';
       this.downloadDone = true;
       this.setState('completed', { outputPath, outputBytes: size });
-      this.cleanup();
+      await this.cleanup();
     } catch (e) {
       // A stop that produced a preserved capture no longer taints later post-processing failures:
       // the download signal stays aborted with reason "stop", but genuine FFmpeg/probe errors must be
@@ -285,7 +300,7 @@ export class DownloadJob {
         abortReason === 'Cancelled' ||
         (e instanceof AbortedError && e.message.includes('Cancelled'))
       ) {
-        this.cleanup();
+        await this.cleanup();
         this.setState('cancelled');
       } else if (
         reason === 'pause' ||
@@ -311,7 +326,7 @@ export class DownloadJob {
   private async pipeline(signal: AbortSignal): Promise<string> {
     const req = this.req;
     const outDir = resolveOutputDir(req.outputDir);
-    fs.mkdirSync(this.workDir, { recursive: true });
+    await fs.promises.mkdir(this.workDir, { recursive: true });
 
     const ffmpeg = this.ctx.ffmpeg ?? findBinary('ffmpeg');
     const ffprobe = this.ctx.ffprobe ?? findBinary('ffprobe');
@@ -387,7 +402,15 @@ export class DownloadJob {
     if (this.isLive && (signal.aborted || this.stopped || livePreserved)) {
       livePreserved = true;
       for (const s of streams) {
-        s.parts = s.parts.filter((p) => fs.existsSync(p.dest) && fs.statSync(p.dest).size > 0);
+        const preserved: Part[] = [];
+        for (const p of s.parts) {
+          try {
+            if ((await fs.promises.stat(p.dest)).size > 0) preserved.push(p);
+          } catch {
+            // part missing or unreadable
+          }
+        }
+        s.parts = preserved;
         if (s.parts.length === 0) {
           if (this.abortReason === 'cancel' || signal.reason === 'cancel') {
             throw new AbortedError('Cancelled');
@@ -502,16 +525,16 @@ export class DownloadJob {
     // ---- Publish ----
     // Processing/verification can finish just before a cancel/pause lands; never publish in that case.
     this.assertNotAborted();
-    const finalPath = publishReservedOutput(finalTmp, outDir, finalBase, ext);
+    const finalPath = await publishReservedOutput(finalTmp, outDir, finalBase, ext);
     if (req.subtitleMode === 'separate') {
       for (const s of subs) {
         const lang = sanitizeFilename(s.language || s.label || 'sub', 20);
-        const target = reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
+        const target = await reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
         try {
-          moveFile(s.file, target);
+          await moveFile(s.file, target);
         } catch (e) {
           try {
-            fs.rmSync(target, { force: true });
+            await fs.promises.rm(target, { force: true });
           } catch {
             /* best-effort cleanup of the reservation */
           }
@@ -542,7 +565,7 @@ export class DownloadJob {
     const out: MuxSubtitle[] = [];
     if (this.req.subtitleMode === 'none') return out;
     const dir = path.join(this.workDir, 'subs');
-    fs.mkdirSync(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true });
     let idx = 0;
     for (const sub of this.req.subtitles) {
       const file = path.join(dir, `${idx++}.vtt`);
@@ -551,7 +574,7 @@ export class DownloadJob {
         const vtt = /^\s*#EXTM3U/.test(text)
           ? await this.mergeVttPlaylist(text, sub.url, client, signal)
           : normalizeVtt(text);
-        fs.writeFileSync(file, vtt);
+        await fs.promises.writeFile(file, vtt);
         out.push({ file, language: sub.language, label: sub.label });
       } catch (e) {
         if (e instanceof AbortedError) throw e;
@@ -857,7 +880,7 @@ export class DownloadJob {
             if (wouldSkip / Math.max(1, queue.length) <= toleranceRate + 1e-9) {
               skippedParts.add(rItem.i);
               const partialFile = `${rItem.p.dest}.part`;
-              if (fs.existsSync(partialFile)) fs.rmSync(partialFile, { force: true });
+              await fs.promises.rm(partialFile, { force: true });
               this.tracker.segDone += 1;
               this.emit();
               continue;
@@ -880,11 +903,11 @@ export class DownloadJob {
         if (item) {
           const { p, i, s } = item;
           try {
-            const cached = verifiedDownloadedSize(p.dest, p.url);
+            const cached = await verifiedDownloadedSize(p.dest, p.url);
             if (cached !== undefined) {
               this.tracker.addBytes(cached);
             } else {
-              if (fs.existsSync(p.dest)) fs.rmSync(p.dest, { force: true });
+              await fs.promises.rm(p.dest, { force: true });
               let transform: ((b: Buffer) => Buffer) | undefined;
               if (p.key) {
                 const key = await this.getKey(p.key.url, client, signal);
@@ -916,7 +939,7 @@ export class DownloadJob {
               if (wouldSkip / Math.max(1, queue.length) <= toleranceRate + 1e-9) {
                 skippedParts.add(i);
                 const partialFile = `${p.dest}.part`;
-                if (fs.existsSync(partialFile)) fs.rmSync(partialFile, { force: true });
+                await fs.promises.rm(partialFile, { force: true });
                 this.tracker.segDone += 1;
                 this.emit();
                 continue;
@@ -1015,11 +1038,11 @@ export class DownloadJob {
         if (!item) return;
         const { p, i } = item;
         try {
-          const cached = verifiedDownloadedSize(p.dest, p.url);
+          const cached = await verifiedDownloadedSize(p.dest, p.url);
           if (cached !== undefined) {
             this.tracker.addBytes(cached);
           } else {
-            if (fs.existsSync(p.dest)) fs.rmSync(p.dest, { force: true });
+            await fs.promises.rm(p.dest, { force: true });
             let transform: ((b: Buffer) => Buffer) | undefined;
             if (p.key) {
               const key = await this.getKey(p.key.url, client, inner.signal);
@@ -1043,7 +1066,7 @@ export class DownloadJob {
             if (wouldSkip / total <= toleranceRate + 1e-9) {
               skippedParts.add(i);
               const partialFile = `${p.dest}.part`;
-              if (fs.existsSync(partialFile)) fs.rmSync(partialFile, { force: true });
+              await fs.promises.rm(partialFile, { force: true });
               this.tracker.segDone += 1;
               this.emit();
               continue;
