@@ -365,7 +365,7 @@ input:checked + .slider:before {
 /* Diagnostic Grid */
 .diagnostic-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-top: 12px;
   background: var(--bg-surface-secondary);
@@ -378,6 +378,7 @@ input:checked + .slider:before {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .diag-label {
@@ -387,10 +388,14 @@ input:checked + .slider:before {
   font-weight: var(--weight-semibold);
 }
 
-.diag-val {
+.diag-val,
+#diag-extension-id {
   font-size: var(--text-xs);
   font-family: var(--font-mono);
   color: var(--text-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .companion-status-box {
@@ -433,6 +438,10 @@ input:checked + .slider:before {
   background: var(--bg-canvas);
   border-radius: var(--radius-xs);
   font-family: var(--font-mono);
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow-x: auto;
 }
 
@@ -444,8 +453,10 @@ input:checked + .slider:before {
 .extension-id-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 2px;
+  min-width: 0;
 }
 
 .companion-instructions {
@@ -457,6 +468,7 @@ input:checked + .slider:before {
   margin: 6px 0 0 0;
   font-size: var(--text-xs);
   color: var(--text-tertiary);
+  overflow-wrap: anywhere;
 }
 
 /* Mediasite Segmented Control */
@@ -471,8 +483,10 @@ input:checked + .slider:before {
 .companion-help-box .extension-id-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
+  min-width: 0;
 }
 
 .companion-help-box .companion-cmd-row pre,
@@ -480,6 +494,10 @@ input:checked + .slider:before {
 .companion-help-box .extension-id-row pre {
   margin: 0;
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .companion-help-box pre:has(+ #btn-copy-install-cmd) {
@@ -536,7 +554,7 @@ input:checked + .slider:before {
   }
 
   .diagnostic-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .diag-item-id,
