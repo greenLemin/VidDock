@@ -8,6 +8,7 @@ import {
   formatEta,
   formatSpeed,
 } from '../ui/formatters.ts';
+import { bindSegmentedControl, setSegmentedControlActive } from '../ui/segmented-control.ts';
 
 function describeUiError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -240,63 +241,24 @@ export class DashboardController {
     window.addEventListener('pagehide', () => this.dispose(), { once: true });
   }
 
-  private getFilterTabs(): HTMLButtonElement[] {
-    return Array.from(document.querySelectorAll<HTMLButtonElement>('#filter-tabs .segment-btn'));
-  }
-
   /** Apply a filter and keep the ARIA tab pattern in sync (roving tabindex). */
-  private setFilter(filter: typeof this.currentFilter, tabs: HTMLButtonElement[] = this.getFilterTabs()): void {
+  private setFilter(filter: typeof this.currentFilter, tabs?: HTMLButtonElement[]): void {
     this.currentFilter = filter;
-    let activeTabId = '';
-    for (const tab of tabs) {
-      const active = tab.getAttribute('data-filter') === filter;
-      tab.classList.toggle('active', active);
-      tab.setAttribute('aria-selected', active ? 'true' : 'false');
-      tab.tabIndex = active ? 0 : -1;
-      if (active && tab.id) activeTabId = tab.id;
-    }
+    const activeTab = setSegmentedControlActive('filter-tabs', 'data-filter', filter, 'aria-selected', tabs);
     const panel = document.getElementById('tasks-container');
-    if (panel && activeTabId) panel.setAttribute('aria-labelledby', activeTabId);
+    if (panel && activeTab?.id) panel.setAttribute('aria-labelledby', activeTab.id);
     this.renderTasks();
   }
 
   private bindEvents(): void {
     // Filter Tabs (ARIA tabs with roving tabindex)
-    const filterButtons = this.getFilterTabs();
-    filterButtons.forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        const target = e.currentTarget as HTMLElement;
-        const filter = target.getAttribute('data-filter') as typeof this.currentFilter;
-        if (!filter) return;
-        this.setFilter(filter);
-      });
-    });
-
-    const filterTabsContainer = document.getElementById('filter-tabs');
-    filterTabsContainer?.addEventListener('keydown', (e: Event) => {
-      const ke = e as KeyboardEvent;
-      const supportedKeys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
-      if (!supportedKeys.includes(ke.key)) return;
-
-      const buttons = this.getFilterTabs();
-      if (buttons.length === 0) return;
-
-      const targetEl = ke.target as HTMLElement | null;
-      let currentIdx = buttons.findIndex((b) => b === targetEl || b === document.activeElement);
-      if (currentIdx < 0) currentIdx = buttons.findIndex((b) => b.classList.contains('active'));
-      if (currentIdx < 0) currentIdx = 0;
-
-      let targetIndex = currentIdx;
-      if (ke.key === 'ArrowRight') targetIndex = (currentIdx + 1) % buttons.length;
-      else if (ke.key === 'ArrowLeft') targetIndex = (currentIdx - 1 + buttons.length) % buttons.length;
-      else if (ke.key === 'Home') targetIndex = 0;
-      else if (ke.key === 'End') targetIndex = buttons.length - 1;
-
-      ke.preventDefault?.();
-      const targetBtn = buttons[targetIndex];
-      targetBtn?.focus?.();
-      const nextFilter = targetBtn?.getAttribute('data-filter') as typeof this.currentFilter | null;
-      if (nextFilter) this.setFilter(nextFilter, buttons);
+    bindSegmentedControl({
+      containerId: 'filter-tabs',
+      valueAttr: 'data-filter',
+      allowVerticalKeys: false,
+      onSelect: (value) => {
+        this.setFilter(value as typeof this.currentFilter);
+      },
     });
 
     // Search Input
