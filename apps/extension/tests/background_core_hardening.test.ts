@@ -1495,4 +1495,114 @@ describe('Background core hardening', () => {
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
     });
   });
+
+  describe('Chrome retry concurrency guard', () => {
+    function makeFailedChromeTask(id: string, chromeDownloadId?: number): DownloadTask {
+      const now = Date.now();
+      return {
+        id,
+        engine: 'chrome',
+        kind: 'direct',
+        title: 'Direct Lecture',
+        sourceUrl: 'https://cdn.example.com/lecture.mp4',
+        pageUrl: 'https://portal.example.com/watch',
+        state: 'failed',
+        error: 'Network error',
+        chromeDownloadId,
+        progress: emptyProgress(),
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    it('starts at most one Chrome download and cancels the prior download ID on concurrent retries', async () => {
+      const task = makeFailedChromeTask('chrome_retry_concurrent', 100);
+      await mockEnv.localStorage.set({ tasks: [task] });
+
+      const startedIds: number[] = [];
+      const cancelledIds: number[] = [];
+      let nextId = 101;
+      mockEnv.mockChrome.downloads.download = vi.fn(async () => {
+        const id = nextId++;
+        startedIds.push(id);
+        await Promise.resolve();
+        return id;
+      });
+      mockEnv.mockChrome.downloads.cancel = vi.fn(async (id: number) => {
+        cancelledIds.push(id);
+      });
+
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await Promise.all([
+        coordinator.handleTaskAction(task.id, 'retry'),
+        coordinator.handleTaskAction(task.id, 'retry'),
+      ]);
+
+      expect(startedIds).toEqual([101]);
+      expect(cancelledIds).toEqual([100]);
+      expect(coordinator.getTask(task.id)?.chromeDownloadId).toBe(101);
+      expect(coordinator.getTask(task.id)?.state).toBe('downloading');
+    });
+
+    it('proceeds with retry when cancelling the prior Chrome download rejects', async () => {
+      const task = makeFailedChromeTask('chrome_retry_benign_cancel', 100);
+      await mockEnv.localStorage.set({ tasks: [task] });
+
+      mockEnv.mockChrome.downloads.cancel = vi.fn(async () => {
+        throw new Error('Download already erased');
+      });
+      mockEnv.mockChrome.downloads.download = vi.fn(async () => 101);
+
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await coordinator.handleTaskAction(task.id, 'retry');
+
+      expect(mockEnv.mockChrome.downloads.cancel).toHaveBeenCalledWith(100);
+      expect(mockEnv.mockChrome.downloads.download).toHaveBeenCalledTimes(1);
+      expect(coordinator.getTask(task.id)?.chromeDownloadId).toBe(101);
+      expect(coordinator.getTask(task.id)?.state).toBe('downloading');
+    });
+
+    it('cancels a newly created Chrome download if user cancels while retry is in flight', async () => {
+      const task = makeFailedChromeTask('chrome_retry_cancel_race', 100);
+      await mockEnv.localStorage.set({ tasks: [task] });
+
+      const cancelledIds: number[] = [];
+      let resolveDownload!: (id: number) => void;
+      let downloadStarted!: () => void;
+      const downloadStartedPromise = new Promise<void>((resolve) => {
+        downloadStarted = resolve;
+      });
+
+      mockEnv.mockChrome.downloads.cancel = vi.fn(async (id: number) => {
+        cancelledIds.push(id);
+      });
+      mockEnv.mockChrome.downloads.download = vi.fn(
+        () =>
+          new Promise<number>((resolve) => {
+            resolveDownload = resolve;
+            downloadStarted();
+          }),
+      );
+
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const retryPromise = coordinator.handleTaskAction(task.id, 'retry');
+      await downloadStartedPromise;
+
+      await coordinator.handleTaskAction(task.id, 'cancel');
+      resolveDownload(101);
+      await retryPromise;
+
+      expect(cancelledIds).toEqual([100, 101]);
+      expect(coordinator.getTask(task.id)?.state).toBe('cancelled');
+    });
+  });
 });

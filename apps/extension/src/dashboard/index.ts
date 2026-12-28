@@ -273,6 +273,7 @@ export class DashboardController {
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingActions = new Set<string>();
   private nativeStatus: NativeStatus | null = null;
   private lastCompanionAnnouncement = '';
 
@@ -289,6 +290,7 @@ export class DashboardController {
   /** Release timers when the dashboard document is unloaded. */
   dispose(): void {
     this.disposed = true;
+    this.pendingActions.clear();
     this.clearReconnectTimer();
     this.stopPolling();
     if (this.statusTimer !== null) {
@@ -1069,7 +1071,9 @@ export class DashboardController {
         'force-start',
         'Start Now',
         `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
-        () => this.executeAction(task.id, 'force-start'),
+        () => {
+          void this.executeAction(task.id, 'force-start', startBtn);
+        },
         companionOffline
           ? `Start Now disabled for ${task.title}: companion is offline`
           : isInterruptedRecovery
@@ -1089,11 +1093,13 @@ export class DashboardController {
       );
       this.appendRemoveButton(actions, task);
     } else if (task.state === 'failed' || task.state === 'cancelled') {
-      addAction(
+      const btnRetry = addAction(
         'retry',
         'Retry',
         'btn-secondary btn-sm btn-retry',
-        () => this.executeAction(task.id, 'retry'),
+        () => {
+          void this.executeAction(task.id, 'retry', btnRetry);
+        },
         `Retry download: ${task.title}`,
       );
       this.appendRemoveButton(actions, task);
@@ -1495,14 +1501,23 @@ export class DashboardController {
   private async executeAction(
     taskId: string,
     action: 'pause' | 'resume' | 'cancel' | 'stop' | 'retry' | 'remove' | 'open' | 'reveal' | 'force-start' | 'start',
+    button?: HTMLButtonElement,
   ): Promise<void> {
+    const actionKey = `${taskId}:${action}`;
+    if (this.pendingActions.has(actionKey)) return;
+    this.pendingActions.add(actionKey);
+    if (button) button.disabled = true;
     try {
       await chrome.runtime.sendMessage({
         type: 'taskAction',
         taskId,
         action,
       });
-    } catch {}
+    } catch {
+    } finally {
+      this.pendingActions.delete(actionKey);
+      if (button) button.disabled = false;
+    }
   }
 }
 
