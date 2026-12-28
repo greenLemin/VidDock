@@ -23,6 +23,8 @@ import {
   dedupeKey,
   routeKey,
   redactUrl,
+  redactUrlCredentials,
+  redactUrlsInText,
   isSafeHeaderValue,
   isPrivateOrLocalHostname,
 } from '../src/url.ts';
@@ -538,6 +540,43 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
   it('redactUrl hides credentials and queries safely', () => {
     expect(redactUrl('https://user:pass@example.com/secret?key=123#frag')).toBe('https://example.com/secret?%E2%80%A6');
     expect(redactUrl('not-a-url')).toBe('[invalid-url]');
+  });
+
+  it('redactUrlCredentials strips CDN tokens, userinfo, and fragments while preserving non-credential params', () => {
+    const signed =
+      'https://alice:s3cr3t@cdn.example.com/lecture.mp4?' +
+      'id=42&lang=en&access_token=AT1&jwt=JWT1&hdnts=st=1~exp=2~hmac=3&hmac=HM1&' +
+      'Key-Pair-Id=KP1&expire=999999&auth_key=AK1&__gda__=GDA1&' +
+      'X-Amz-Signature=AMZ1&X-Amz-Credential=AMZ2&X-Goog-Signature=GOOG1&X-Goog-Algorithm=GOOG2&' +
+      'token=T1&sig=S1&signature=S2&expires=E1&exp=E2&auth=A1&key=K1&policy=P1#session=secret_frag';
+    const redacted = redactUrlCredentials(signed);
+    expect(redacted).toBe('https://cdn.example.com/lecture.mp4?id=42&lang=en');
+    expect(redacted).not.toContain('alice');
+    expect(redacted).not.toContain('s3cr3t');
+    expect(redacted).not.toContain('secret_frag');
+    expect(redacted).not.toContain('#');
+
+    expect(redactUrlCredentials('https://cdn.example.com/clean.mp4?id=7')).toBe(
+      'https://cdn.example.com/clean.mp4?id=7',
+    );
+    expect(redactUrlCredentials('not-a-url')).toBe('not-a-url');
+    expect(redactUrlCredentials(undefined)).toBeUndefined();
+    expect(redactUrlCredentials('')).toBe('');
+  });
+
+  it('redactUrlsInText scrubs signed URLs inside error and warning messages without corrupting surrounding text', () => {
+    const errorMsg =
+      'Failed to fetch (https://user:pass@cdn.example.com/seg_1.ts?access_token=SECRET&id=9#frag): HTTP 403.';
+    expect(redactUrlsInText(errorMsg)).toBe('Failed to fetch (https://cdn.example.com/seg_1.ts?id=9): HTTP 403.');
+
+    const warningMsg =
+      'Skipped "http://media.example.com/a_(1).m3u8?hdnts=abc&x-goog-signature=xyz&v=2", fallback to https://cdn.example.com/b.m3u8?jwt=tok&fmt=hls.';
+    expect(redactUrlsInText(warningMsg)).toBe(
+      'Skipped "http://media.example.com/a_(1).m3u8?v=2", fallback to https://cdn.example.com/b.m3u8?fmt=hls.',
+    );
+
+    expect(redactUrlsInText('No URLs here, just a warning.')).toBe('No URLs here, just a warning.');
+    expect(redactUrlsInText(undefined)).toBeUndefined();
   });
 
   it('isSafeHeaderValue rejects control characters and excessive length', () => {

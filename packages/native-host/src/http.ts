@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
@@ -99,8 +100,8 @@ interface RequestContext {
 interface FileMeta {
   /** Final size of a completed file. */
   size?: number;
-  /** Original request URL, so a stale cache entry cannot be reused for different media. */
-  url?: string;
+  /** SHA-256 hex digest of the request URL, so stale cache entries cannot be reused without writing raw URLs. */
+  urlHash?: string;
   /** Total size of the full resource for a resumable partial file. */
   totalBytes?: number;
   /** Partial-file size when the sidecar was written. */
@@ -108,6 +109,11 @@ interface FileMeta {
   transform?: boolean;
   etag?: string;
   lastModified?: string;
+}
+
+/** SHA-256 hex digest of a URL for integrity sidecars (avoids persisting raw signed URLs on disk). */
+export function hashUrl(url: string): string {
+  return crypto.createHash('sha256').update(url).digest('hex');
 }
 
 export interface ContentRange {
@@ -166,7 +172,14 @@ export async function verifiedDownloadedSize(dest: string, url: string): Promise
     return undefined;
   }
   const meta = await readMeta(`${dest}.meta`);
-  if (size <= 0 || !meta || meta.size !== size || meta.url !== url) {
+  const expectedUrlHash = hashUrl(url);
+  if (
+    size <= 0 ||
+    !meta ||
+    meta.size !== size ||
+    typeof meta.urlHash !== 'string' ||
+    meta.urlHash !== expectedUrlHash
+  ) {
     await removeFiles(dest, `${dest}.meta`);
     return undefined;
   }
@@ -190,10 +203,12 @@ async function resumablePart(
     return { offset: 0 };
   }
   const meta = await readMeta(metaFile);
+  const expectedUrlHash = hashUrl(url);
   const valid =
     size > 0 &&
     !!meta &&
-    meta.url === url &&
+    typeof meta.urlHash === 'string' &&
+    meta.urlHash === expectedUrlHash &&
     meta.transform !== true &&
     (meta.totalBytes === undefined || (Number.isFinite(meta.totalBytes) && size <= meta.totalBytes)) &&
     (meta.sizeAtStart === undefined || size >= meta.sizeAtStart);
@@ -667,8 +682,9 @@ export class HttpClient {
             throw new HttpError('Resume offset exceeds the resource size', res.status, 'TRUNCATED', true, 0);
           }
 
+          const urlHash = hashUrl(target.url);
           await writeMeta(partMeta, {
-            url: target.url,
+            urlHash,
             transform: opts.transform !== undefined,
             sizeAtStart: offset,
             totalBytes:
@@ -709,7 +725,7 @@ export class HttpClient {
           const finalSize = (await fs.promises.stat(dest)).size;
           await writeMeta(destMeta, {
             size: finalSize,
-            url: target.url,
+            urlHash,
             etag: responseEtag,
             lastModified: responseLastModified,
           });

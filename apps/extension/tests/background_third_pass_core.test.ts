@@ -1203,6 +1203,142 @@ describe('Third-pass core: bounds, recovery, cancel semantics, notifications and
       // The in-memory terminal record keeps the original request for this SW lifetime (re-download).
       expect(coordinator.getTask('retention_task')?.request?.tracks[0]?.url).toBe(signedUrl);
     });
+
+    it('redacts thumbnail, error, warnings, CDN tokens, userinfo, and fragments in persisted terminal tasks', async () => {
+      const signedSource =
+        'https://user:pw@media.example.com/lecture.mp4?access_token=AT_SECRET&hdnts=HDNTS_SECRET&x-goog-signature=GOOG_SIG&id=99#frag_secret';
+      const signedThumb =
+        'https://media.example.com/poster.jpg?jwt=JWT_SECRET&key-pair-id=KP_SECRET&__gda__=GDA_SECRET&w=320#hash_secret';
+      const signedReferer =
+        'https://portal.example.com/watch?auth_key=AUTH_KEY_SECRET&expire=1999999999&course=101#sec';
+      const request = makeNativeRequest('expanded_redaction_task');
+      request.tracks = [
+        {
+          type: 'hls',
+          url: signedSource,
+          variantUrl: 'https://media.example.com/v.m3u8?hmac=HMAC_SECRET&q=1080',
+          audioUrl: 'https://media.example.com/a.m3u8?x-amz-credential=AMZ_SECRET&lang=en',
+        },
+      ];
+      request.headers = { referer: signedReferer };
+      await chrome.storage.local.set({
+        tasks: {
+          expanded_redaction_task: makeTask({
+            id: 'expanded_redaction_task',
+            state: 'downloading',
+            request,
+            sourceUrl: signedSource,
+            pageUrl: signedReferer,
+            thumbnail: signedThumb,
+            updatedAt: Date.now(),
+          }),
+        },
+      });
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      coordinator.handleNativeTaskUpdate({
+        id: 'expanded_redaction_task',
+        title: 'Expanded Redaction',
+        state: 'downloading',
+        progress: emptyProgress(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      coordinator.handleNativeTaskUpdate({
+        id: 'expanded_redaction_task',
+        title: 'Expanded Redaction',
+        state: 'failed',
+        error: `Failed fetching https://user:pw@media.example.com/seg.ts?access_token=ERR_SECRET&seq=4#err_frag (403).`,
+        warnings: [
+          `Skipped subtitle https://subs.example.com/en.vtt?jwt=WARN_SECRET&lang=en#warn_frag due to timeout.`,
+        ],
+        progress: emptyProgress(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      await coordinator.flushPersistence();
+
+      const stored = (await chrome.storage.local.get('tasks')).tasks as Record<string, DownloadTask>;
+      const persisted = stored.expanded_redaction_task!;
+      const serialized = JSON.stringify(persisted);
+
+      for (const secret of [
+        'user:pw',
+        'AT_SECRET',
+        'HDNTS_SECRET',
+        'GOOG_SIG',
+        'frag_secret',
+        'JWT_SECRET',
+        'KP_SECRET',
+        'GDA_SECRET',
+        'hash_secret',
+        'AUTH_KEY_SECRET',
+        'HMAC_SECRET',
+        'AMZ_SECRET',
+        'ERR_SECRET',
+        'err_frag',
+        'WARN_SECRET',
+        'warn_frag',
+      ]) {
+        expect(serialized).not.toContain(secret);
+      }
+      expect(persisted.thumbnail).toBe('https://media.example.com/poster.jpg?w=320');
+      expect(persisted.error).toBe('Failed fetching https://media.example.com/seg.ts?seq=4 (403).');
+      expect(persisted.warnings).toEqual(['Skipped subtitle https://subs.example.com/en.vtt?lang=en due to timeout.']);
+      expect(persisted.sourceUrl).toBe('https://media.example.com/lecture.mp4?id=99');
+      expect(persisted.request?.headers.referer).toBe('https://portal.example.com/watch?course=101');
+    });
+
+    it('erases Chrome download history for every evicted Chrome-backed task on pruneTerminalTasks', async () => {
+      const now = Date.now();
+      const eraseSpy = vi.spyOn(chrome.downloads, 'erase');
+      await chrome.storage.local.set({
+        tasks: {
+          expired_chrome: makeTask({
+            id: 'expired_chrome',
+            engine: 'chrome',
+            chromeDownloadId: 101,
+            state: 'completed',
+            updatedAt: now - 31 * DAY_MS,
+          }),
+          overflow_chrome: makeTask({
+            id: 'overflow_chrome',
+            engine: 'chrome',
+            chromeDownloadId: 102,
+            state: 'completed',
+            updatedAt: now - 3 * DAY_MS,
+          }),
+          kept_chrome: makeTask({
+            id: 'kept_chrome',
+            engine: 'chrome',
+            chromeDownloadId: 103,
+            state: 'completed',
+            updatedAt: now - DAY_MS,
+          }),
+          expired_native: makeTask({
+            id: 'expired_native',
+            engine: 'native',
+            state: 'completed',
+            updatedAt: now - 31 * DAY_MS,
+          }),
+        },
+      });
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient, { terminalTaskCap: 1 });
+      await coordinator.init();
+
+      expect(coordinator.getTask('expired_chrome')).toBeUndefined();
+      expect(coordinator.getTask('overflow_chrome')).toBeUndefined();
+      expect(coordinator.getTask('expired_native')).toBeUndefined();
+      expect(coordinator.getTask('kept_chrome')?.state).toBe('completed');
+
+      expect(eraseSpy).toHaveBeenCalledWith({ id: 101 });
+      expect(eraseSpy).toHaveBeenCalledWith({ id: 102 });
+      expect(eraseSpy).not.toHaveBeenCalledWith({ id: 103 });
+      expect(eraseSpy).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('12. Storage write retry and warning (round 2)', () => {

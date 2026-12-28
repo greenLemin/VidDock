@@ -12,9 +12,10 @@ import {
   MessageDecoder,
   validateExistingFile,
 } from './framing.ts';
-import { pruneWorkDirs, TaskManager } from './manager.ts';
+import { DEFAULT_WORK_DIR_MAX_AGE_MS, pruneWorkDirs, TaskManager } from './manager.ts';
 
 export const HOST_VERSION = '1.0.0';
+export const DEFAULT_WORK_DIR_PRUNE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 const MEDIA_EXTENSIONS = new Set([
   '.mp4',
   '.m4v',
@@ -44,6 +45,10 @@ export interface HostServerOptions {
   shutdownFallbackMs?: number;
   /** Upper bound for flushing stdout before resolving/exiting. */
   flushTimeoutMs?: number;
+  /** Interval between periodic stale work-dir prune sweeps while the host is running. */
+  workDirPruneIntervalMs?: number;
+  /** Maximum age for orphaned work directories before pruning. */
+  workDirMaxAgeMs?: number;
 }
 
 /** Platform-specific, shell-free open/reveal command. */
@@ -72,6 +77,7 @@ export class HostServer {
   private readonly workRoot: string;
   private inFlight = new Set<Promise<void>>();
   private startupPrunePromise?: Promise<void>;
+  private activePrunePromise?: Promise<void>;
   private closed = false;
   private closePromise?: Promise<void>;
   private fatalProtocolError?: Error;
@@ -82,6 +88,8 @@ export class HostServer {
   private readonly exec: ExecFileRunner;
   private readonly shutdownFallbackMs: number;
   private readonly flushTimeoutMs: number;
+  private readonly workDirMaxAgeMs: number;
+  private pruneTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly input: NodeJS.ReadableStream,
@@ -97,27 +105,41 @@ export class HostServer {
     this.exec = opts.execFile ?? defaultExecFile;
     this.shutdownFallbackMs = Math.max(1, opts.shutdownFallbackMs ?? 8000);
     this.flushTimeoutMs = Math.max(1, opts.flushTimeoutMs ?? 2000);
+    this.workDirMaxAgeMs = Math.max(0, opts.workDirMaxAgeMs ?? DEFAULT_WORK_DIR_MAX_AGE_MS);
+    const pruneIntervalMs = Math.max(1, opts.workDirPruneIntervalMs ?? DEFAULT_WORK_DIR_PRUNE_INTERVAL_MS);
     this.manager = new TaskManager({
       workRoot: this.workRoot,
       onUpdate: (task) => this.send({ type: 'task.update', task }),
       shutdownGraceMs: opts.shutdownGraceMs,
       shutdownAbortWaitMs: opts.shutdownAbortWaitMs,
     });
+    this.pruneTimer = setInterval(() => {
+      if (this.closed || this.activePrunePromise) return;
+      const sweep = this.runPruneSweep('periodic prune error').finally(() => {
+        if (this.activePrunePromise === sweep) this.activePrunePromise = undefined;
+      });
+      this.activePrunePromise = sweep;
+    }, pruneIntervalMs);
+    this.pruneTimer.unref?.();
+  }
+
+  private runPruneSweep(errorPrefix: string): Promise<void> {
+    const keep = new Set<string>();
+    for (const task of this.manager.list()) {
+      if (!isTerminal(task.state)) {
+        keep.add(task.id);
+      }
+    }
+    return pruneWorkDirs(this.workRoot, keep, this.workDirMaxAgeMs)
+      .then(() => undefined)
+      .catch((err) => {
+        this.log(`${errorPrefix}: ${(err as Error).message}`);
+      });
   }
 
   start(): Promise<void> {
     if (!this.startupPrunePromise) {
-      const keep = new Set(
-        this.manager
-          .list()
-          .filter((task) => !isTerminal(task.state))
-          .map((task) => task.id),
-      );
-      this.startupPrunePromise = pruneWorkDirs(this.workRoot, keep)
-        .then(() => undefined)
-        .catch((err) => {
-          this.log(`startup prune error: ${(err as Error).message}`);
-        });
+      this.startupPrunePromise = this.runPruneSweep('startup prune error');
     }
     return new Promise((resolve) => {
       let settled = false;
@@ -195,6 +217,10 @@ export class HostServer {
   private async doClose(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = undefined;
+    }
     // Bounded fallback: even a wedged shutdown must not keep the host alive forever.
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<void>((resolve) => {
@@ -204,9 +230,13 @@ export class HostServer {
       }, this.shutdownFallbackMs);
     });
     try {
-      const shutdownWork = this.startupPrunePromise
-        ? Promise.allSettled([this.manager.shutdown(), this.startupPrunePromise]).then(() => undefined)
-        : this.manager.shutdown();
+      const pendingPrunes = [this.startupPrunePromise, this.activePrunePromise].filter(
+        (p): p is Promise<void> => p !== undefined,
+      );
+      const shutdownWork =
+        pendingPrunes.length > 0
+          ? Promise.allSettled([this.manager.shutdown(), ...pendingPrunes]).then(() => undefined)
+          : this.manager.shutdown();
       await Promise.race([shutdownWork, timeout]);
     } finally {
       if (timer) clearTimeout(timer);

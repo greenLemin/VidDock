@@ -38,11 +38,16 @@ you retry or open a finished file.
 - Retained **until you remove the task** with the dashboard's remove action, or until you clear the
   extension's data / uninstall it. To bound storage, finished tasks are also pruned automatically:
   at most the 100 most recent finished tasks are kept, and finished tasks older than **30 days** are
-  removed. Active, queued, and paused downloads are never pruned.
-- When a task finishes, credential-like query parameters (`token`, `sig`, `signature`, `expires`, `auth`,
-  `key`, `Policy`, `Signature`, `X-Amz-*`, …) are removed from the copy saved to disk. The current
-  session keeps the full URLs in memory so you can use “Download again”; after a browser restart, a
-  re-download of a signed URL may require you to reopen the page so fresh URLs can be detected.
+  removed. When a Chrome-backed finished task is pruned, VidDock also erases its Chrome download
+  history record (`chrome.downloads.erase`) without deleting the saved media file. Active, queued,
+  and paused downloads are never pruned.
+- When a task finishes, credential-like query parameters (`token`, `access_token`, `jwt`, `sig`,
+  `signature`, `expires`, `expire`, `exp`, `auth`, `auth_key`, `key`, `key-pair-id`, `policy`,
+  `hdnts`, `hmac`, `__gda__`, `X-Amz-*`, `X-Goog-*`), URL userinfo, and URL fragments are removed
+  from the copy saved to disk across `sourceUrl`, `pageUrl`, `thumbnail`, track/subtitle URLs,
+  `referer`, and any URLs embedded in `error` or `warnings` messages. The current session keeps the
+  full URLs in memory so you can use “Download again”; after a browser restart, a re-download of a
+  signed URL may require you to reopen the page so fresh URLs can be detected.
 - Cookies are **not** part of this record: cookie headers are stripped before anything is written to
   storage (see “Cookies” below).
 - Saved files themselves live in the output folder you chose (default `~/Downloads/VidDock`), outside
@@ -60,9 +65,11 @@ The optional native companion is a local process started by Chrome. It:
 
 - downloads media segments into a per-task scratch directory under the app data folder
   (`~/Library/Application Support/VidDock/work-v2` on macOS, `%APPDATA%\VidDock\\work-v2` on Windows,
-  `~/.local/share/VidDock/work-v2` on Linux);
-- keeps that scratch data while a download is paused or interrupted so it can resume, and removes it
-  when the task finishes, is cancelled, or is pruned as orphaned;
+  `~/.local/share/VidDock/work-v2` on Linux), storing only a SHA-256 hash (`urlHash`) of each
+  request URL—never raw signed URLs—in `.meta` integrity sidecar files;
+- keeps that scratch data while a download is paused or interrupted so it can resume, removes it
+  immediately when the task finishes, fails, or is cancelled, and prunes stale orphaned scratch
+  directories both at startup and periodically while running (preserving active and paused jobs);
 - writes the finished media file to your chosen output folder.
 
 The companion logs diagnostic error summaries to standard error only; logs do not include cookie values

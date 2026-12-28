@@ -1255,6 +1255,50 @@ seg_init_0.ts
     30_000,
   );
 
+  it('removes work-v2/<taskId> immediately when a DownloadJob fails', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-failed-cleanup-'));
+    const workRoot = path.join(tmpDir, 'work-v2');
+    const outDir = path.join(tmpDir, 'out');
+    fs.mkdirSync(workRoot, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+
+    const statesWithWorkDirPresence: { state: string; workDirExists: boolean }[] = [];
+    const job = new DownloadJob(
+      {
+        taskId: 'job_fail_cleanup',
+        title: 'Fail Cleanup Test',
+        fileName: 'fail_cleanup',
+        container: 'mp4',
+        outputDir: outDir,
+        tracks: [{ type: 'hls', url: `${serverUrl}/playlist_init_404.m3u8` }],
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 },
+      },
+      {
+        workRoot,
+        ffmpeg: ffmpegBin ?? 'ffmpeg',
+        ffprobe: ffprobeBin ?? 'ffprobe',
+        onUpdate: (info) => {
+          statesWithWorkDirPresence.push({ state: info.state, workDirExists: fs.existsSync(job.workDir) });
+        },
+      },
+    );
+
+    try {
+      await job.run();
+      expect(job.state).toBe('failed');
+      expect(fs.existsSync(job.workDir)).toBe(false);
+      expect(fs.readdirSync(workRoot)).toEqual([]);
+      const failedEvent = statesWithWorkDirPresence.find((e) => e.state === 'failed');
+      expect(failedEvent?.workDirExists).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('ProgressTracker allocates weighted stages (0-85% download, 85-95% processing, 95-99% verifying, 100% completed)', () => {
     const tracker = new ProgressTracker();
     tracker.weightedStages = true;
