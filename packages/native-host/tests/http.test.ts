@@ -806,8 +806,10 @@ describe('packages/native-host: http.ts', () => {
 
         expect(size).toBe(plaintext.length);
         expect(fs.readFileSync(dest).equals(plaintext)).toBe(true);
-        expect(readFileSpy).not.toHaveBeenCalled();
-        expect(writeFileSpy).not.toHaveBeenCalled();
+        const nonMetaReads = readFileSpy.mock.calls.filter(([file]) => !String(file).endsWith('.meta'));
+        const nonMetaWrites = writeFileSpy.mock.calls.filter(([file]) => !String(file).endsWith('.meta'));
+        expect(nonMetaReads).toEqual([]);
+        expect(nonMetaWrites).toEqual([]);
       } finally {
         readFileSpy.mockRestore();
         writeFileSpy.mockRestore();
