@@ -582,4 +582,184 @@ video_1080p.m3u8`;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('scopes HLS audio rendition selection to the selected variant AUDIO group', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-hls-audio-group-'));
+    const mediaPlaylist = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-VERSION:3
+#EXTINF:6.0,
+seg0.ts
+#EXT-X-ENDLIST`;
+
+    // Master with:
+    // - "muxed-group": EXT-X-MEDIA without URI (audio muxed into variant per RFC 8216)
+    // - "external-group": EXT-X-MEDIA with external URI
+    // - "mixed-group": DEFAULT=YES muxed entry (no URI) alongside alternate-language external URI
+    // - a variant with no AUDIO attribute at all (muxed)
+    const mixedMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="muxed-group",NAME="Muxed",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="external-group",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio_ext.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed-group",NAME="Default Muxed",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mixed-group",NAME="Spanish Alt",DEFAULT=NO,AUTOSELECT=YES,URI="audio_es.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="muxed-group"
+video_muxed_group.m3u8?token=new1
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=960x540
+video_no_audio_attr.m3u8?token=new2
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="mixed-group"
+video_mixed_group.m3u8?token=new3
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="external-group"
+video_demuxed.m3u8?token=new4`;
+
+    const allDemuxedMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="external-group",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio_ext.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="external-group"
+video_720p.m3u8?token=new1
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="external-group"
+video_1080p.m3u8?token=new2`;
+
+    const requested: string[] = [];
+    const mockClient = {
+      getText: async (url: string) => {
+        requested.push(url);
+        if (url.includes('mixed-master.m3u8')) return { text: mixedMaster, finalUrl: url };
+        if (url.includes('demuxed-master.m3u8')) return { text: allDemuxedMaster, finalUrl: url };
+        return { text: mediaPlaylist, finalUrl: url };
+      },
+    } as unknown as HttpClient;
+
+    const ctx: PlanContext = {
+      client: mockClient,
+      workDir: tmpDir,
+      signal: new AbortController().signal,
+      trackIndex: 0,
+    };
+
+    try {
+      // 1. Muxed variant referencing an AUDIO group without URI alongside an unrelated external group
+      const muxedGroupPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_muxed_group.m3u8?token=new1',
+        },
+        ctx,
+      );
+      expect(muxedGroupPlan.streams).toHaveLength(1);
+      expect(muxedGroupPlan.streams[0]!.kind).toBe('muxed');
+      expect(requested.some((u) => u.includes('audio_ext.m3u8'))).toBe(false);
+
+      // 2. Muxed variant with no AUDIO attribute alongside an external audio group
+      const noAudioAttrPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_no_audio_attr.m3u8?token=new2',
+        },
+        ctx,
+      );
+      expect(noAudioAttrPlan.streams).toHaveLength(1);
+      expect(noAudioAttrPlan.streams[0]!.kind).toBe('muxed');
+
+      // 3. Mixed AUDIO group with DEFAULT=YES muxed entry and alternate-language external URI
+      const mixedGroupPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_mixed_group.m3u8?token=new3',
+        },
+        ctx,
+      );
+      expect(mixedGroupPlan.streams).toHaveLength(1);
+      expect(mixedGroupPlan.streams[0]!.kind).toBe('muxed');
+
+      // 4. Demuxed variant referencing an AUDIO group with URI
+      const demuxedPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_demuxed.m3u8?token=new4',
+        },
+        ctx,
+      );
+      expect(demuxedPlan.streams.map((s) => s.kind)).toEqual(['video', 'audio']);
+      expect(demuxedPlan.streams[1]!.pollUrl).toBe('https://example.com/audio_ext.m3u8');
+
+      // 5. Unmatched tokenized variantUrl matching a muxed variant via dedupeKey -> stays muxed
+      const rotatedMuxedPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_muxed_group.m3u8?token=old1',
+        },
+        ctx,
+      );
+      expect(rotatedMuxedPlan.streams).toHaveLength(1);
+      expect(rotatedMuxedPlan.streams[0]!.kind).toBe('muxed');
+
+      // 6. Unmatched tokenized variantUrl matching a demuxed variant via dedupeKey -> attaches group audio
+      const rotatedDemuxedPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_demuxed.m3u8?token=old4',
+        },
+        ctx,
+      );
+      expect(rotatedDemuxedPlan.streams.map((s) => s.kind)).toEqual(['video', 'audio']);
+      expect(rotatedDemuxedPlan.streams[1]!.pollUrl).toBe('https://example.com/audio_ext.m3u8');
+
+      // 7. Completely unmatched variantUrl on a mixed master -> stays muxed
+      const unknownOnMixedPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_other.m3u8?token=abc',
+        },
+        ctx,
+      );
+      expect(unknownOnMixedPlan.streams).toHaveLength(1);
+      expect(unknownOnMixedPlan.streams[0]!.kind).toBe('muxed');
+
+      // 8. Completely unmatched variantUrl on an all-demuxed master -> attaches fallback external audio
+      const unknownOnAllDemuxedPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/demuxed-master.m3u8',
+          variantUrl: 'https://example.com/video_other.m3u8?token=abc',
+        },
+        ctx,
+      );
+      expect(unknownOnAllDemuxedPlan.streams.map((s) => s.kind)).toEqual(['video', 'audio']);
+      expect(unknownOnAllDemuxedPlan.streams[1]!.pollUrl).toBe('https://example.com/audio_ext.m3u8');
+
+      // 9. Explicit track.audioUrl is still honored on a muxed variant
+      const explicitAudioPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          variantUrl: 'https://example.com/video_muxed_group.m3u8?token=new1',
+          audioUrl: 'https://example.com/audio_es.m3u8',
+        },
+        ctx,
+      );
+      expect(explicitAudioPlan.streams.map((s) => s.kind)).toEqual(['video', 'audio']);
+      expect(explicitAudioPlan.streams[1]!.pollUrl).toBe('https://example.com/audio_es.m3u8');
+
+      // 10. audioOnly: true without a variant still falls back to an external audio rendition
+      const audioOnlyPlan = await planTrack(
+        {
+          type: 'hls',
+          url: 'https://example.com/mixed-master.m3u8',
+          audioOnly: true,
+        },
+        ctx,
+      );
+      expect(audioOnlyPlan.streams).toHaveLength(1);
+      expect(audioOnlyPlan.streams[0]!.kind).toBe('audio');
+      expect(audioOnlyPlan.streams[0]!.pollUrl).toBe('https://example.com/audio_ext.m3u8');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

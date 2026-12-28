@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { areCodecsCompatible, isAudioUrlOrMime, parseHls, parseMpd, pickQuality, sortQualities } from '@viddock/shared';
+import {
+  areCodecsCompatible,
+  dedupeKey,
+  isAudioUrlOrMime,
+  parseHls,
+  parseMpd,
+  pickQuality,
+  sortQualities,
+} from '@viddock/shared';
 import type {
   DashPeriod,
   DashRepresentation,
@@ -169,12 +177,13 @@ export function assertDownloadableHls(pl: HlsMedia): void {
 }
 
 function pickAudioRendition(pl: HlsMaster, variant?: HlsVariant): string | undefined {
-  const withUri = pl.audio.filter((a) => a.uri);
-  if (variant?.audioGroup) {
-    const group = withUri.filter((a) => a.groupId === variant.audioGroup);
+  if (variant) {
+    if (!variant.audioGroup) return undefined;
+    const group = pl.audio.filter((a) => a.groupId === variant.audioGroup);
     const preferred = group.find((a) => a.isDefault) ?? group.find((a) => a.autoselect) ?? group[0];
-    if (preferred?.uri) return preferred.uri;
+    return preferred?.uri;
   }
+  const withUri = pl.audio.filter((a) => a.uri);
   return (withUri.find((a) => a.isDefault) ?? withUri.find((a) => a.autoselect) ?? withUri[0])?.uri;
 }
 
@@ -229,17 +238,27 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
   let variant = requestedVariant;
   if (!variant) {
     if (variantUrl) {
-      // Variant URL not listed (e.g. token changed): trust it but derive nothing.
-      const s = await planHlsMedia(variantUrl, 'muxed', 'main', ctx);
+      // Variant URL not listed (e.g. token changed): trust it, and only attach external audio when
+      // a normalized match in the master playlist or every listed variant uses external audio.
+      const variantKey = dedupeKey(variantUrl);
+      const matchedByKey = pl.variants.find((v) => dedupeKey(v.url) === variantKey);
+      const allVariantsUseExternalAudio =
+        pl.variants.length > 0 && pl.variants.every((v) => Boolean(pickAudioRendition(pl, v)));
+      const fallbackAudioUrl =
+        audioUrl ??
+        (matchedByKey
+          ? pickAudioRendition(pl, matchedByKey)
+          : allVariantsUseExternalAudio
+            ? pickAudioRendition(pl)
+            : undefined);
+      const s = await planHlsMedia(variantUrl, fallbackAudioUrl ? 'video' : 'muxed', 'main', ctx);
       s.label = track.label;
       const streams = [s];
-      const fallbackAudioUrl = audioUrl ?? pickAudioRendition(pl);
       if (fallbackAudioUrl) {
         const audioPlan = await planHlsMedia(fallbackAudioUrl, 'audio', 'audio', ctx);
         audioPlan.label = 'Audio';
         streams.push(audioPlan);
       }
-      streams[0]!.kind = fallbackAudioUrl ? 'video' : 'muxed';
       return { label: track.label, streams, durationSec: s.durationSec };
     }
     variant = pickQuality(
