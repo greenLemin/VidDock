@@ -305,7 +305,7 @@ if [ -n "$NODE_BIN" ] && [ -f "$LAUNCHER_PATH" ]; then
     p.stdout.on("data", (d) => {
       if (d.length >= 4) {
         const l = d.readUInt32LE(0);
-        const data = JSON.parse(d.slice(4, 4 + l).toString("utf8"));
+        const data = JSON.parse(d.subarray(4, 4 + l).toString("utf8"));
         if (data.ok) {
           console.log("PROBE_OK:protocol=" + data.data.protocol + ",platform=" + data.data.platform);
         }
