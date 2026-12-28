@@ -46,6 +46,17 @@
 
         <div class="header-right">
           <button
+            id="dashboard-host-status-pill"
+            type="button"
+            class="status-pill status-connecting"
+            title="Checking companion status..."
+            aria-label="Companion host: Checking status. Click to open settings."
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="dashboard-host-status-text" class="status-label">Connecting...</span>
+          </button>
+          <span id="dashboard-host-status-live" class="sr-only" role="status" aria-live="polite"></span>
+          <button
             id="btn-clear-completed"
             class="btn-secondary btn-sm"
             title="Remove completed downloads (asks for confirmation)"
@@ -205,6 +216,15 @@
         <div id="dashboard-error-banner" class="banner banner-error hidden" role="alert">
           <span id="dashboard-error-text" class="banner-text">Could not load downloads.</span>
           <button id="btn-dashboard-retry" type="button" class="btn-banner-action">Retry</button>
+        </div>
+
+        <div id="dashboard-companion-banner" class="banner banner-warning hidden" role="alert">
+          <span id="dashboard-companion-banner-text" class="banner-text">
+            VidDock companion is offline. Native downloads (HLS, DASH, Mediasite) require the companion to run.
+          </span>
+          <a href="../settings/index.html#companion-help-box" id="link-dashboard-companion-setup" class="banner-link">
+            Setup
+          </a>
         </div>
 
         <div id="dashboard-status" class="dashboard-status hidden" role="status" aria-live="polite"></div>

@@ -440,18 +440,18 @@ describe('SEC-D4: framing fails closed and oversized replies are surfaced', () =
 });
 
 describe('REL-D5: reserved output file is removed when publishing fails', () => {
-  it('a failed publish never leaves a 0-byte reserved file in the output folder', () => {
+  it('a failed publish never leaves a 0-byte reserved file in the output folder', async () => {
     const outDir = tempDir('publish-fail');
     const missingSource = path.join(outDir, 'does-not-exist.mp4');
-    expect(() => publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).toThrow();
+    await expect(publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).rejects.toThrow();
     expect(fs.readdirSync(outDir)).toHaveLength(0);
   });
 
-  it('a successful publish keeps the file', () => {
+  it('a successful publish keeps the file', async () => {
     const outDir = tempDir('publish-ok');
     const source = path.join(outDir, 'source.bin');
     fs.writeFileSync(source, 'payload');
-    const published = publishReservedOutput(source, outDir, 'Lecture', 'mp4');
+    const published = await publishReservedOutput(source, outDir, 'Lecture', 'mp4');
     expect(fs.readFileSync(published, 'utf8')).toBe('payload');
     expect(fs.readdirSync(outDir).sort()).toEqual(['Lecture.mp4']);
   });
@@ -510,13 +510,13 @@ describe('S1: superseded run cannot delete the replacement work dir', () => {
       expect(fs.existsSync(workDir)).toBe(true);
 
       // Simulate a late cleanup tail from the superseded run: must not delete the replacement's dir.
-      jobA.cleanup();
+      await jobA.cleanup();
       expect(fs.existsSync(workDir)).toBe(true);
 
       // The registered owner still releases the directory normally.
       manager.remove('race_task');
-      expect(fs.existsSync(workDir)).toBe(false);
       await manager.shutdown();
+      expect(fs.existsSync(workDir)).toBe(false);
     } finally {
       if (server) {
         (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
