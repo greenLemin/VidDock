@@ -121,6 +121,7 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
 
     const ids = [
       'tasks-summary-dock',
+      'dock-status-indicator',
       'dock-task-count',
       'dock-task-speed',
       'dock-progress-fill',
@@ -139,6 +140,7 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
     for (const id of ids) {
       elements.set(id, createMockElement(id));
     }
+    elements.get('dock-status-indicator')!.className = 'pulse-indicator';
 
     const mockDocument = {
       getElementById: (id: string) => elements.get(id) || null,
@@ -342,13 +344,19 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       dock.appendChild(track);
       (controller as unknown as { renderTasksDock: () => void }).renderTasksDock();
 
+      const indicatorEl = elements.get('dock-status-indicator')!;
       const countEl = elements.get('dock-task-count')!;
       const speedEl = elements.get('dock-task-speed')!;
       const fillEl = elements.get('dock-progress-fill')!;
 
       expect(dock.classList.contains('hidden')).toBe(false);
+      expect(dock.classList.contains('has-live-action')).toBe(false);
+      expect(indicatorEl.classList.contains('failed')).toBe(true);
+      expect(indicatorEl.classList.contains('queued')).toBe(false);
       expect(countEl.textContent).toContain('1 Failed Download');
       expect(speedEl.textContent).toBe('Action Required • 42%');
+      expect(speedEl.classList.contains('failed')).toBe(true);
+      expect(speedEl.classList.contains('queued')).toBe(false);
       expect(fillEl.classList.contains('failed')).toBe(true);
       expect(fillEl.style.width).toBe('42%');
       expect(track.getAttribute('aria-valuenow')).toBe('42');
@@ -385,13 +393,19 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       (controller as unknown as { renderTasksDock: () => void }).renderTasksDock();
 
       const dock = elements.get('tasks-summary-dock')!;
+      const indicatorEl = elements.get('dock-status-indicator')!;
       const countEl = elements.get('dock-task-count')!;
       const speedEl = elements.get('dock-task-speed')!;
       const fillEl = elements.get('dock-progress-fill')!;
 
       expect(dock.classList.contains('hidden')).toBe(false);
-      expect(countEl.textContent).toContain('1 Queued Task');
+      expect(dock.classList.contains('has-live-action')).toBe(false);
+      expect(indicatorEl.classList.contains('queued')).toBe(true);
+      expect(indicatorEl.classList.contains('failed')).toBe(false);
+      expect(countEl.textContent).toContain('1 Queued Download');
       expect(speedEl.textContent).toBe('Queued');
+      expect(speedEl.classList.contains('queued')).toBe(true);
+      expect(speedEl.classList.contains('failed')).toBe(false);
       expect(fillEl.style.width).toBe('0%');
     });
 

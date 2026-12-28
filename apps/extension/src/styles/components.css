@@ -419,9 +419,20 @@
 .pulse-indicator {
   width: 6px;
   height: 6px;
+  flex-shrink: 0;
   background: var(--status-green);
   border-radius: 50%;
   animation: pulse-ring 2s infinite ease-in-out;
+}
+
+.pulse-indicator.failed {
+  background: var(--status-red);
+  animation: none;
+}
+
+.pulse-indicator.queued {
+  background: var(--status-orange);
+  animation: none;
 }
 
 @keyframes pulse-ring {
