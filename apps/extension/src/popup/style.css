@@ -280,6 +280,19 @@ body {
   user-select: text;
 }
 
+.media-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.media-title-slot {
+  flex: 1;
+  min-width: 0;
+}
+
 .media-title {
   font-size: var(--text-base);
   font-weight: var(--weight-semibold);
@@ -293,6 +306,50 @@ body {
   text-overflow: ellipsis;
   word-break: break-word;
   user-select: text;
+  cursor: text;
+  border-radius: var(--radius-xs);
+}
+
+.media-title:hover {
+  color: var(--text-accent);
+}
+
+.media-title-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  font-family: var(--font-sans);
+  line-height: 1.35;
+  color: var(--text-primary);
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border-focus);
+  border-radius: var(--radius-xs);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.media-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.media-title-action-btn {
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  flex-shrink: 0;
+}
+
+.media-title-action-btn.copied {
+  color: var(--status-green);
+  background: var(--status-green-bg);
 }
 
 .empty-state-desc,
@@ -309,12 +366,13 @@ body {
 
 .media-controls-row .select-wrapper,
 .subtitle-select-wrapper {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 120px;
+  min-width: 120px;
   position: relative;
   display: inline-block;
 }
 
+.audio-select,
 .subtitle-select {
   width: 100%;
   appearance: none;

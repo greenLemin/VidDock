@@ -18,6 +18,8 @@ export interface StartDownloadParams {
   qualityId?: string;
   audioId?: string;
   subtitleIds?: string[];
+  /** Optional user-edited title override for this download session. */
+  customTitle?: string;
   container?: Settings['container'];
   /** Download every feed of a presentation group into one multi-track file. */
   mergeGroup?: boolean;

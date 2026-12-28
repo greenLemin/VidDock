@@ -1495,4 +1495,154 @@ describe('Background core hardening', () => {
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
     });
   });
+
+  describe('customTitle propagation, sanitization, and Mediasite feed naming', () => {
+    it('applies sanitized customTitle to Chrome direct downloads and falls back when whitespace-only', async () => {
+      const env = setupChromeMock();
+      const downloadSpy = vi.spyOn(env.mockChrome.downloads, 'download');
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+      await coordinator.setSettings({ directViaChrome: true, filenameTemplate: '{title}' });
+
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'chrome_custom_title',
+          kind: 'direct',
+          url: 'https://media.example.com/raw/video.mp4',
+          title: 'Detected Direct Title',
+        }),
+      );
+
+      const { taskId: customTaskId } = await coordinator.startDownload({
+        itemId: 'chrome_custom_title',
+        customTitle: '  ../CON: Lecture / Part 1  ',
+      });
+      const customTask = coordinator.getTask(customTaskId)!;
+      expect(customTask.title).toBe('../CON: Lecture / Part 1');
+      expect(downloadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          filename: expect.not.stringMatching(/[/\\:]/),
+        }),
+      );
+      const customFilename = (downloadSpy.mock.calls[0]?.[0] as { filename: string }).filename;
+      expect(customFilename).toContain('CON_ Lecture _ Part 1');
+      expect(customFilename.endsWith('.mp4')).toBe(true);
+
+      // Reserved Windows name alone is safely prefixed
+      const { taskId: reservedTaskId } = await coordinator.startDownload({
+        itemId: 'chrome_custom_title',
+        customTitle: 'CON',
+      });
+      const reservedFilename = (downloadSpy.mock.calls[1]?.[0] as { filename: string }).filename;
+      expect(reservedFilename).toBe('_CON.mp4');
+      expect(coordinator.getTask(reservedTaskId)?.title).toBe('CON');
+
+      // Whitespace-only customTitle falls back to detected title
+      const { taskId: fallbackTaskId } = await coordinator.startDownload({
+        itemId: 'chrome_custom_title',
+        customTitle: '   ',
+      });
+      expect(coordinator.getTask(fallbackTaskId)?.title).toBe('Detected Direct Title');
+      const fallbackFilename = (downloadSpy.mock.calls[2]?.[0] as { filename: string }).filename;
+      expect(fallbackFilename).toBe('Detected Direct Title.mp4');
+    });
+
+    it('applies customTitle and audioId to native single-stream downloads', async () => {
+      setupChromeMock();
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+      await coordinator.setSettings({ filenameTemplate: '{title} - {quality}' });
+
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'native_hls_custom',
+          kind: 'hls',
+          url: 'https://media.example.com/hls/master.m3u8',
+          title: 'master',
+          qualities: [{ id: 'q1080', label: '1080p', ref: 'https://media.example.com/hls/1080.m3u8' }],
+          audioTracks: [
+            { id: 'a-en', label: 'English', language: 'en', ref: 'https://media.example.com/hls/en.m3u8' },
+            { id: 'a-fr', label: 'French', language: 'fr', ref: 'https://media.example.com/hls/fr.m3u8' },
+          ],
+        }),
+      );
+
+      const { taskId } = await coordinator.startDownload({
+        itemId: 'native_hls_custom',
+        qualityId: 'q1080',
+        audioId: 'a-fr',
+        customTitle: '  My Renamed Stream  ',
+      });
+
+      const task = coordinator.getTask(taskId)!;
+      const req = client.startRequests()[0]!;
+      expect(task.title).toBe('My Renamed Stream');
+      expect(req.title).toBe('My Renamed Stream');
+      expect(req.fileName).toBe('My Renamed Stream - 1080p');
+      expect(req.tracks[0]?.type === 'hls' && req.tracks[0]?.audioUrl).toBe('https://media.example.com/hls/fr.m3u8');
+    });
+
+    it('uses customTitle directly for bundled Mediasite and appends trackLabel for separate feeds', async () => {
+      setupChromeMock();
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+      await coordinator.setSettings({ filenameTemplate: '{title}' });
+
+      const groupId = 'ms_custom_group';
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'ms_feed_cam',
+          source: 'mediasite',
+          groupId,
+          trackLabel: 'Primary video',
+          title: 'Raw Lecture - Primary video',
+          kind: 'hls',
+          url: 'https://mediasite.example.edu/cam.m3u8',
+        }),
+      );
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'ms_feed_slides',
+          source: 'mediasite',
+          groupId,
+          trackLabel: 'Slides',
+          title: 'Raw Lecture - Slides',
+          kind: 'hls',
+          url: 'https://mediasite.example.edu/slides.m3u8',
+        }),
+      );
+
+      // Bundled layout uses customTitle directly
+      const { taskId: bundledTaskId } = await coordinator.startDownload({
+        itemId: 'ms_feed_cam',
+        layout: 'side-by-side',
+        customTitle: '  Physics 201 Lecture 8  ',
+      });
+      const bundledReq = client.startRequests()[0]!;
+      expect(coordinator.getTask(bundledTaskId)?.title).toBe('Physics 201 Lecture 8');
+      expect(bundledReq.title).toBe('Physics 201 Lecture 8');
+      expect(bundledReq.fileName).toBe('Physics 201 Lecture 8');
+
+      // Separate layout appends each feed's trackLabel so filenames do not collide
+      client.requests.length = 0;
+      await coordinator.startDownload({
+        itemId: 'ms_feed_cam',
+        layout: 'separate',
+        customTitle: 'Physics 201 Lecture 8',
+      });
+      const sepReqs = client.startRequests();
+      expect(sepReqs).toHaveLength(2);
+      expect(sepReqs.map((r) => r.fileName)).toEqual([
+        'Physics 201 Lecture 8 - Primary video',
+        'Physics 201 Lecture 8 - Slides',
+      ]);
+      expect(sepReqs.map((r) => r.title)).toEqual([
+        'Physics 201 Lecture 8 - Primary video',
+        'Physics 201 Lecture 8 - Slides',
+      ]);
+    });
+  });
 });

@@ -146,6 +146,11 @@ export function sanitizeTerminalTaskForStorage(task: DownloadTask): DownloadTask
   return copy;
 }
 
+function resolveDownloadTitle(customTitle: string | undefined, fallbackTitle: string): string {
+  const trimmed = typeof customTitle === 'string' ? customTitle.trim() : '';
+  return trimmed || fallbackTitle;
+}
+
 function siteFromPageUrl(pageUrl: string): string | undefined {
   try {
     return new URL(pageUrl).hostname;
@@ -524,13 +529,17 @@ export class TaskCoordinator {
       if (groupItems.length > 1) {
         if (layout === 'separate') {
           let firstTaskId = '';
-          for (const feedItem of groupItems) {
+          const trimmedCustomTitle = typeof params.customTitle === 'string' ? params.customTitle.trim() : '';
+          for (const [index, feedItem] of groupItems.entries()) {
+            const feedSuffix = feedItem.trackLabel?.trim() || `Feed ${index + 1}`;
+            const feedCustomTitle = trimmedCustomTitle ? `${trimmedCustomTitle} - ${feedSuffix}` : undefined;
             const { taskId } = await this.startSingleStreamDownload(
               feedItem,
               {
                 ...params,
                 itemId: feedItem.id,
                 qualityId: feedItem.id === item.id ? params.qualityId : undefined,
+                customTitle: feedCustomTitle,
                 layout: 'separate',
               },
               'separate',
@@ -557,9 +566,10 @@ export class TaskCoordinator {
     const selectedQuality = primaryItem.qualities.find((q) => q.id === params.qualityId) ?? primaryItem.qualities[0];
     const qualityLabel = selectedQuality?.label || 'Default';
 
-    const presentationTitle =
+    const detectedPresentationTitle =
       primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
       primaryItem.title;
+    const presentationTitle = resolveDownloadTitle(params.customTitle, detectedPresentationTitle);
 
     const safeBaseName = applyFilenameTemplate(this.settings.filenameTemplate, {
       title: presentationTitle,
@@ -750,8 +760,9 @@ export class TaskCoordinator {
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
     const selectedQuality = item.qualities.find((q) => q.id === params.qualityId) ?? item.qualities[0];
     const qualityLabel = isAudioOnly ? 'Audio' : selectedQuality?.label || 'Default';
+    const effectiveTitle = resolveDownloadTitle(params.customTitle, item.title);
     const safeBaseName = applyFilenameTemplate(this.settings.filenameTemplate, {
-      title: item.title,
+      title: effectiveTitle,
       quality: qualityLabel,
       id: taskId,
       site: siteFromPageUrl(item.pageUrl),
@@ -765,7 +776,7 @@ export class TaskCoordinator {
       const fileName = this.chromeFileName(
         {
           id: taskId,
-          title: item.title,
+          title: effectiveTitle,
           qualityLabel,
           pageUrl: item.pageUrl,
           sourceUrl: item.url,
@@ -778,7 +789,7 @@ export class TaskCoordinator {
         id: taskId,
         engine: 'chrome',
         kind: item.kind,
-        title: item.title,
+        title: effectiveTitle,
         sourceUrl: item.url,
         pageUrl: item.pageUrl,
         qualityLabel,
@@ -916,7 +927,7 @@ export class TaskCoordinator {
     const nativeRequest: NativeDownloadRequest = {
       taskId,
       runId,
-      title: item.title,
+      title: effectiveTitle,
       fileName: safeBaseName,
       outputDir: this.settings.outputDir || undefined,
       container: isAudioOnly ? params.container || 'auto' : params.container || this.settings.container,
@@ -943,7 +954,7 @@ export class TaskCoordinator {
       runId,
       engine: 'native',
       kind: item.kind,
-      title: item.title,
+      title: effectiveTitle,
       sourceUrl: item.url,
       pageUrl,
       qualityLabel,

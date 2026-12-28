@@ -1,4 +1,5 @@
 import type {
+  AudioTrack,
   BgResponse,
   DownloadTask,
   DualStreamLayout,
@@ -36,6 +37,22 @@ export function selectPreferredQuality(qualities: readonly Quality[], preferred:
 /** Default subtitle choice for an item, honoring Settings.subtitleMode. */
 export function defaultSubtitleSelection(subtitleMode: Settings['subtitleMode'] | undefined): 'all' | 'none' {
   return subtitleMode === 'none' ? 'none' : 'all';
+}
+
+/** Choose the default audio track: prefer `isDefault`, otherwise the first available track. */
+export function selectDefaultAudioTrack(audioTracks: readonly AudioTrack[]): AudioTrack | undefined {
+  if (audioTracks.length === 0) return undefined;
+  return audioTracks.find((track) => track.isDefault) ?? audioTracks[0];
+}
+
+/** Human-readable option label for an audio track using label and language metadata. */
+export function formatAudioTrackLabel(track: AudioTrack): string {
+  const label = track.label?.trim();
+  const lang = track.language?.trim();
+  if (label && lang && !label.toLowerCase().includes(lang.toLowerCase())) {
+    return `${label} (${lang})`;
+  }
+  return label || lang || track.id;
 }
 
 /** Escape a value before interpolating it into a quoted attribute selector. */
@@ -190,10 +207,12 @@ initColorTheme();
 export class PopupController {
   private state: PopupState | null = null;
   private selectedQualities = new Map<string, string>();
+  private selectedAudios = new Map<string, string>();
   private selectedSubtitles = new Map<string, string>();
   private selectedLayouts = new Map<string, DualStreamLayout>();
   private selectedLiveModes = new Map<string, LiveMode>();
   private selectedLiveDurations = new Map<string, number>();
+  private customTitles = new Map<string, string>();
   private selectedItemIds = new Set<string>();
   private unselectedItemIds = new Set<string>();
   private allDeselected = false;
@@ -464,8 +483,17 @@ export class PopupController {
 
       if ((e.key === 'r' || e.key === 'R') && (e.altKey || e.metaKey) && !e.ctrlKey) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-        const tag = activeEl?.tagName?.toLowerCase();
-        if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
+        const targetEl = e.target as HTMLElement | null;
+        const activeTag = activeEl?.tagName?.toLowerCase();
+        const targetTag = targetEl?.tagName?.toLowerCase();
+        const isEditableTarget =
+          activeTag === 'input' ||
+          activeTag === 'select' ||
+          activeTag === 'textarea' ||
+          targetTag === 'input' ||
+          targetTag === 'select' ||
+          targetTag === 'textarea';
+        if (!isEditableTarget) {
           e.preventDefault?.();
           const refreshBtn = document.getElementById('btn-refresh-media');
           if (typeof refreshBtn?.click === 'function') {
@@ -541,6 +569,8 @@ export class PopupController {
             this.state.items = [];
             this.selectedItemIds.clear();
             this.unselectedItemIds.clear();
+            this.customTitles.clear();
+            this.selectedAudios.clear();
             this.renderMediaList();
           }
         },
@@ -1109,6 +1139,199 @@ export class PopupController {
     }
   }
 
+  private resolveSelectedAudioId(key: string, audioTracks: readonly AudioTrack[]): string | undefined {
+    if (audioTracks.length === 0) return undefined;
+    const remembered = this.selectedAudios.get(key);
+    if (remembered !== undefined && audioTracks.some((track) => track.id === remembered)) {
+      return remembered;
+    }
+    return selectDefaultAudioTrack(audioTracks)?.id;
+  }
+
+  private createEditableTitleRow(key: string, defaultTitle: string, streamUrl: string): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'media-title-row';
+
+    const titleSlot = document.createElement('div');
+    titleSlot.className = 'media-title-slot';
+
+    const currentTitle = () => this.customTitles.get(key) || defaultTitle;
+
+    const titleEl = document.createElement('h3');
+    titleEl.className = 'media-title';
+    titleEl.textContent = currentTitle();
+    titleEl.title = currentTitle();
+    titleSlot.appendChild(titleEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'media-title-actions';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'icon-button media-title-action-btn btn-rename-media';
+    editBtn.title = 'Rename';
+    editBtn.setAttribute('aria-label', `Rename ${currentTitle()}`);
+    editBtn.setAttribute(FOCUS_KEY_ATTR, 'rename');
+    editBtn.setAttribute(FOCUS_ITEM_ATTR, key);
+    editBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+
+    const copyIconSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+    const copiedIconSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'icon-button media-title-action-btn btn-copy-url';
+    copyBtn.title = 'Copy stream URL';
+    copyBtn.setAttribute('aria-label', `Copy stream URL for ${currentTitle()}`);
+    copyBtn.setAttribute(FOCUS_KEY_ATTR, 'copy-url');
+    copyBtn.setAttribute(FOCUS_ITEM_ATTR, key);
+    copyBtn.innerHTML = copyIconSvg;
+
+    copyBtn.addEventListener('click', async () => {
+      if (!streamUrl) return;
+      try {
+        const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+        if (!clipboard || typeof clipboard.writeText !== 'function') return;
+        await clipboard.writeText(streamUrl);
+        copyBtn.classList.add('copied');
+        copyBtn.innerHTML = copiedIconSvg;
+        copyBtn.title = 'Copied stream URL';
+        copyBtn.setAttribute('aria-label', 'Copied stream URL');
+        this.scheduleTimer(() => {
+          copyBtn.classList.remove('copied');
+          copyBtn.innerHTML = copyIconSvg;
+          copyBtn.title = 'Copy stream URL';
+          copyBtn.setAttribute('aria-label', `Copy stream URL for ${currentTitle()}`);
+        }, 1500);
+      } catch {
+        // Ignore clipboard errors in restricted environments.
+      }
+    });
+
+    let editing = false;
+    const startEdit = () => {
+      if (editing) return;
+      editing = true;
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'media-title-input';
+      input.value = currentTitle();
+      input.setAttribute('aria-label', `Edit title for ${defaultTitle}`);
+      input.setAttribute(FOCUS_KEY_ATTR, 'rename-input');
+      input.setAttribute(FOCUS_ITEM_ATTR, key);
+
+      titleEl.classList.add('hidden');
+      editBtn.classList.add('hidden');
+      titleSlot.appendChild(input);
+      input.focus?.();
+      if (typeof input.select === 'function') {
+        input.select();
+      }
+
+      let finished = false;
+      const cleanup = (restoreFocus: boolean) => {
+        try {
+          titleSlot.removeChild(input);
+        } catch {}
+        titleEl.classList.remove('hidden');
+        editBtn.classList.remove('hidden');
+        editing = false;
+        if (restoreFocus) {
+          editBtn.focus?.();
+        }
+      };
+
+      const commit = (restoreFocus: boolean) => {
+        if (finished) return;
+        finished = true;
+        const trimmed = input.value.trim();
+        if (trimmed && trimmed !== defaultTitle.trim()) {
+          this.customTitles.set(key, trimmed);
+        } else {
+          this.customTitles.delete(key);
+        }
+        const nextTitle = currentTitle();
+        titleEl.textContent = nextTitle;
+        titleEl.title = nextTitle;
+        editBtn.setAttribute('aria-label', `Rename ${nextTitle}`);
+        copyBtn.setAttribute('aria-label', `Copy stream URL for ${nextTitle}`);
+        cleanup(restoreFocus);
+      };
+
+      const cancel = (restoreFocus: boolean) => {
+        if (finished) return;
+        finished = true;
+        const priorTitle = currentTitle();
+        titleEl.textContent = priorTitle;
+        titleEl.title = priorTitle;
+        cleanup(restoreFocus);
+      };
+
+      input.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter') {
+          e.preventDefault?.();
+          commit(true);
+        } else if (e.key === 'Escape') {
+          e.preventDefault?.();
+          cancel(true);
+        }
+      });
+
+      input.addEventListener('blur', () => {
+        commit(false);
+      });
+    };
+
+    titleEl.addEventListener('click', startEdit);
+    editBtn.addEventListener('click', startEdit);
+
+    actions.appendChild(editBtn);
+    actions.appendChild(copyBtn);
+    row.appendChild(titleSlot);
+    row.appendChild(actions);
+    return row;
+  }
+
+  private createAudioSelectControl(
+    key: string,
+    displayTitle: string,
+    audioTracks: readonly AudioTrack[],
+  ): HTMLElement | null {
+    if (audioTracks.length === 0) return null;
+
+    const audioWrapper = document.createElement('div');
+    audioWrapper.className = 'select-wrapper audio-wrapper';
+
+    const audioSelect = document.createElement('select');
+    audioSelect.className = 'select-apple audio-select';
+    audioSelect.setAttribute('aria-label', `Audio track for ${displayTitle}`);
+
+    const selectedAudioId = this.resolveSelectedAudioId(key, audioTracks);
+
+    for (const track of audioTracks) {
+      const opt = document.createElement('option');
+      opt.value = track.id;
+      opt.textContent = formatAudioTrackLabel(track);
+      if (track.id === selectedAudioId) opt.selected = true;
+      audioSelect.appendChild(opt);
+    }
+
+    audioSelect.addEventListener('change', () => {
+      this.selectedAudios.set(key, audioSelect.value);
+    });
+    audioSelect.setAttribute(FOCUS_KEY_ATTR, 'audio');
+    audioSelect.setAttribute(FOCUS_ITEM_ATTR, key);
+
+    const audioChevron = document.createElement('span');
+    audioChevron.className = 'select-chevron';
+    audioChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+    audioWrapper.appendChild(audioSelect);
+    audioWrapper.appendChild(audioChevron);
+    return audioWrapper;
+  }
+
   private createMediaCard(item: MediaItem, showSelection = true): HTMLElement {
     const card = document.createElement('div');
     card.className = 'media-card';
@@ -1167,18 +1390,16 @@ export class PopupController {
     }
     card.appendChild(topRow);
 
-    // Body Row: Video Poster Thumbnail (if present) and Title
+    // Body Row: Video Poster Thumbnail (if present) and Editable Title Row
     const posterUrl = (item as unknown as { posterUrl?: string }).posterUrl || item.thumbnail;
-    const title = document.createElement('h3');
-    title.className = 'media-title';
-    title.textContent = item.title;
-    title.title = item.title;
+    const displayTitle = this.customTitles.get(item.id) || item.title;
+    const titleRow = this.createEditableTitleRow(item.id, item.title, item.url);
 
     if (posterUrl) {
       const bodyRow = document.createElement('div');
       bodyRow.className = 'media-body-row';
       bodyRow.appendChild(
-        this.createPosterThumbnail(posterUrl, `Thumbnail for ${item.title}`, {
+        this.createPosterThumbnail(posterUrl, `Thumbnail for ${displayTitle}`, {
           pageUrl: item.pageUrl,
           mediaUrl: item.url,
         }),
@@ -1186,12 +1407,12 @@ export class PopupController {
 
       const contentCol = document.createElement('div');
       contentCol.className = 'media-body-content';
-      contentCol.appendChild(title);
+      contentCol.appendChild(titleRow);
       bodyRow.appendChild(contentCol);
 
       card.appendChild(bodyRow);
     } else {
-      card.appendChild(title);
+      card.appendChild(titleRow);
     }
 
     // Quality Selector Dropdown
@@ -1263,6 +1484,13 @@ export class PopupController {
     }
     controlsRow.appendChild(selectWrapper);
 
+    let audioControlAdded = false;
+    const audioWrapper = this.createAudioSelectControl(item.id, displayTitle, item.audioTracks ?? []);
+    if (audioWrapper) {
+      audioControlAdded = true;
+      controlsRow.appendChild(audioWrapper);
+    }
+
     let subtitleControlAdded = false;
 
     // Subtitle Track Selection
@@ -1314,7 +1542,7 @@ export class PopupController {
       controlsRow.appendChild(subWrapper);
     }
 
-    if (!subtitleControlAdded && selectWrapper.classList.contains('hidden')) {
+    if (!audioControlAdded && !subtitleControlAdded && selectWrapper.classList.contains('hidden')) {
       controlsRow.classList.add('hidden');
     }
     card.appendChild(controlsRow);
@@ -1596,19 +1824,17 @@ export class PopupController {
 
     // Presentation Title
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
-    const titleText =
+    const defaultTitle =
       primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
       primaryItem.title;
+    const titleText = this.customTitles.get(groupId) || defaultTitle;
 
     const posterUrl =
       (primaryItem as unknown as { posterUrl?: string }).posterUrl ||
       primaryItem.thumbnail ||
       items.find((i) => (i as unknown as { posterUrl?: string }).posterUrl || i.thumbnail)?.thumbnail;
 
-    const title = document.createElement('h3');
-    title.className = 'media-title';
-    title.textContent = titleText;
-    title.title = titleText;
+    const titleRow = this.createEditableTitleRow(groupId, defaultTitle, primaryItem.url);
 
     if (posterUrl) {
       const bodyRow = document.createElement('div');
@@ -1622,12 +1848,12 @@ export class PopupController {
 
       const contentCol = document.createElement('div');
       contentCol.className = 'media-body-content';
-      contentCol.appendChild(title);
+      contentCol.appendChild(titleRow);
       bodyRow.appendChild(contentCol);
 
       card.appendChild(bodyRow);
     } else {
-      card.appendChild(title);
+      card.appendChild(titleRow);
     }
 
     // Detected Feeds Row
@@ -1696,6 +1922,15 @@ export class PopupController {
       selectWrapper.classList.add('hidden');
     }
     controlsRow.appendChild(selectWrapper);
+
+    const groupAudioTracks =
+      primaryItem.audioTracks && primaryItem.audioTracks.length > 0
+        ? primaryItem.audioTracks
+        : (items.find((i) => i.audioTracks && i.audioTracks.length > 0)?.audioTracks ?? []);
+    const groupAudioWrapper = this.createAudioSelectControl(groupId, titleText, groupAudioTracks);
+    if (groupAudioWrapper) {
+      controlsRow.appendChild(groupAudioWrapper);
+    }
 
     // Subtitle selection for the presentation group (shared by all feeds).
     if (primaryItem.subtitles && primaryItem.subtitles.length > 0) {
@@ -2115,6 +2350,9 @@ export class PopupController {
       item.layout ||
       'side-by-side';
 
+    const chosenAudio = this.resolveSelectedAudioId(item.id, item.audioTracks ?? []);
+    const customTitle = this.customTitles.get(item.id)?.trim();
+
     const params: StartDownloadParams & {
       selectedQuality?: string;
       selectedSubtitles?: string;
@@ -2128,6 +2366,12 @@ export class PopupController {
       liveMode,
       liveDurationSeconds,
     };
+    if (chosenAudio !== undefined) {
+      params.audioId = chosenAudio;
+    }
+    if (customTitle) {
+      params.customTitle = customTitle;
+    }
     if (subtitleIds !== undefined) {
       params.subtitleIds = subtitleIds;
     }
@@ -2245,11 +2489,20 @@ export class PopupController {
     const mediasiteSubtitleIds =
       chosenMediasiteSub === 'none' ? [] : chosenMediasiteSub === 'all' ? undefined : [chosenMediasiteSub];
 
+    const groupAudioTracks =
+      primaryItem.audioTracks && primaryItem.audioTracks.length > 0
+        ? primaryItem.audioTracks
+        : (items.find((i) => i.audioTracks && i.audioTracks.length > 0)?.audioTracks ?? []);
+    const chosenAudio = this.resolveSelectedAudioId(presentationId, groupAudioTracks);
+    const customTitle = this.customTitles.get(presentationId)?.trim();
+
     const params: StartDownloadParams & { selectedQuality?: string; selectedSubtitles?: string } = {
       itemId: primaryItem.id,
       qualityId: chosenQuality,
       selectedQuality: chosenQuality,
       layout: chosenLayout,
+      ...(chosenAudio !== undefined ? { audioId: chosenAudio } : {}),
+      ...(customTitle ? { customTitle } : {}),
       ...(chosenMediasiteSub ? { selectedSubtitles: chosenMediasiteSub } : {}),
       ...(mediasiteSubtitleIds !== undefined ? { subtitleIds: mediasiteSubtitleIds } : {}),
     };
