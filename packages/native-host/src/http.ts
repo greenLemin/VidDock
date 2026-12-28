@@ -101,6 +101,10 @@ interface FileMeta {
   size?: number;
   /** Original request URL, so a stale cache entry cannot be reused for different media. */
   url?: string;
+  /** Requested byte-range start offset, when downloaded as an explicit byte range. */
+  rangeOffset?: number;
+  /** Requested byte-range length, when downloaded as an explicit byte range. */
+  rangeLength?: number;
   /** Total size of the full resource for a resumable partial file. */
   totalBytes?: number;
   /** Partial-file size when the sidecar was written. */
@@ -158,7 +162,7 @@ function removeFiles(...files: string[]): void {
  * Return the size of a completed cached download only when its sidecar proves the file is intact
  * for this URL. Anything unverifiable is removed so callers re-download instead of trusting it.
  */
-export function verifiedDownloadedSize(dest: string, url: string): number | undefined {
+export function verifiedDownloadedSize(dest: string, url: string, range?: RangeSpec): number | undefined {
   if (!fs.existsSync(dest)) return undefined;
   let size: number;
   try {
@@ -167,7 +171,14 @@ export function verifiedDownloadedSize(dest: string, url: string): number | unde
     return undefined;
   }
   const meta = readMeta(`${dest}.meta`);
-  if (size <= 0 || !meta || meta.size !== size || meta.url !== url) {
+  if (
+    size <= 0 ||
+    !meta ||
+    meta.size !== size ||
+    meta.url !== url ||
+    meta.rangeOffset !== range?.offset ||
+    meta.rangeLength !== range?.length
+  ) {
     removeFiles(dest, `${dest}.meta`);
     return undefined;
   }
@@ -508,7 +519,7 @@ export class HttpClient {
       transform?: (b: Buffer) => Buffer;
     } = {},
   ): Promise<number> {
-    const cached = verifiedDownloadedSize(dest, target.url);
+    const cached = verifiedDownloadedSize(dest, target.url, target.range);
     if (cached !== undefined) return cached;
 
     const part = `${dest}.part`;
@@ -625,7 +636,7 @@ export class HttpClient {
               removeFiles(part, partMeta);
               throw new HttpError(`Unexpected resume status ${res.status}`, res.status, 'BAD_RANGE', true, 0);
             }
-          } else if (res.status === 206) {
+          } else if (!target.range && res.status === 206) {
             if (!contentRange) {
               await res.body?.cancel();
               throw new HttpError('Partial response has no Content-Range', res.status, 'BAD_RANGE', false);
@@ -707,6 +718,8 @@ export class HttpClient {
           writeMeta(destMeta, {
             size: finalSize,
             url: target.url,
+            rangeOffset: target.range?.offset,
+            rangeLength: target.range?.length,
             etag: responseEtag,
             lastModified: responseLastModified,
           });

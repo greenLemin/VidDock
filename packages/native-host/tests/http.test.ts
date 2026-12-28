@@ -8,6 +8,7 @@ import { AbortedError, HttpClient, HttpError, parseContentRange, sleep } from '.
 import type { DownloadOptions } from '@viddock/shared';
 
 const DOWNLOAD_DATA = Buffer.from('DOWNLOADABLE_MEDIA_DATA_CHUNK');
+const RANGED_200_DATA = Buffer.from(Array.from({ length: 200 }, (_, i) => i));
 const STABLE_LAST_MODIFIED = 'Wed, 21 Oct 2015 07:28:00 GMT';
 
 const defaultOptions: DownloadOptions = { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 1 };
@@ -151,6 +152,34 @@ describe('packages/native-host: http.ts', () => {
         }
         res.writeHead(200, { 'content-length': String(DOWNLOAD_DATA.length) });
         res.end(DOWNLOAD_DATA);
+      } else if (pathname === '/ranged-200') {
+        const range = req.headers.range;
+        if (range) {
+          const m = /bytes=(\d+)-(\d*)/i.exec(range);
+          if (m) {
+            const start = parseInt(m[1]!, 10);
+            const requestedEnd = m[2] ? parseInt(m[2], 10) : RANGED_200_DATA.length - 1;
+            if (start >= RANGED_200_DATA.length) {
+              res.writeHead(416, { 'content-range': `bytes */${RANGED_200_DATA.length}` }).end();
+              return;
+            }
+            const end = Math.min(requestedEnd, RANGED_200_DATA.length - 1);
+            res.writeHead(206, {
+              'content-range': `bytes ${start}-${end}/${RANGED_200_DATA.length}`,
+              'content-length': String(end - start + 1),
+            });
+            res.end(RANGED_200_DATA.subarray(start, end + 1));
+            return;
+          }
+        }
+        res.writeHead(200, { 'content-length': String(RANGED_200_DATA.length) });
+        res.end(RANGED_200_DATA);
+      } else if (pathname === '/unexpected-206') {
+        res.writeHead(206, {
+          'content-range': 'bytes 0-99/200',
+          'content-length': '100',
+        });
+        res.end(RANGED_200_DATA.subarray(0, 100));
       } else if (pathname === '/truncated') {
         res.writeHead(200, { 'content-length': '1000' });
         res.write(Buffer.from('0123456789'));
@@ -552,6 +581,74 @@ describe('packages/native-host: http.ts', () => {
     const download = client.downloadToFile({ url: `${serverUrl}/paced-file` }, dest, ac.signal);
     setTimeout(() => ac.abort('pause'), 70);
     await expect(download).rejects.toMatchObject({ reason: 'pause' });
+  });
+
+  it('downloads an explicit 206 byte range and records range bounds in .meta', async () => {
+    const client = new HttpClient({}, { ...defaultOptions });
+    const signal = new AbortController().signal;
+    const dest = path.join(tmpDir, 'ranged-0-99.bin');
+
+    const size = await client.downloadToFile(
+      { url: `${serverUrl}/ranged-200`, range: { offset: 0, length: 100 } },
+      dest,
+      signal,
+    );
+
+    expect(size).toBe(100);
+    expect(fs.readFileSync(dest)).toEqual(RANGED_200_DATA.subarray(0, 100));
+    const meta = JSON.parse(fs.readFileSync(`${dest}.meta`, 'utf8')) as {
+      size?: number;
+      url?: string;
+      rangeOffset?: number;
+      rangeLength?: number;
+    };
+    expect(meta.size).toBe(100);
+    expect(meta.url).toBe(`${serverUrl}/ranged-200`);
+    expect(meta.rangeOffset).toBe(0);
+    expect(meta.rangeLength).toBe(100);
+
+    // Repeating the same URL and range hits the cache without issuing another request.
+    const before = seen.length;
+    const cachedSize = await client.downloadToFile(
+      { url: `${serverUrl}/ranged-200`, range: { offset: 0, length: 100 } },
+      dest,
+      signal,
+    );
+    expect(cachedSize).toBe(100);
+    expect(seen.length).toBe(before);
+  });
+
+  it('invalidates a cached byte-range file when a different range of the same size is requested', async () => {
+    const client = new HttpClient({}, { ...defaultOptions });
+    const signal = new AbortController().signal;
+    const dest = path.join(tmpDir, 'ranged-collision.bin');
+    const url = `${serverUrl}/ranged-200`;
+
+    const firstSize = await client.downloadToFile({ url, range: { offset: 0, length: 100 } }, dest, signal);
+    expect(firstSize).toBe(100);
+    expect(fs.readFileSync(dest)).toEqual(RANGED_200_DATA.subarray(0, 100));
+
+    const before = seen.length;
+    const secondSize = await client.downloadToFile({ url, range: { offset: 100, length: 100 } }, dest, signal);
+    expect(secondSize).toBe(100);
+    expect(seen.length).toBeGreaterThan(before);
+    expect(fs.readFileSync(dest)).toEqual(RANGED_200_DATA.subarray(100, 200));
+    const meta = JSON.parse(fs.readFileSync(`${dest}.meta`, 'utf8')) as {
+      rangeOffset?: number;
+      rangeLength?: number;
+    };
+    expect(meta.rangeOffset).toBe(100);
+    expect(meta.rangeLength).toBe(100);
+  });
+
+  it('rejects an unexpected partial 206 response for a full download with BAD_RANGE', async () => {
+    const client = new HttpClient({}, { ...defaultOptions });
+    const signal = new AbortController().signal;
+    const dest = path.join(tmpDir, 'unexpected-206.bin');
+
+    await expect(client.downloadToFile({ url: `${serverUrl}/unexpected-206` }, dest, signal)).rejects.toSatisfy(
+      (err: unknown) => err instanceof HttpError && err.code === 'BAD_RANGE',
+    );
   });
 
   it('parses Content-Range values and rejects malformed ones', () => {

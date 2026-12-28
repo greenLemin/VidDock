@@ -880,7 +880,7 @@ export class DownloadJob {
         if (item) {
           const { p, i, s } = item;
           try {
-            const cached = verifiedDownloadedSize(p.dest, p.url);
+            const cached = verifiedDownloadedSize(p.dest, p.url, p.range);
             if (cached !== undefined) {
               this.tracker.addBytes(cached);
             } else {
@@ -1015,7 +1015,7 @@ export class DownloadJob {
         if (!item) return;
         const { p, i } = item;
         try {
-          const cached = verifiedDownloadedSize(p.dest, p.url);
+          const cached = verifiedDownloadedSize(p.dest, p.url, p.range);
           if (cached !== undefined) {
             this.tracker.addBytes(cached);
           } else {
