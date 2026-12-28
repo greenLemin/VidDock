@@ -12,6 +12,7 @@ import type {
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+import { createSelectChevron, downloadIconSvg, recordIconSvg, videoFallbackIconSvg } from '../ui/icons.ts';
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -1096,7 +1097,7 @@ export class PopupController {
     const fallback = document.createElement('div');
     fallback.className = 'media-thumbnail-fallback';
     fallback.setAttribute('aria-hidden', 'true');
-    fallback.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="4"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" fill-opacity="0.3"/></svg>`;
+    fallback.innerHTML = videoFallbackIconSvg();
     return fallback;
   }
 
@@ -1249,9 +1250,7 @@ export class PopupController {
     select.setAttribute(FOCUS_KEY_ATTR, 'quality');
     select.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
-    const chevron = document.createElement('span');
-    chevron.className = 'select-chevron';
-    chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+    const chevron = createSelectChevron();
 
     selectWrapper.appendChild(select);
     selectWrapper.appendChild(chevron);
@@ -1305,9 +1304,7 @@ export class PopupController {
       subSelect.setAttribute(FOCUS_KEY_ATTR, 'subtitle');
       subSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
-      const subChevron = document.createElement('span');
-      subChevron.className = 'select-chevron';
-      subChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+      const subChevron = createSelectChevron();
 
       subWrapper.appendChild(subSelect);
       subWrapper.appendChild(subChevron);
@@ -1427,9 +1424,7 @@ export class PopupController {
       durSelect.setAttribute(FOCUS_KEY_ATTR, 'duration');
       durSelect.setAttribute(FOCUS_ITEM_ATTR, item.id);
 
-      const chevron = document.createElement('span');
-      chevron.className = 'select-chevron';
-      chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+      const chevron = createSelectChevron();
 
       durSelectWrapper.appendChild(durSelect);
       durSelectWrapper.appendChild(chevron);
@@ -1518,8 +1513,8 @@ export class PopupController {
       });
     } else {
       btnDownload.innerHTML = item.isLive
-        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
-        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
+        ? `${recordIconSvg()} Record Live Stream`
+        : `${downloadIconSvg()} Download Video`;
       btnDownload.setAttribute(
         'aria-label',
         item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
@@ -1686,9 +1681,7 @@ export class PopupController {
     select.setAttribute(FOCUS_KEY_ATTR, 'quality');
     select.setAttribute(FOCUS_ITEM_ATTR, groupId);
 
-    const chevron = document.createElement('span');
-    chevron.className = 'select-chevron';
-    chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+    const chevron = createSelectChevron();
 
     selectWrapper.appendChild(select);
     selectWrapper.appendChild(chevron);
@@ -1736,9 +1729,7 @@ export class PopupController {
       subSelect.setAttribute(FOCUS_KEY_ATTR, 'subtitle');
       subSelect.setAttribute(FOCUS_ITEM_ATTR, groupId);
 
-      const subChevron = document.createElement('span');
-      subChevron.className = 'select-chevron';
-      subChevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>`;
+      const subChevron = createSelectChevron();
 
       subWrapper.appendChild(subSelect);
       subWrapper.appendChild(subChevron);
@@ -1817,7 +1808,7 @@ export class PopupController {
         }
       });
     } else {
-      btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
+      btnDownload.innerHTML = `${downloadIconSvg()} Download Presentation`;
       btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
       btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);

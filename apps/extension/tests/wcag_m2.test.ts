@@ -4,6 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaItem, PopupState } from '@viddock/shared';
 import { PopupController } from '../src/popup/index.ts';
+import {
+  chevronIconSvg,
+  createDecorativeSvgMarkup,
+  createSelectChevron,
+  downloadIconSvg,
+  recordIconSvg,
+  removeIconSvg,
+  videoFallbackIconSvg,
+} from '../src/ui/icons.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -904,6 +913,98 @@ describe('Milestone 2: WCAG 2.2 AA Accessibility & Visual Polish', () => {
       expect(checkboxes.every((cb) => cb.checked === false)).toBe(true);
       expect(btnDownloadAll.disabled).toBe(true);
       expect(btnDownloadAll.textContent).toBe('Download Selected (0)');
+    });
+  });
+
+  // =========================================================================
+  // 5. Decorative SVG Accessibility & Dashboard Landmark Guards
+  // =========================================================================
+  describe('Decorative SVG Accessibility & Dashboard Landmark Guards', () => {
+    const htmlPages = [
+      { name: 'popup/index.html', relPath: '../src/popup/index.html' },
+      { name: 'dashboard/index.html', relPath: '../src/dashboard/index.html' },
+      { name: 'settings/index.html', relPath: '../src/settings/index.html' },
+    ];
+
+    it.each(htmlPages)(
+      'verifies every static <svg> in $name has aria-hidden="true" and focusable="false"',
+      ({ relPath }) => {
+        const htmlPath = path.resolve(__dirname, relPath);
+        const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+        const svgOpenTags = htmlContent.match(/<svg\b[^>]*>/g) ?? [];
+
+        expect(svgOpenTags.length).toBeGreaterThan(0);
+        for (const tag of svgOpenTags) {
+          expect(tag).toContain('aria-hidden="true"');
+          expect(tag).toContain('focusable="false"');
+        }
+      },
+    );
+
+    it('verifies static .select-chevron wrappers in dashboard and settings have aria-hidden="true"', () => {
+      for (const relPath of ['../src/dashboard/index.html', '../src/settings/index.html']) {
+        const htmlPath = path.resolve(__dirname, relPath);
+        const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+        const chevronTags = htmlContent.match(/<span\b[^>]*class="[^"]*\bselect-chevron\b[^"]*"[^>]*>/g) ?? [];
+
+        expect(chevronTags.length).toBeGreaterThan(0);
+        for (const tag of chevronTags) {
+          expect(tag).toContain('aria-hidden="true"');
+        }
+      }
+    });
+
+    it('verifies dynamic icon builders in src/ui/icons.ts emit aria-hidden="true" and focusable="false"', () => {
+      const markups = [
+        createDecorativeSvgMarkup({ width: 16, height: 16, content: '<circle cx="8" cy="8" r="6"/>' }),
+        chevronIconSvg(),
+        videoFallbackIconSvg(),
+        downloadIconSvg(),
+        recordIconSvg(),
+        removeIconSvg(),
+      ];
+
+      for (const markup of markups) {
+        expect(markup).toMatch(/^<svg\b[^>]*>/);
+        expect(markup).toContain('aria-hidden="true"');
+        expect(markup).toContain('focusable="false"');
+      }
+
+      const chevron = createSelectChevron();
+      expect(chevron.className).toBe('select-chevron');
+      expect(chevron.getAttribute('aria-hidden')).toBe('true');
+      expect((chevron as unknown as { innerHTML: string }).innerHTML).toContain('aria-hidden="true"');
+      expect((chevron as unknown as { innerHTML: string }).innerHTML).toContain('focusable="false"');
+    });
+
+    it('verifies popup/index.ts and dashboard/index.ts contain no raw inline <svg> templates', () => {
+      for (const relPath of ['../src/popup/index.ts', '../src/dashboard/index.ts']) {
+        const tsPath = path.resolve(__dirname, relPath);
+        const tsContent = fs.readFileSync(tsPath, 'utf8');
+        expect(tsContent).not.toMatch(/<svg\b/);
+      }
+    });
+
+    it('verifies .dashboard-toolbar resides inside <main class="dashboard-main"> with matching flex gap', () => {
+      const htmlPath = path.resolve(__dirname, '../src/dashboard/index.html');
+      const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+      const mainMatch = htmlContent.match(/<main\b[^>]*class="dashboard-main"[^>]*>([\s\S]*?)<\/main>/);
+
+      expect(mainMatch).not.toBeNull();
+      const mainInner = mainMatch?.[1] ?? '';
+      expect(mainInner).toContain('<div class="dashboard-toolbar">');
+      expect(mainInner).toContain('id="filter-tabs"');
+      expect(mainInner).toContain('id="search-input"');
+      expect(mainInner).toContain('id="sort-select"');
+
+      // Toolbar must appear before #tasks-container inside <main>
+      expect(mainInner.indexOf('class="dashboard-toolbar"')).toBeLessThan(mainInner.indexOf('id="tasks-container"'));
+
+      const cssPath = path.resolve(__dirname, '../src/dashboard/style.css');
+      const cssContent = fs.readFileSync(cssPath, 'utf8');
+      expect(cssContent).toMatch(
+        /\.dashboard-main\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*gap:\s*18px;/,
+      );
     });
   });
 });
