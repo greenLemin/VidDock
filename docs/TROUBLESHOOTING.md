@@ -1,26 +1,34 @@
 # VidDock Troubleshooting & FAQ
 
-This guide addresses common issues, diagnostic procedures, and troubleshooting steps for VidDock on macOS.
+This guide addresses common issues, diagnostic procedures, and recovery steps for VidDock on **macOS**, **Windows**, and **Linux**.
 
 ---
 
 ## 1. Quick Diagnostic Checklist
 
-Whenever you encounter an issue, run VidDock's diagnostic verification tool in your Terminal:
+Whenever you encounter an issue, run the verification command for your operating system from the extracted `VidDock-v1.1.0-companion-installer` folder (or repository root):
 
-```bash
-cd /path/to/VidDock
-./scripts/verify-installation.sh
-```
+- **macOS:**
+  ```bash
+  ./scripts/verify-installation.sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\verify-installation.ps1
+  node scripts/install-host.mjs --dry-run --extension-id <YOUR_EXTENSION_ID>
+  ```
+- **Linux:**
+  ```bash
+  node scripts/install-host.mjs --dry-run --extension-id <YOUR_EXTENSION_ID>
+  ```
 
-This automated script checks:
+These checks validate:
 
-- Node.js runtime presence and version (>= 20 required).
+- Node.js runtime presence and version (`>= 20.3.0` required for the companion).
 - FFmpeg and ffprobe binary availability.
-- Chrome Native Messaging manifest registration.
-- Executable permissions on launcher scripts.
+- Native Messaging manifest (and Windows Registry key) registration.
+- Executable permissions on POSIX launcher scripts.
 - Live stdio communication handshake with `com.viddock.host`.
-- Built extension bundle status.
 
 ---
 
@@ -28,51 +36,72 @@ This automated script checks:
 
 ### Symptom
 
-The popup or dashboard displays:
+In the VidDock popup, the companion status pill displays **`Offline`** (hovering shows `Native Companion Disconnected: <error>`) and the warning banner displays:
 
-> _"Native companion host disconnected. Check that com.viddock.host is installed."_
+> _"Install the VidDock companion to download HLS, DASH, and Mediasite streams."_
 
 ### Cause A: Extension ID Mismatch
 
-When loading an unpacked extension in Chrome, Chrome assigns a random 32-letter ID based on the absolute path of the extension folder. If you move the folder or reinstall, the Extension ID changes.
+When loading an unpacked extension in Chrome, Chrome assigns a 32-letter ID based on the absolute path of the extension folder. If you move the folder or reload it from a different path, the Extension ID changes.
 
 **Fix:**
 
 1. Open `chrome://extensions/` and locate the VidDock card.
 2. Copy the 32-letter **ID** (e.g., `pknljchblnkgfmfcfdfkddedjofmjbkj`).
 3. Re-run the installer with your active Extension ID:
-   ```bash
-   ./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
-   ```
+   - **macOS:**
+     ```bash
+     ./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
+     ```
+   - **Windows:**
+     ```powershell
+     scripts\install.cmd --extension-id <YOUR_EXTENSION_ID> --force
+     ```
+   - **Linux:**
+     ```bash
+     node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
+     ```
 4. Reload the extension in `chrome://extensions/`.
 
-### Cause B: Missing Native Messaging Manifest
+### Cause B: Missing Native Messaging Manifest or Registry Entry
 
-Chrome cannot find `com.viddock.host.json`.
-
-**Fix:**
-Verify that the manifest exists in Chrome's native messaging directory:
-
-```bash
-ls -la "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.viddock.host.json"
-```
-
-If missing, run `./scripts/install-macos.sh` to regenerate it. For other Chromium browsers (Brave, Edge, Canary), use the `--all-browsers` flag:
-
-```bash
-./scripts/install-macos.sh --all-browsers
-```
-
-### Cause C: Launcher Missing Executable Permission
-
-Chrome spawns the companion using `viddock-host-launcher.sh`. If file permissions were stripped (e.g., after unzipping without preserving flags), Chrome fails to launch the process.
+Chrome cannot find `com.viddock.host.json` (or on Windows, the registry key pointing to it).
 
 **Fix:**
 
-```bash
-chmod +x dist/host/viddock-host-launcher.sh
-chmod +x dist/host/viddock-host.mjs
-```
+- **macOS:** Verify that the manifest exists in Chrome's native messaging directory:
+  ```bash
+  ls -la "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.viddock.host.json"
+  ```
+  If missing, run `./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>` (add `--all-browsers` for Chrome Canary, Chromium, Brave, Edge, Vivaldi, and Arc).
+- **Windows (PowerShell):** Verify both the manifest file and registry key:
+  ```powershell
+  Test-Path "$env:LOCALAPPDATA\VidDock\host\com.viddock.host.json"
+  reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.viddock.host"
+  ```
+  If missing, run `scripts\install.cmd --extension-id <YOUR_EXTENSION_ID> --all-browsers --force`.
+- **Linux:** Verify that the manifest exists:
+  ```bash
+  ls -la "$HOME/.config/google-chrome/NativeMessagingHosts/com.viddock.host.json"
+  ```
+  If missing, run `node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID> --all-browsers`.
+
+### Cause C: Launcher Missing Executable Permission (macOS & Linux)
+
+Chrome spawns the companion using `viddock-host-launcher.sh` from the installed companion directory. If file permissions were stripped, Chrome fails to launch the host.
+
+**Fix:**
+
+- **macOS:**
+  ```bash
+  chmod +x "$HOME/Library/Application Support/VidDock/host/viddock-host-launcher.sh"
+  chmod +x "$HOME/Library/Application Support/VidDock/host/viddock-host.mjs"
+  ```
+- **Linux:**
+  ```bash
+  chmod +x "$HOME/.local/share/viddock/host/viddock-host-launcher.sh"
+  chmod +x "$HOME/.local/share/viddock/host/viddock-host.mjs"
+  ```
 
 ---
 
@@ -80,28 +109,52 @@ chmod +x dist/host/viddock-host.mjs
 
 ### Symptom
 
-The dashboard displays:
+- In the VidDock popup, the status pill displays **`FFmpeg Missing`** and the warning banner displays:
+  > _"FFmpeg is missing. Stream remuxing requires the companion setup."_
+- In the dashboard, a failed task with error code `NO_FFMPEG` displays:
+  > _"FFmpeg is required for muxing but was not found."_
 
-> _"FFmpeg binary not found on PATH. Lossless remuxing requires FFmpeg."_
+### Cause & Fixes by Operating System
 
-### Cause: Non-Interactive Shell PATH on macOS
+#### macOS
 
-When Chrome launches a native messaging host as a macOS GUI subshell, it does not execute user shell profiles (`~/.zshrc` or `~/.bashrc`). As a result, Homebrew binary paths (`/opt/homebrew/bin` on Apple Silicon or `/usr/local/bin` on Intel) may be missing from the default environment `PATH`.
+When Chrome launches a native messaging host as a GUI subprocess, it does not execute shell profiles (`~/.zshrc` or `~/.bashrc`), so Homebrew paths may be absent from the default `PATH`. VidDock's `viddock-host-launcher.sh` automatically prepends `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, and common Node manager paths, and reads detected binary paths from `~/Library/Application Support/VidDock/host/host.json`.
 
-**How VidDock Fixes This:**
-VidDock's `viddock-host-launcher.sh` automatically searches standard binary directories:
-
-```bash
-SEARCH_PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$HOME/.nvm/versions/node/$(node -v 2>/dev/null)/bin:$PATH"
-```
-
-**Manual Fix:**
-If your FFmpeg is installed in a custom location, ensure it is symlinked to `/usr/local/bin` or `/opt/homebrew/bin`:
+**Fix:**
 
 ```bash
 brew install ffmpeg
-which ffmpeg
-# Should output /opt/homebrew/bin/ffmpeg or /usr/local/bin/ffmpeg
+which ffmpeg ffprobe
+# Re-run the installer so host.json records the detected paths:
+./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
+```
+
+#### Windows
+
+VidDock's `viddock-host-launcher.cmd` checks `%LOCALAPPDATA%\VidDock\host\host.json`, `%LOCALAPPDATA%\VidDock\bin`, `%ProgramFiles%\ffmpeg\bin`, and your system `PATH`.
+
+**Fix:**
+
+```powershell
+winget install Gyan.FFmpeg
+# Verify ffmpeg is discoverable in a new terminal:
+where.exe ffmpeg
+# Re-run the installer so host.json records the detected paths:
+scripts\install.cmd --extension-id <YOUR_EXTENSION_ID> --force
+```
+
+Alternatively, place `ffmpeg.exe` and `ffprobe.exe` in `%LOCALAPPDATA%\VidDock\bin`.
+
+#### Linux
+
+**Fix:**
+
+```bash
+# Debian / Ubuntu:
+sudo apt update && sudo apt install -y ffmpeg
+which ffmpeg ffprobe
+# Re-run the installer so ~/.local/share/viddock/host/host.json records the detected paths:
+node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
 
 ---
@@ -116,15 +169,14 @@ A download fails immediately with error:
 
 ### Cause: Security Containment
 
-VidDock's security model strictly restricts file operations to subdirectories within the current user's home folder (`~` / `/Users/username/`). Attempting to save directly to system directories (e.g., `/Volumes/ExternalDrive` if mounted outside home, `/tmp`, `/var`, `/Library`) triggers this security violation.
+VidDock's security model strictly restricts file operations to subdirectories within the current user's home folder (`~` / `/Users/<user>/` on macOS, `%USERPROFILE%` / `C:\Users\<user>\` on Windows, `/home/<user>/` on Linux). Attempting to save directly to system directories or paths outside your home folder triggers this safeguard.
 
 **Fix:**
 
 1. Open the VidDock **Settings** page (gear icon in the popup).
 2. Set your download destination directory to a location inside your user profile:
-   - `~/Downloads/VidDock` (Default)
-   - `~/Movies/VidDock`
-   - `~/Desktop/Lectures`
+   - **macOS / Linux:** `~/Downloads/VidDock` (default), `~/Movies/VidDock`, or `~/Desktop/Lectures`
+   - **Windows:** `C:\Users\<your-name>\Downloads\VidDock` (default) or `C:\Users\<your-name>\Videos\VidDock`
 
 ---
 
@@ -132,17 +184,17 @@ VidDock's security model strictly restricts file operations to subdirectories wi
 
 ### Symptom A: Video Stream Not Listed in Popup
 
-You are on a Mediasite lecture page, but the VidDock popup says "No video detected".
+You are on a Mediasite lecture page, but the VidDock popup says no video was detected.
 
 **Fix:**
 
 1. Click **Play** on the lecture video player and let it run for 3–5 seconds. Many players do not request stream playlists until playback starts.
 2. If the presentation is inside an iframe, ensure the iframe has finished loading.
-3. Refresh the page (`Cmd + R`) with the VidDock extension already enabled.
+3. Refresh the page (`Cmd + R` on macOS, `Ctrl + R` on Windows/Linux) with the VidDock extension already enabled.
 
 ### Symptom B: HTTP 403 Forbidden During Download
 
-The download starts but immediately fails with `HttpError: HTTP 403 Forbidden`.
+The download starts but fails with `HTTP_403` (_"Access forbidden (HTTP 403). Session may have expired."_).
 
 **Cause:**
 Your university SSO (Single Sign-On) session has expired, or the media CDN requires refreshed session cookies.
@@ -170,7 +222,7 @@ In some adaptive streaming platforms (particularly dual-feed lecture recordings)
 **Resolution:**
 
 - VidDock's FFmpeg pipeline automatically passes `-avoid_negative_ts make_zero` and `-fflags +genpts+discardcorrupt` to realign presentation timestamps.
-- If the warning does not fail the verification check, the output video file is completely playable and audio remains synchronized during playback in VLC or QuickTime.
+- If the warning does not fail the verification check, the output video file is playable and audio remains synchronized during playback in VLC, QuickTime, or Windows Media Player.
 
 ---
 

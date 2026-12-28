@@ -67,7 +67,7 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           files: |
             release/VidDock-${{ steps.version.outputs.pkg_tag }}-chrome.zip
-            release/VidDock-${{ steps.version.outputs.pkg_tag }}-macos-installer.zip
+            release/VidDock-${{ steps.version.outputs.pkg_tag }}-companion-installer.zip
             release/VidDock-${{ steps.version.outputs.pkg_tag }}-source.zip
             release/SHA256SUMS.txt
           generate_release_notes: true

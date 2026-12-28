@@ -9,7 +9,7 @@ _A 100% free, privacy-first, open-source Chrome extension and cross-platform com
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-success.svg)](apps/extension/manifest.json)
-[![Node.js: >=20](https://img.shields.io/badge/Node.js-%3E%3D20-green.svg)](package.json)
+[![Node.js: >=20.3.0](https://img.shields.io/badge/Node.js-%3E%3D20.3.0-green.svg)](package.json)
 [![FFmpeg: Required](https://img.shields.io/badge/FFmpeg-Lossless%20Remuxing-orange.svg)](https://ffmpeg.org)
 
 [Quickstart](#quickstart) •
@@ -144,19 +144,19 @@ VidDock automatically detects dual-feed Mediasite presentations and provides thr
 
 ### Prerequisites
 
-- **macOS 12+ / Windows 10+ / Linux:** macOS is tested on Apple Silicon and Intel; Windows uses the native `.cmd` launcher and Registry registration (`node scripts/install-host.mjs`); Linux uses the POSIX launcher and manifest.
-- **Google Chrome** (or Chromium, Brave, Microsoft Edge).
-- **Node.js >= 20.0.0 to run the native companion** (macOS: `brew install node`; Windows: [nodejs.org](https://nodejs.org); Linux: your package manager). **Building and testing from source requires Node.js >= 22.18.0** (see `package.json` `engines`).
-- **FFmpeg & ffprobe** (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg` or place binaries in `%LOCALAPPDATA%\\VidDock\\bin`; Linux: your package manager).
+- **macOS 12+ / Windows 10+ / Linux:** macOS is tested on Apple Silicon and Intel; Windows uses the native `.cmd` launcher and Registry registration (`scripts\install.cmd` or `node scripts/install-host.mjs`); Linux uses the POSIX launcher and manifest (`node scripts/install-host.mjs`).
+- **Google Chrome >= 123** (`minimum_chrome_version: "123"` in `apps/extension/manifest.json`) or a supported Chromium-based browser (see [Installation Guide](docs/INSTALLATION.md#supported-browsers)).
+- **Node.js >= 20.3.0 to run the native companion** (macOS: `brew install node`; Windows: [nodejs.org](https://nodejs.org); Linux: your package manager). **Building and testing from source requires Node.js >= 22.18.0** (see `package.json` `engines`).
+- **FFmpeg & ffprobe** (macOS: `brew install ffmpeg`; Windows: `winget install Gyan.FFmpeg` or place binaries in `%LOCALAPPDATA%\VidDock\bin`; Linux: your package manager).
 
 ### 1. Download Release Bundle
 
 Download the latest release zip archives from [greenLemin/VidDock Releases](https://github.com/greenLemin/VidDock/releases):
 
 - `VidDock-v1.1.0-chrome.zip`: Chrome extension bundle (minified production build, no source maps).
-- `VidDock-v1.1.0-macos-installer.zip`: Native companion installer bundle.
+- `VidDock-v1.1.0-companion-installer.zip`: Cross-platform native companion installer bundle (macOS, Windows, and Linux).
 
-Or build from source:
+Or build from source (requires **Node.js >= 22.18.0**):
 
 ```bash
 git clone https://github.com/greenLemin/VidDock.git
@@ -167,7 +167,7 @@ npm run build
 
 ### 2. Install the Chrome Extension
 
-1. Open Google Chrome and navigate to `chrome://extensions/`.
+1. Open Google Chrome (version 123 or newer) and navigate to `chrome://extensions/`.
 2. Enable the **Developer mode** toggle in the top-right corner.
 3. Click **Load unpacked**.
 4. Select the `VidDock/apps/extension/dist` directory (or unzipped `VidDock-v1.1.0-chrome` folder).
@@ -175,30 +175,43 @@ npm run build
 
 ### 3. Register the Native Companion Host
 
-macOS/Linux:
+From the extracted `VidDock-v1.1.0-companion-installer` directory (or repository root):
+
+**macOS:**
 
 ```bash
-bash scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
+./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
 ```
 
-Windows (Registry + manifest, no shell launcher):
+**Windows (Command Prompt or PowerShell):**
 
 ```powershell
+scripts\install.cmd --extension-id <YOUR_EXTENSION_ID>
+# Or invoke Node directly:
 node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
 
-_Tip: add `--all-browsers` on macOS for Brave/Edge/Canary, or use `--dry-run` on Windows to validate
-Node, FFmpeg, and the live stdio handshake without writing anything._
-
-### 4. Verify Your Setup
-
-Verify that all dependencies, manifests, and stdio communication channels are functioning:
+**Linux:**
 
 ```bash
-./scripts/verify-installation.sh
+node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
 
-A complete verification displays green checkmarks for Node.js, FFmpeg, ffprobe, native host manifest registration, and a live stdio handshake test.
+_Tip: add `--all-browsers` to register all supported Chromium browsers on your OS, or `--dry-run` to validate Node.js, FFmpeg, and the live stdio handshake without writing any files or registry keys._
+
+### 4. Verify & Uninstall
+
+Verify that dependencies, manifests, and the companion launcher are configured:
+
+- **macOS:** `./scripts/verify-installation.sh`
+- **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\verify-installation.ps1`
+- **Linux:** `node scripts/install-host.mjs --dry-run --extension-id <YOUR_EXTENSION_ID>`
+
+To uninstall the native companion host:
+
+- **macOS:** `./scripts/uninstall-macos.sh`
+- **Windows:** `scripts\uninstall.cmd`
+- **Linux:** `rm -rf ~/.local/share/viddock/host ~/.config/google-chrome/NativeMessagingHosts/com.viddock.host.json` (plus any other browser manifest files registered with `--all-browsers`)
 
 ---
 

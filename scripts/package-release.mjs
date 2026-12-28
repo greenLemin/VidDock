@@ -3,10 +3,10 @@
  * Cross-platform VidDock release packager (replaces the zip/shasum-dependent shell pipeline).
  *
  * Produces in `release/`:
- *  - VidDock-v<version>-chrome.zip           store build of the extension (minified, no *.map)
- *  - VidDock-v<version>-macos-installer.zip  native companion host bundle + installer scripts
- *  - VidDock-v<version>-source.zip           tracked + untracked-but-not-ignored working-tree source
- *  - SHA256SUMS.txt                          SHA-256 checksums (Node crypto; `shasum` not required)
+ *  - VidDock-v<version>-chrome.zip               store build of the extension (minified, no *.map)
+ *  - VidDock-v<version>-companion-installer.zip  native companion host bundle + installer scripts
+ *  - VidDock-v<version>-source.zip               tracked + untracked-but-not-ignored working-tree source
+ *  - SHA256SUMS.txt                              SHA-256 checksums (Node crypto; `shasum` not required)
  *
  * Flags:
  *  --verify       run typecheck + lint before packaging (CI normally runs the full gate first)
@@ -175,17 +175,30 @@ function packageCompanionInstaller() {
         'The companion enables lossless FFmpeg stream remuxing, HLS/DASH downloads,',
         'and Mediasite multi-track lecture assembly.',
         '',
-        'macOS / Linux installation:',
+        'macOS installation:',
         '  1. Open a terminal in this folder.',
-        '  2. Run ./scripts/install-macos.sh',
-        '     (optional: pass your Chrome extension ID if installed unpacked)',
+        '  2. Run ./scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>',
+        '     (optional: omit --extension-id to auto-detect, or add --all-browsers)',
+        '',
+        'Linux installation:',
+        '  1. Open a terminal in this folder.',
+        '  2. Run node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>',
+        '     (add --all-browsers to register Chromium, Brave, and Edge as well)',
         '',
         'Windows installation:',
-        '  Run install.cmd (or install.ps1) from this folder:',
-        '    install.cmd --extension-id <YOUR_EXTENSION_ID>',
+        '  Run scripts\\install.cmd (or node scripts/install-host.mjs) from this folder:',
+        '    scripts\\install.cmd --extension-id <YOUR_EXTENSION_ID>',
+        '    node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>',
         '',
-        'Verification:  ./scripts/verify-installation.sh (macOS) or scripts/verify-installation.ps1 (Windows)',
-        'Uninstall:     ./scripts/uninstall-macos.sh (macOS) or scripts/uninstall.cmd (Windows)',
+        'Verification:',
+        '  macOS:   ./scripts/verify-installation.sh',
+        '  Windows: powershell -ExecutionPolicy Bypass -File scripts\\verify-installation.ps1',
+        '  Linux:   node scripts/install-host.mjs --dry-run --extension-id <YOUR_EXTENSION_ID>',
+        '',
+        'Uninstall:',
+        '  macOS:   ./scripts/uninstall-macos.sh',
+        '  Windows: scripts\\uninstall.cmd',
+        '  Linux:   rm -rf ~/.local/share/viddock/host ~/.config/google-chrome/NativeMessagingHosts/com.viddock.host.json',
         '',
       ].join('\n'),
     );
@@ -203,7 +216,7 @@ function packageCompanionInstaller() {
       if (file.endsWith('viddock-host-launcher.sh')) executable.add(path.basename(file));
     }
     const entries = zipEntries(staging, files, { executable });
-    return writeArtifact(`VidDock-${tag}-macos-installer.zip`, entries);
+    return writeArtifact(`VidDock-${tag}-companion-installer.zip`, entries);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
