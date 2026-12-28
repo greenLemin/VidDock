@@ -546,21 +546,46 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
     expect(isSafeHeaderValue('x'.repeat(20000))).toBe(false);
   });
 
-  it('isPrivateOrLocalHostname catches private hosts incl. IPv4-mapped IPv6 forms', () => {
+  it('isPrivateOrLocalHostname catches private, local, NAT64, multicast, and reserved hosts', () => {
     expect(isPrivateOrLocalHostname('localhost')).toBe(true);
+    expect(isPrivateOrLocalHostname('sub.localhost')).toBe(true);
+    expect(isPrivateOrLocalHostname('printer.local')).toBe(true);
+    expect(isPrivateOrLocalHostname('nas.local.')).toBe(true);
+    expect(isPrivateOrLocalHostname('intranet')).toBe(true);
+    expect(isPrivateOrLocalHostname('metadata')).toBe(true);
     expect(isPrivateOrLocalHostname('127.0.0.1')).toBe(true);
     expect(isPrivateOrLocalHostname('10.1.2.3')).toBe(true);
     expect(isPrivateOrLocalHostname('192.168.1.1')).toBe(true);
     expect(isPrivateOrLocalHostname('169.254.10.10')).toBe(true);
+    expect(isPrivateOrLocalHostname('100.64.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('224.0.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('239.255.255.255')).toBe(true);
+    expect(isPrivateOrLocalHostname('240.0.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('255.255.255.255')).toBe(true);
     expect(isPrivateOrLocalHostname('[::1]')).toBe(true);
     expect(isPrivateOrLocalHostname('fe80::1')).toBe(true);
-    // WHATWG URL canonicalises [::ffff:127.0.0.1] to hex form; both must be rejected.
+    expect(isPrivateOrLocalHostname('fe80::1%eth0')).toBe(true);
+    expect(isPrivateOrLocalHostname('fc00::1')).toBe(true);
+    expect(isPrivateOrLocalHostname('fd12:3456::1')).toBe(true);
+    expect(isPrivateOrLocalHostname('ff02::1')).toBe(true);
+    expect(isPrivateOrLocalHostname('[ff00::1]')).toBe(true);
+    // WHATWG URL canonicalises [::ffff:127.0.0.1] and NAT64 prefixes to hex form; all must be rejected.
     expect(isPrivateOrLocalHostname('::ffff:7f00:1')).toBe(true);
     expect(isPrivateOrLocalHostname('::ffff:127.0.0.1')).toBe(true);
     expect(isPrivateOrLocalHostname('64:ff9b::192.168.1.5')).toBe(true);
+    expect(isPrivateOrLocalHostname('64:ff9b::c0a8:101')).toBe(true);
+    expect(isPrivateOrLocalHostname('[64:ff9b::c0a8:101]')).toBe(true);
+    expect(isPrivateOrLocalHostname('64:ff9b:1::1')).toBe(true);
+    expect(isPrivateOrLocalHostname('0064:ff9b:0000:0000:0000:0000:c0a8:0101')).toBe(true);
+    // Public domains and public IPs must remain allowed.
     expect(isPrivateOrLocalHostname('example.com')).toBe(false);
+    expect(isPrivateOrLocalHostname('cdn.example.org')).toBe(false);
     expect(isPrivateOrLocalHostname('8.8.8.8')).toBe(false);
+    expect(isPrivateOrLocalHostname('93.184.216.34')).toBe(false);
+    expect(isPrivateOrLocalHostname('223.255.255.254')).toBe(false);
     expect(isPrivateOrLocalHostname('2001:4860:4860::8888')).toBe(false);
+    expect(isPrivateOrLocalHostname('::ffff:8.8.8.8')).toBe(false);
+    expect(isPrivateOrLocalHostname('::ffff:808:808')).toBe(false);
   });
 });
 

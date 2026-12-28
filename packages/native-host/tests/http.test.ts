@@ -3,8 +3,17 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AbortedError, HttpClient, HttpError, parseContentRange, sleep } from '../src/http.ts';
+import { Agent } from 'undici';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  AbortedError,
+  HttpClient,
+  HttpError,
+  createPinnedLookup,
+  formatReferer,
+  parseContentRange,
+  sleep,
+} from '../src/http.ts';
 import type { DownloadOptions } from '@viddock/shared';
 
 const DOWNLOAD_DATA = Buffer.from('DOWNLOADABLE_MEDIA_DATA_CHUNK');
@@ -18,7 +27,8 @@ describe('packages/native-host: http.ts', () => {
   let serverUrl: string;
   let altUrl: string;
   let tmpDir: string;
-  const seen: { host: string; path: string; cookie?: string; range?: string; ifRange?: string }[] = [];
+  const seen: { host: string; path: string; cookie?: string; referer?: string; range?: string; ifRange?: string }[] =
+    [];
 
   function serveRanged(
     req: http.IncomingMessage,
@@ -61,6 +71,7 @@ describe('packages/native-host: http.ts', () => {
         host: label,
         path: pathname,
         cookie: req.headers.cookie,
+        referer: req.headers.referer,
         range: req.headers.range,
         ifRange: req.headers['if-range'] as string | undefined,
       });
@@ -74,6 +85,11 @@ describe('packages/native-host: http.ts', () => {
       } else if (pathname === '/cookie-check') {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end(`COOKIE:${req.headers.cookie ?? 'none'}`);
+      } else if (pathname === '/referer-check') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(`REFERER:${req.headers.referer ?? 'none'}`);
+      } else if (pathname === '/redirect-to-alt-referer') {
+        res.writeHead(302, { location: `${altUrl}/referer-check` }).end();
       } else if (pathname === '/redirect-to-alt') {
         res.writeHead(302, { location: `${altUrl}/cookie-check` }).end();
       } else if (pathname === '/redirect-2') {
@@ -559,5 +575,184 @@ describe('packages/native-host: http.ts', () => {
     expect(parseContentRange('bytes 0-9/*')).toEqual({ start: 0, end: 9, total: undefined });
     expect(parseContentRange(null)).toBeUndefined();
     expect(parseContentRange('items 0-9/10')).toBeUndefined();
+  });
+
+  it('rejects non-http URLs on hop 0 across getText, getBuffer, and downloadToFile without calling fetch', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const client = new HttpClient({}, { maxRetries: 2, retryBaseMs: 10, segmentConcurrency: 1 });
+    const signal = new AbortController().signal;
+    const dest = path.join(tmpDir, 'bad-scheme.bin');
+
+    try {
+      for (const badUrl of [
+        'data:text/plain;base64,SGVsbG8=',
+        'file:///etc/passwd',
+        'ftp://example.com/video.mp4',
+        'javascript:alert(1)',
+      ]) {
+        await expect(client.getText(badUrl, signal)).rejects.toMatchObject({
+          code: 'BAD_URL',
+          retryable: false,
+        });
+        await expect(client.getBuffer({ url: badUrl }, signal)).rejects.toMatchObject({
+          code: 'BAD_URL',
+          retryable: false,
+        });
+        await expect(client.downloadToFile({ url: badUrl }, dest, signal)).rejects.toMatchObject({
+          code: 'BAD_URL',
+          retryable: false,
+        });
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      await client.close();
+    }
+  });
+
+  it('applies strict-origin-when-cross-origin Referer policy on hop 0 and redirect hops', async () => {
+    expect(
+      formatReferer('https://user:pass@site.example/watch/42?token=secret#frag', 'https://site.example/video.m3u8'),
+    ).toBe('https://site.example/watch/42?token=secret');
+    expect(
+      formatReferer('https://user:pass@site.example/watch/42?token=secret#frag', 'https://cdn.other.example/seg.ts'),
+    ).toBe('https://site.example/');
+    expect(formatReferer('https://site.example/watch/42', 'http://cdn.other.example/seg.ts')).toBeUndefined();
+    expect(formatReferer('https://site.example/watch/42', 'http://site.example/seg.ts')).toBeUndefined();
+    expect(formatReferer('http://site.example/watch/42?x=1#top', 'http://cdn.other.example/seg.ts')).toBe(
+      'http://site.example/',
+    );
+    expect(formatReferer('http://site.example/watch/42?x=1#top', 'https://cdn.other.example/seg.ts')).toBe(
+      'http://site.example/',
+    );
+
+    const signal = new AbortController().signal;
+    const sameOriginRef = `${serverUrl.replace('http://', 'http://user:pass@')}/watch/1?q=secret#section`;
+    const client = new HttpClient({ referer: sameOriginRef }, { ...defaultOptions });
+
+    // Same-origin: full URL with credentials and fragment stripped.
+    await expect(client.getText(`${serverUrl}/referer-check`, signal)).resolves.toMatchObject({
+      text: `REFERER:${serverUrl}/watch/1?q=secret`,
+    });
+
+    // Cross-origin (HTTP -> HTTP): trimmed to origin only.
+    await expect(client.getText(`${altUrl}/referer-check`, signal)).resolves.toMatchObject({
+      text: `REFERER:${serverUrl}/`,
+    });
+
+    // Cross-origin redirect: hop 0 gets full same-origin referer, hop 1 gets origin only.
+    const before = seen.length;
+    await expect(client.getText(`${serverUrl}/redirect-to-alt-referer`, signal)).resolves.toMatchObject({
+      text: `REFERER:${serverUrl}/`,
+    });
+    const hop0 = seen.slice(before).find((r) => r.path === '/redirect-to-alt-referer');
+    const hop1 = seen.slice(before).find((r) => r.host === 'alt' && r.path === '/referer-check');
+    expect(hop0?.referer).toBe(`${serverUrl}/watch/1?q=secret`);
+    expect(hop1?.referer).toBe(`${serverUrl}/`);
+
+    // HTTPS -> HTTP downgrade: Referer header must be omitted entirely.
+    const httpsRefClient = new HttpClient(
+      { referer: 'https://private.example/watch/99?token=abc' },
+      { ...defaultOptions },
+    );
+    await expect(httpsRefClient.getText(`${serverUrl}/referer-check`, signal)).resolves.toMatchObject({
+      text: 'REFERER:none',
+    });
+  });
+
+  it('blocks DNS lookups resolving to private, loopback, link-local, CGNAT, NAT64, multicast, or reserved IPs without opening a socket', async () => {
+    const port = (server.address() as AddressInfo).port;
+    const blockedCases: { address: string; family: 4 | 6 }[] = [
+      { address: '127.0.0.1', family: 4 },
+      { address: '::1', family: 6 },
+      { address: '10.0.0.5', family: 4 },
+      { address: '192.168.1.10', family: 4 },
+      { address: '169.254.169.254', family: 4 },
+      { address: 'fe80::1', family: 6 },
+      { address: '100.64.0.1', family: 4 },
+      { address: '64:ff9b::c0a8:101', family: 6 },
+      { address: '64:ff9b:1::1', family: 6 },
+      { address: '224.0.0.1', family: 4 },
+      { address: '240.0.0.1', family: 4 },
+      { address: '255.255.255.255', family: 4 },
+      { address: 'ff02::1', family: 6 },
+    ];
+
+    const beforeSeen = seen.length;
+    for (const record of blockedCases) {
+      const dnsLookup = vi.fn(async () => [record]);
+      const client = new HttpClient(
+        {},
+        { maxRetries: 2, retryBaseMs: 10, segmentConcurrency: 1 },
+        {
+          primaryUrl: 'https://public.example/manifest.m3u8',
+          requestTimeoutMs: 2000,
+          dnsLookup,
+        },
+      );
+      try {
+        await expect(
+          client.getText(`http://rebind.example:${port}/text`, new AbortController().signal),
+        ).rejects.toMatchObject({
+          code: 'PRIVATE_ADDRESS_BLOCKED',
+          retryable: false,
+        });
+        // Non-retryable: must not burn retries on a blocked DNS answer.
+        expect(dnsLookup).toHaveBeenCalledTimes(1);
+      } finally {
+        await client.close();
+      }
+    }
+
+    // Mixed public + private DNS records must also be rejected.
+    const mixedLookup = vi.fn(async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '127.0.0.1', family: 4 },
+    ]);
+    const mixedClient = new HttpClient(
+      {},
+      { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 1 },
+      { primaryUrl: 'https://public.example/manifest.m3u8', requestTimeoutMs: 2000, dnsLookup: mixedLookup },
+    );
+    try {
+      await expect(
+        mixedClient.getText(`http://dual.example:${port}/text`, new AbortController().signal),
+      ).rejects.toMatchObject({
+        code: 'PRIVATE_ADDRESS_BLOCKED',
+        retryable: false,
+      });
+    } finally {
+      await mixedClient.close();
+    }
+
+    // Zero connections reached the local server listening on 127.0.0.1.
+    expect(seen.length).toBe(beforeSeen);
+  });
+
+  it('pins the exact IP validated in connect.lookup so DNS cannot rebind between check and connect', async () => {
+    const port = (server.address() as AddressInfo).port;
+    let calls = 0;
+    const dnsLookup = vi.fn(async () => {
+      calls++;
+      // If a second DNS lookup were issued by the socket layer, it would return a different IP.
+      if (calls === 1) return [{ address: '127.0.0.1', family: 4 }];
+      return [{ address: '10.255.255.1', family: 4 }];
+    });
+
+    // Use a custom isBlocked predicate that permits 127.0.0.1 only for this socket-pinning test
+    // while still blocking 10.255.255.1, proving the socket dials the exact pinned IP once.
+    const dispatcher = new Agent({
+      connect: {
+        lookup: createPinnedLookup(dnsLookup, (h) => h === '10.255.255.1') as never,
+      },
+    });
+    try {
+      const res = await fetch(`http://rebind.example:${port}/text`, { dispatcher } as RequestInit);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('Hello VidDock!');
+      expect(dnsLookup).toHaveBeenCalledTimes(1);
+    } finally {
+      await dispatcher.close();
+    }
   });
 });

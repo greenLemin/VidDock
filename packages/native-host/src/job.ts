@@ -329,8 +329,8 @@ export class DownloadJob {
       const size = (await fs.promises.stat(outputPath)).size;
       this.tracker.stage = 'Done';
       this.downloadDone = true;
-      this.setState('completed', { outputPath, outputBytes: size });
       await this.cleanup();
+      this.setState('completed', { outputPath, outputBytes: size });
     } catch (e) {
       // A stop that produced a preserved capture no longer taints later post-processing failures:
       // the download signal stays aborted with reason "stop", but genuine FFmpeg/probe errors must be
@@ -382,239 +382,243 @@ export class DownloadJob {
       primaryUrl: req.tracks[0]?.url,
     });
 
-    // ---- Plan ----
-    this.tracker.stage = 'Reading manifests';
-    this.emit(true);
-    const plans: TrackPlan[] = [];
-    for (let i = 0; i < req.tracks.length; i++) {
-      plans.push(await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
-    }
-    const streams = plans.flatMap((p) => p.streams.map((s) => ({ ...s, label: s.label || p.label })));
-    const single = plans.length === 1 ? plans[0] : undefined;
-    const singleStream = single?.streams.length === 1 ? single.streams[0] : undefined;
-    const keepOriginal = !!(
-      single?.originalExt &&
-      singleStream &&
-      req.container === 'auto' &&
-      req.subtitleMode !== 'embed'
-    );
-    const needsFfmpeg =
-      !(plans.length === 1 && plans[0]?.originalExt && req.container === 'auto' && req.subtitleMode !== 'embed') ||
-      streams.some((s) => !s.direct);
-    if (needsFfmpeg && (!ffmpeg || !ffprobe)) {
-      throw new UserFacingError(
-        'FFmpeg was not found. Install it (macOS: "brew install ffmpeg") and run the VidDock installer again.',
-        'NO_FFMPEG',
+    try {
+      // ---- Plan ----
+      this.tracker.stage = 'Reading manifests';
+      this.emit(true);
+      const plans: TrackPlan[] = [];
+      for (let i = 0; i < req.tracks.length; i++) {
+        plans.push(await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
+      }
+      const streams = plans.flatMap((p) => p.streams.map((s) => ({ ...s, label: s.label || p.label })));
+      const single = plans.length === 1 ? plans[0] : undefined;
+      const singleStream = single?.streams.length === 1 ? single.streams[0] : undefined;
+      const keepOriginal = !!(
+        single?.originalExt &&
+        singleStream &&
+        req.container === 'auto' &&
+        req.subtitleMode !== 'embed'
       );
-    }
+      const needsFfmpeg =
+        !(plans.length === 1 && plans[0]?.originalExt && req.container === 'auto' && req.subtitleMode !== 'embed') ||
+        streams.some((s) => !s.direct);
+      if (needsFfmpeg && (!ffmpeg || !ffprobe)) {
+        throw new UserFacingError(
+          'FFmpeg was not found. Install it (macOS: "brew install ffmpeg") and run the VidDock installer again.',
+          'NO_FFMPEG',
+        );
+      }
 
-    this.isLive = streams.some((s) => s.isLive);
-    const liveMode = req.options.liveMode ?? (this.isLive ? 'dvr' : undefined);
-    if (this.isLive) {
-      this.info = { ...this.info, isLive: true, liveMode };
-    }
+      this.isLive = streams.some((s) => s.isLive);
+      const liveMode = req.options.liveMode ?? (this.isLive ? 'dvr' : undefined);
+      if (this.isLive) {
+        this.info = { ...this.info, isLive: true, liveMode };
+      }
 
-    const allParts: Part[] = streams.flatMap((s) => s.parts);
-    this.tracker.segTotal = allParts.length;
-    const totalDur = Math.max(0, ...plans.map((p) => p.durationSec ?? 0));
-    const expectedDuration = totalDur > 0 ? totalDur : req.expectedDurationSec;
-    this.tracker.weightedStages = !keepOriginal;
-    this.tracker.postProcessIndeterminate =
-      this.isLive ||
-      !(typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 0);
+      const allParts: Part[] = streams.flatMap((s) => s.parts);
+      this.tracker.segTotal = allParts.length;
+      const totalDur = Math.max(0, ...plans.map((p) => p.durationSec ?? 0));
+      const expectedDuration = totalDur > 0 ? totalDur : req.expectedDurationSec;
+      this.tracker.weightedStages = !keepOriginal;
+      this.tracker.postProcessIndeterminate =
+        this.isLive ||
+        !(typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 0);
 
-    // ---- Download ----
-    this.setState('downloading');
-    this.tracker.stage = 'Downloading';
-    let totalSkipped = 0;
-    let livePreserved = false;
-    let warnings: string[] = [];
+      // ---- Download ----
+      this.setState('downloading');
+      this.tracker.stage = 'Downloading';
+      let totalSkipped = 0;
+      let livePreserved = false;
+      let warnings: string[] = [];
 
-    if (this.isLive && (liveMode === 'duration' || liveMode === 'until_stopped')) {
-      try {
-        await this.downloadLiveStream(streams, client, signal);
-      } catch (e) {
-        if (this.isTerminalAbort(e)) throw e;
-        if (this.isLive && (signal.aborted || this.stopped)) {
-          livePreserved = true;
-        } else {
-          throw e;
+      if (this.isLive && (liveMode === 'duration' || liveMode === 'until_stopped')) {
+        try {
+          await this.downloadLiveStream(streams, client, signal);
+        } catch (e) {
+          if (this.isTerminalAbort(e)) throw e;
+          if (this.isLive && (signal.aborted || this.stopped)) {
+            livePreserved = true;
+          } else {
+            throw e;
+          }
+        }
+      } else {
+        try {
+          const { skippedParts } = await this.downloadParts(allParts, client, signal);
+          totalSkipped += skippedParts.size;
+        } catch (e) {
+          if (this.isTerminalAbort(e)) throw e;
+          if (this.isLive && (signal.aborted || this.stopped)) {
+            livePreserved = true;
+          } else {
+            throw e;
+          }
         }
       }
-    } else {
-      try {
-        const { skippedParts } = await this.downloadParts(allParts, client, signal);
-        totalSkipped += skippedParts.size;
-      } catch (e) {
-        if (this.isTerminalAbort(e)) throw e;
-        if (this.isLive && (signal.aborted || this.stopped)) {
-          livePreserved = true;
-        } else {
-          throw e;
-        }
-      }
-    }
 
-    if (this.isLive && (signal.aborted || this.stopped || livePreserved)) {
-      livePreserved = true;
+      if (this.isLive && (signal.aborted || this.stopped || livePreserved)) {
+        livePreserved = true;
+        for (const s of streams) {
+          const preserved: Part[] = [];
+          for (const p of s.parts) {
+            try {
+              if ((await fs.promises.stat(p.dest)).size > 0) preserved.push(p);
+            } catch {
+              // part missing or unreadable
+            }
+          }
+          s.parts = preserved;
+          if (s.parts.length === 0) {
+            if (this.abortReason === 'cancel' || signal.reason === 'cancel') {
+              throw new AbortedError('Cancelled');
+            }
+            if (this.abortReason === 'pause' || signal.reason === 'pause') {
+              throw new AbortedError('paused');
+            }
+            throw new UserFacingError('No media segments were downloaded before stopping', 'NO_SEGMENTS');
+          }
+        }
+        warnings.push('Recording stopped; partial capture preserved.');
+        // From this point the capture is safe. A stop must not keep coloring later failures as pauses.
+        this.stopFinalized = true;
+        if (this.abortReason === 'stop') this.abortReason = undefined;
+      }
+
+      // Live post-processing gets its own signal before assembly: a stop may arrive while the last
+      // segments are being concatenated, and a later cancel/pause/shutdown must still prevent publish.
+      const procSignal = this.isLive ? this.liveProcessingSignal() : signal;
+      const assemble = this.ctx.assemble ?? assembleStream;
+
+      let assembleSkipped = 0;
       for (const s of streams) {
-        const preserved: Part[] = [];
-        for (const p of s.parts) {
-          try {
-            if ((await fs.promises.stat(p.dest)).size > 0) preserved.push(p);
-          } catch {
-            // part missing or unreadable
+        const res = await assemble(s);
+        assembleSkipped += res.skippedParts;
+      }
+      this.downloadDone = true;
+
+      // A stop can arrive after the preserve check (for example during assembly after a natural live
+      // end). It still means "finalize what we have" and must not be treated as a pause.
+      if (this.isLive && (this.abortReason === 'stop' || (this.stopped && this.abortReason === undefined))) {
+        livePreserved = true;
+        this.stopFinalized = true;
+        this.abortReason = undefined;
+      }
+      this.assertNotAborted();
+
+      const finalSkipped = Math.max(totalSkipped, assembleSkipped);
+      if (finalSkipped > 0 && !livePreserved) {
+        const percent = Math.round((finalSkipped / Math.max(1, allParts.length)) * 100);
+        warnings.push(
+          `Missing ${finalSkipped} of ${allParts.length} media segments (${percent}%). Captured output may contain playback stutters at missing segment boundaries.`,
+        );
+      }
+
+      // ---- Subtitles ----
+      const subs = await this.fetchSubtitles(client, procSignal);
+
+      // ---- Process ----
+      this.tracker.stage = 'Processing';
+      this.tracker.processFraction = 0;
+      this.setState('processing');
+      const finalBase = sanitizeFilename(req.fileName || req.title || 'video');
+
+      let finalTmp: string;
+      let ext: string;
+      let inputs: MuxInput[] = [];
+      if (keepOriginal && single && singleStream) {
+        finalTmp = singleStream.file;
+        ext = single.originalExt as string;
+      } else {
+        inputs = await this.probeInputs(streams, ffprobe as string, procSignal);
+        const embed = req.subtitleMode === 'embed' ? subs : [];
+        const choice = chooseContainer(req.container, inputs, req.layout);
+        if (choice.note) warnings.push(choice.note);
+        ext = choice.ext;
+        finalTmp = path.join(this.workDir, `output.${ext}`);
+        const muxArgs = buildMuxArgs({
+          inputs,
+          subtitles: embed,
+          choice,
+          output: finalTmp,
+          title: req.title,
+          layout: req.layout,
+        });
+        const args = ['-progress', 'pipe:1', ...muxArgs];
+        let lastEmittedFraction = 0;
+        const onFfmpegProgress = (outTimeSec: number) => {
+          if (this.tracker.postProcessIndeterminate || !expectedDuration || expectedDuration <= 0) return;
+          const frac = Math.min(1, Math.max(0, outTimeSec / expectedDuration));
+          if (frac > this.tracker.processFraction) {
+            this.tracker.processFraction = frac;
+            const force = frac - lastEmittedFraction >= 0.05;
+            if (force) lastEmittedFraction = frac;
+            this.emit(force);
           }
+        };
+        const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal, onFfmpegProgress);
+        if (r.code !== 0) {
+          throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${lastLine(r.stderr)}`, 'FFMPEG_FAILED');
         }
-        s.parts = preserved;
-        if (s.parts.length === 0) {
-          if (this.abortReason === 'cancel' || signal.reason === 'cancel') {
-            throw new AbortedError('Cancelled');
-          }
-          if (this.abortReason === 'pause' || signal.reason === 'pause') {
-            throw new AbortedError('paused');
-          }
-          throw new UserFacingError('No media segments were downloaded before stopping', 'NO_SEGMENTS');
+        if (!this.tracker.postProcessIndeterminate && this.tracker.processFraction < 1) {
+          this.tracker.processFraction = 1;
+          this.emit(true);
         }
       }
-      warnings.push('Recording stopped; partial capture preserved.');
-      // From this point the capture is safe. A stop must not keep coloring later failures as pauses.
-      this.stopFinalized = true;
-      if (this.abortReason === 'stop') this.abortReason = undefined;
-    }
 
-    // Live post-processing gets its own signal before assembly: a stop may arrive while the last
-    // segments are being concatenated, and a later cancel/pause/shutdown must still prevent publish.
-    const procSignal = this.isLive ? this.liveProcessingSignal() : signal;
-    const assemble = this.ctx.assemble ?? assembleStream;
-
-    let assembleSkipped = 0;
-    for (const s of streams) {
-      const res = await assemble(s);
-      assembleSkipped += res.skippedParts;
-    }
-    this.downloadDone = true;
-
-    // A stop can arrive after the preserve check (for example during assembly after a natural live
-    // end). It still means "finalize what we have" and must not be treated as a pause.
-    if (this.isLive && (this.abortReason === 'stop' || (this.stopped && this.abortReason === undefined))) {
-      livePreserved = true;
-      this.stopFinalized = true;
-      this.abortReason = undefined;
-    }
-    this.assertNotAborted();
-
-    const finalSkipped = Math.max(totalSkipped, assembleSkipped);
-    if (finalSkipped > 0 && !livePreserved) {
-      const percent = Math.round((finalSkipped / Math.max(1, allParts.length)) * 100);
-      warnings.push(
-        `Missing ${finalSkipped} of ${allParts.length} media segments (${percent}%). Captured output may contain playback stutters at missing segment boundaries.`,
-      );
-    }
-
-    // ---- Subtitles ----
-    const subs = await this.fetchSubtitles(client, procSignal);
-
-    // ---- Process ----
-    this.tracker.stage = 'Processing';
-    this.tracker.processFraction = 0;
-    this.setState('processing');
-    const finalBase = sanitizeFilename(req.fileName || req.title || 'video');
-
-    let finalTmp: string;
-    let ext: string;
-    let inputs: MuxInput[] = [];
-    if (keepOriginal && single && singleStream) {
-      finalTmp = singleStream.file;
-      ext = single.originalExt as string;
-    } else {
-      inputs = await this.probeInputs(streams, ffprobe as string, procSignal);
-      const embed = req.subtitleMode === 'embed' ? subs : [];
-      const choice = chooseContainer(req.container, inputs, req.layout);
-      if (choice.note) warnings.push(choice.note);
-      ext = choice.ext;
-      finalTmp = path.join(this.workDir, `output.${ext}`);
-      const muxArgs = buildMuxArgs({
-        inputs,
-        subtitles: embed,
-        choice,
-        output: finalTmp,
-        title: req.title,
-        layout: req.layout,
-      });
-      const args = ['-progress', 'pipe:1', ...muxArgs];
-      let lastEmittedFraction = 0;
-      const onFfmpegProgress = (outTimeSec: number) => {
-        if (this.tracker.postProcessIndeterminate || !expectedDuration || expectedDuration <= 0) return;
-        const frac = Math.min(1, Math.max(0, outTimeSec / expectedDuration));
-        if (frac > this.tracker.processFraction) {
-          this.tracker.processFraction = frac;
-          const force = frac - lastEmittedFraction >= 0.05;
-          if (force) lastEmittedFraction = frac;
-          this.emit(force);
-        }
-      };
-      const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal, onFfmpegProgress);
-      if (r.code !== 0) {
-        throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${lastLine(r.stderr)}`, 'FFMPEG_FAILED');
+      // ---- Verify ----
+      this.tracker.stage = 'Verifying';
+      this.tracker.verifyFraction = 0;
+      this.setState('verifying');
+      if (ffmpeg && ffprobe) {
+        const p = inputs.length > 0 ? inputs : await this.probeInputs(streams, ffprobe, procSignal);
+        const expectVideo = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'video'));
+        const expectAudio = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'));
+        const v = await verifyOutput(
+          { ffmpeg, ffprobe },
+          finalTmp,
+          {
+            video: expectVideo,
+            audio: expectAudio,
+            durationSec: this.isLive ? undefined : expectedDuration,
+            skippedSegments: finalSkipped,
+          },
+          procSignal,
+        );
+        warnings = [...warnings, ...v.warnings];
+      } else {
+        warnings.push('FFmpeg not available: output was not verified');
       }
-      if (!this.tracker.postProcessIndeterminate && this.tracker.processFraction < 1) {
-        this.tracker.processFraction = 1;
+      if (!this.tracker.postProcessIndeterminate) {
+        this.tracker.verifyFraction = 1;
         this.emit(true);
       }
-    }
 
-    // ---- Verify ----
-    this.tracker.stage = 'Verifying';
-    this.tracker.verifyFraction = 0;
-    this.setState('verifying');
-    if (ffmpeg && ffprobe) {
-      const p = inputs.length > 0 ? inputs : await this.probeInputs(streams, ffprobe, procSignal);
-      const expectVideo = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'video'));
-      const expectAudio = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'));
-      const v = await verifyOutput(
-        { ffmpeg, ffprobe },
-        finalTmp,
-        {
-          video: expectVideo,
-          audio: expectAudio,
-          durationSec: this.isLive ? undefined : expectedDuration,
-          skippedSegments: finalSkipped,
-        },
-        procSignal,
-      );
-      warnings = [...warnings, ...v.warnings];
-    } else {
-      warnings.push('FFmpeg not available: output was not verified');
-    }
-    if (!this.tracker.postProcessIndeterminate) {
-      this.tracker.verifyFraction = 1;
-      this.emit(true);
-    }
-
-    // ---- Publish ----
-    // Processing/verification can finish just before a cancel/pause lands; never publish in that case.
-    this.assertNotAborted();
-    const finalPath = await publishReservedOutput(finalTmp, outDir, finalBase, ext);
-    if (req.subtitleMode === 'separate') {
-      for (const s of subs) {
-        const lang = sanitizeFilename(s.language || s.label || 'sub', 20);
-        const target = await reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
-        try {
-          await moveFile(s.file, target);
-        } catch (e) {
+      // ---- Publish ----
+      // Processing/verification can finish just before a cancel/pause lands; never publish in that case.
+      this.assertNotAborted();
+      const finalPath = await publishReservedOutput(finalTmp, outDir, finalBase, ext);
+      if (req.subtitleMode === 'separate') {
+        for (const s of subs) {
+          const lang = sanitizeFilename(s.language || s.label || 'sub', 20);
+          const target = await reserveFile(outDir, `${path.basename(finalPath, `.${ext}`)}.${lang}`, 'vtt');
           try {
-            await fs.promises.rm(target, { force: true });
-          } catch {
-            /* best-effort cleanup of the reservation */
+            await moveFile(s.file, target);
+          } catch (e) {
+            try {
+              await fs.promises.rm(target, { force: true });
+            } catch {
+              /* best-effort cleanup of the reservation */
+            }
+            throw e;
           }
-          throw e;
         }
       }
+      const mergedWarnings = Array.from(new Set([...(this.info.warnings ?? []), ...warnings]));
+      if (mergedWarnings.length) this.info = { ...this.info, warnings: mergedWarnings };
+      return finalPath;
+    } finally {
+      await client.close().catch(() => {});
     }
-    const mergedWarnings = Array.from(new Set([...(this.info.warnings ?? []), ...warnings]));
-    if (mergedWarnings.length) this.info = { ...this.info, warnings: mergedWarnings };
-    return finalPath;
   }
 
   private async probeInputs(streams: StreamPlan[], ffprobe: string, signal: AbortSignal): Promise<MuxInput[]> {
