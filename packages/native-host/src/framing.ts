@@ -112,6 +112,7 @@ function safeRealpath(p: string): string {
 }
 
 export function isInside(child: string, parent: string): boolean {
+  if (!path.isAbsolute(child) || !path.isAbsolute(parent)) return false;
   const rel = path.relative(parent, child);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
