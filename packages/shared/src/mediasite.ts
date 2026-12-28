@@ -33,13 +33,6 @@ export function isMediasiteUrl(url: string): boolean {
   return !!u && /\/mediasite\//i.test(u.pathname);
 }
 
-export function mediasitePresentationId(url: string): string | undefined {
-  const u = parseUrl(url);
-  if (!u) return undefined;
-  const m = /\/Play\/([0-9a-f]{32}[0-9a-f]*)/i.exec(u.pathname);
-  return m?.[1];
-}
-
 export const AUDIO_EXT = /\.(m4a|aac|mp3|ogg|oga|wav|flac|opus|weba)(\?|$)/i;
 
 export function isAudioUrlOrMime(mime?: string, url?: string): boolean {

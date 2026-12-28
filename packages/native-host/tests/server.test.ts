@@ -188,30 +188,24 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       expect(rpcReplies()[0]!.ok).toBe(true);
       expect(rpcReplies()[0]!.data?.protocol).toBe(3);
 
-      // 2. tasks.list command
-      await server.handle({ id: 'req_2', type: 'tasks.list' });
-      expect(rpcReplies()[1]!.id).toBe('req_2');
-      expect(rpcReplies()[1]!.ok).toBe(true);
-      expect(Array.isArray(rpcReplies()[1]!.data)).toBe(true);
-
-      // 3. config command
+      // 2. config command
       await server.handle({ id: 'req_3', type: 'config', maxSimultaneous: 5 });
-      expect(rpcReplies()[2]!.id).toBe('req_3');
-      expect(rpcReplies()[2]!.ok).toBe(true);
+      expect(rpcReplies()[1]!.id).toBe('req_3');
+      expect(rpcReplies()[1]!.ok).toBe(true);
 
-      // 4. diagnostics command
+      // 3. diagnostics command
       await server.handle({ id: 'req_4', type: 'diagnostics' });
-      expect(rpcReplies()[3]!.id).toBe('req_4');
-      expect(rpcReplies()[3]!.data?.tasks).toBe(0);
+      expect(rpcReplies()[2]!.id).toBe('req_4');
+      expect(rpcReplies()[2]!.data?.tasks).toBe(0);
 
-      // 5. cache.info and cache.clear
+      // 4. cache.info and cache.clear
       await server.handle({ id: 'req_5', type: 'cache.info' });
-      expect(rpcReplies()[4]!.ok).toBe(true);
+      expect(rpcReplies()[3]!.ok).toBe(true);
 
       await server.handle({ id: 'req_6', type: 'cache.clear' });
-      expect(rpcReplies()[5]!.ok).toBe(true);
+      expect(rpcReplies()[4]!.ok).toBe(true);
 
-      // 6. Download start, pause, resume, cancel, remove
+      // 5. Download start, pause, resume, cancel, remove
       await server.handle({
         id: 'req_dl_1',
         type: 'download.start',

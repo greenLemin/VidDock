@@ -298,7 +298,7 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       await Promise.resolve();
 
       // Dispatch 2 concurrent RPC requests
-      const p1 = client.sendRequest({ type: 'tasks.list' });
+      const p1 = client.sendRequest({ type: 'cache.info' });
       const p2 = client.sendRequest({ type: 'diagnostics' });
 
       // Simulate abrupt port disconnection (e.g. native host crashed)

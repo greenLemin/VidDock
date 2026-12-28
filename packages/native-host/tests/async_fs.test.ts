@@ -117,7 +117,7 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
     expect(fs.existsSync(staleDir)).toBe(false);
   });
 
-  it('keeps concurrent tasks.list RPCs unblocked and event-loop delay low under heavy concurrent fs load', async () => {
+  it('keeps concurrent config RPCs unblocked and event-loop delay low under heavy concurrent fs load', async () => {
     const homeDir = path.join(tmpRoot, 'bench-home');
     const workRoot = path.join(homeDir, 'work-v2');
     const dlDir = path.join(tmpRoot, 'bench-dl');
@@ -162,14 +162,14 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const host = new HostServer(stdin, stdout, { home: homeDir });
-    const pending = new Map<string, { resolve: (r: { latencyMs: number }) => void; sentAt: number }>();
+    const pending = new Map<string, { resolve: (r: { latencyMs: number; ok?: boolean }) => void; sentAt: number }>();
     const decoder = new MessageDecoder(
       (msg) => {
-        const m = msg as { type?: string; id?: string };
+        const m = msg as { type?: string; id?: string; ok?: boolean };
         if (m.type === 'reply' && m.id && pending.has(m.id)) {
           const entry = pending.get(m.id)!;
           pending.delete(m.id);
-          entry.resolve({ latencyMs: performance.now() - entry.sentAt });
+          entry.resolve({ latencyMs: performance.now() - entry.sentAt, ok: m.ok });
         }
       },
       (err) => {
@@ -180,14 +180,14 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
     const startPromise = host.start();
 
     let rpcSeq = 0;
-    const sendRpcPair = (firstType: string, secondType: string) => {
+    const sendRpcPair = (firstType: string, secondMsg: Record<string, unknown>) => {
       const id1 = `rpc_${++rpcSeq}`;
       const id2 = `rpc_${++rpcSeq}`;
       const sentAt = performance.now();
-      const p1 = new Promise<{ latencyMs: number }>((resolve) => pending.set(id1, { resolve, sentAt }));
-      const p2 = new Promise<{ latencyMs: number }>((resolve) => pending.set(id2, { resolve, sentAt }));
+      const p1 = new Promise<{ latencyMs: number; ok?: boolean }>((resolve) => pending.set(id1, { resolve, sentAt }));
+      const p2 = new Promise<{ latencyMs: number; ok?: boolean }>((resolve) => pending.set(id2, { resolve, sentAt }));
       stdin.write(
-        Buffer.concat([encodeMessage({ id: id1, type: firstType }), encodeMessage({ id: id2, type: secondType })]),
+        Buffer.concat([encodeMessage({ id: id1, type: firstType }), encodeMessage({ id: id2, ...secondMsg })]),
       );
       return Promise.all([p1, p2]);
     };
@@ -208,7 +208,7 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
     try {
       const client = new HttpClient({}, { segmentConcurrency: 4, maxRetries: 0, retryBaseMs: 10 });
       const ac = new AbortController();
-      const tasksListLatencies: number[] = [];
+      const configLatencies: number[] = [];
 
       const dlWork = Promise.all(
         Array.from({ length: 30 }, (_, i) =>
@@ -227,12 +227,14 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
       });
       const cacheAndRpcWork = (async () => {
         for (let i = 0; i < 3; i++) {
-          const [, listRes] = await sendRpcPair('cache.info', 'tasks.list');
-          tasksListLatencies.push(listRes.latencyMs);
+          const [, cfgRes] = await sendRpcPair('cache.info', { type: 'config', maxSimultaneous: 3 });
+          expect(cfgRes.ok).toBe(true);
+          configLatencies.push(cfgRes.latencyMs);
         }
         await publishReservedOutput(bigSrc, outDir, 'big_out', 'mp4');
-        const [, listRes] = await sendRpcPair('cache.clear', 'tasks.list');
-        tasksListLatencies.push(listRes.latencyMs);
+        const [, cfgRes] = await sendRpcPair('cache.clear', { type: 'config', maxSimultaneous: 3 });
+        expect(cfgRes.ok).toBe(true);
+        configLatencies.push(cfgRes.latencyMs);
       })();
 
       await Promise.all([dlWork, asmWork, cacheAndRpcWork]);
@@ -242,9 +244,9 @@ describe('Async fs.promises migration: regressions, EXDEV fallback, and event-lo
       expect(fs.existsSync(path.join(asmDir, 'stream.ts'))).toBe(true);
       expect(fs.existsSync(path.join(outDir, 'big_out.mp4'))).toBe(true);
       expect(fs.existsSync(bigSrc)).toBe(false);
-      // Concurrent tasks.list replies must not be blocked behind cache.info / cache.clear
-      const maxTasksListMs = Math.max(...tasksListLatencies);
-      expect(maxTasksListMs).toBeLessThan(25);
+      // Concurrent config replies must not be blocked behind cache.info / cache.clear
+      const maxConfigMs = Math.max(...configLatencies);
+      expect(maxConfigMs).toBeLessThan(25);
     } finally {
       h.disable();
       stdin.end();

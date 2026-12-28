@@ -9,7 +9,6 @@ import {
   emptyProgress,
   isActive,
   isTerminal,
-  occupiesSlot,
   sanitizeFilename,
 } from '@viddock/shared';
 import { mediaStore } from '../src/background/media_store.ts';
@@ -228,33 +227,25 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       expect(coordinator.getTask(taskId)!.error).toBeUndefined();
     });
 
-    it('correctly tracks slot occupancy and active state properties', () => {
+    it('correctly tracks active and terminal state properties', () => {
       expect(isActive('queued')).toBe(false);
-      expect(occupiesSlot('queued')).toBe(false);
       expect(isTerminal('queued')).toBe(false);
 
       expect(isActive('preparing')).toBe(true);
-      expect(occupiesSlot('preparing')).toBe(true);
 
       expect(isActive('downloading')).toBe(true);
-      expect(occupiesSlot('downloading')).toBe(true);
 
       expect(isActive('processing')).toBe(true);
-      expect(occupiesSlot('processing')).toBe(true);
 
       expect(isActive('verifying')).toBe(true);
-      expect(occupiesSlot('verifying')).toBe(true);
 
       expect(isActive('completed')).toBe(false);
-      expect(occupiesSlot('completed')).toBe(false);
       expect(isTerminal('completed')).toBe(true);
 
       expect(isActive('failed')).toBe(false);
-      expect(occupiesSlot('failed')).toBe(false);
       expect(isTerminal('failed')).toBe(true);
 
       expect(isActive('cancelled')).toBe(false);
-      expect(occupiesSlot('cancelled')).toBe(false);
       expect(isTerminal('cancelled')).toBe(true);
     });
   });

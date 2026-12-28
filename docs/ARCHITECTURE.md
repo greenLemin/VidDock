@@ -141,7 +141,6 @@ All communication follows an asynchronous request-response pattern identified by
 - `hello`: Handshake probe. Requests host version, platform, default download directory, and detected FFmpeg/ffprobe paths.
 - `download.start`: Submits a fully parsed download job (`NativeDownloadRequest`) specifying media tracks, segment URLs, headers, output filename, and composition layout.
 - `download.pause` / `download.resume` / `download.cancel` / `download.remove`: Controls execution of a specific task by `taskId`.
-- `tasks.list`: Retrieves an array of all active and historical download jobs.
 - `file.reveal` / `file.open`: Instructs the host to reveal the downloaded file in the OS file manager (Finder on macOS, Explorer on Windows, `xdg-open` elsewhere) or open it in the default system media player.
 - `config`: Configures host runtime parameters, such as `maxSimultaneous` parallel downloads.
 

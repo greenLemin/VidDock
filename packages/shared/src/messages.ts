@@ -19,8 +19,6 @@ export interface StartDownloadParams {
   audioId?: string;
   subtitleIds?: string[];
   container?: Settings['container'];
-  /** Download every feed of a presentation group into one multi-track file. */
-  mergeGroup?: boolean;
   /** Dual-stream layout for multi-track presentations (default: multi-track). */
   layout?: DualStreamLayout;
   liveMode?: LiveMode;

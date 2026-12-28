@@ -3,14 +3,7 @@ import { parseAttributes, isMasterPlaylist, parseHls } from '../src/hls.ts';
 import { describeHls, describeDash } from '../src/describe.ts';
 import { DASH_LIMITS, parseMpd } from '../src/dash.ts';
 import { qualityLabel, sortQualities, dedupeQualities, pickQuality } from '../src/quality.ts';
-import {
-  isRetryableStatus,
-  backoffDelay,
-  parseRetryAfter,
-  formatBytes,
-  formatDuration,
-  formatRate,
-} from '../src/util.ts';
+import { isRetryableStatus, backoffDelay, parseRetryAfter, formatBytes } from '../src/util.ts';
 import {
   isHttpUrl,
   parseUrl,
@@ -333,20 +326,6 @@ describe('Utility functions (packages/shared/src/util.ts)', () => {
     expect(formatBytes(2048)).toBe('2.00 KB');
     expect(formatBytes(15 * 1024 * 1024)).toBe('15.0 MB');
     expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe('2.00 GB');
-  });
-
-  it('formatDuration formats timestamps', () => {
-    expect(formatDuration(undefined)).toBe('—');
-    expect(formatDuration(-5)).toBe('—');
-    expect(formatDuration(45)).toBe('0:45');
-    expect(formatDuration(125)).toBe('2:05');
-    expect(formatDuration(3665)).toBe('1:01:05');
-  });
-
-  it('formatRate formats transfer speeds', () => {
-    expect(formatRate(undefined)).toBe('—');
-    expect(formatRate(0)).toBe('—');
-    expect(formatRate(1024 * 1024)).toBe('1.00 MB/s');
   });
 });
 

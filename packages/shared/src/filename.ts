@@ -60,14 +60,3 @@ export function applyFilenameTemplate(template: string, vars: TemplateVars): str
     .trim();
   return sanitizeFilename(cleaned || vars.title);
 }
-
-/** Make `base.ext` unique given a predicate telling whether a name already exists. */
-export function uniqueName(base: string, ext: string, exists: (name: string) => boolean): string {
-  let name = `${base}.${ext}`;
-  let i = 1;
-  while (exists(name)) {
-    i += 1;
-    name = `${base} (${i}).${ext}`;
-  }
-  return name;
-}
