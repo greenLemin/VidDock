@@ -1034,13 +1034,18 @@ export class TaskCoordinator {
       else delete request.headers.referer;
     }
 
+    delete request.headers.cookie;
+    if (this.settings.useCookies === false) {
+      delete request.headers.cookies;
+      return;
+    }
+
     // HLS playlists can reference key/init/rendition origins that the host then fetches.
     // DASH manifests are intentionally excluded: their refs are representation ids.
     const cookies = await collectCookiesForRequest(
       requestUrlsForDownload(request),
       hlsManifestUrlsForDownload(request),
     );
-    delete request.headers.cookie;
     if (Object.keys(cookies).length > 0) {
       request.headers.cookies = cookies;
     } else {
@@ -2230,7 +2235,9 @@ export class TaskCoordinator {
     if (!this.settings.notifications) return;
     if (task.state === 'cancelled' || this.cancelledByUser.has(task.id)) return;
     try {
-      if (typeof chrome === 'undefined' || !chrome.notifications) return;
+      if (typeof chrome === 'undefined' || !chrome.notifications || typeof chrome.notifications.create !== 'function') {
+        return;
+      }
       const isSuccess = task.state === 'completed';
       const notificationId = `viddock_${task.id}`;
       const options: chrome.notifications.NotificationOptions<true> = {

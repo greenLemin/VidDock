@@ -463,6 +463,10 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       expect(manifest.permissions).not.toContain('declarativeNetRequest');
       expect(manifest.permissions).toContain('nativeMessaging');
       expect(manifest.permissions).toContain('downloads');
+      expect(manifest.permissions).not.toContain('notifications');
+      expect(manifest.permissions).not.toContain('scripting');
+      expect(manifest.optional_permissions).toContain('notifications');
+      expect(manifest.optional_permissions).toContain('scripting');
       expect(manifest.host_permissions).toContain('<all_urls>');
 
       // Content scripts

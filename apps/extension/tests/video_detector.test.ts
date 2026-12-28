@@ -636,5 +636,40 @@ describe('apps/extension: video_detector.ts', () => {
 
       expect(mockObserver.disconnect).toHaveBeenCalled();
     });
+
+    it('calls reset() when receiving a rescan runtime message', () => {
+      let messageListener: ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => void) | null =
+        null;
+      (globalThis as Record<string, unknown>).chrome = {
+        runtime: {
+          onMessage: {
+            addListener: vi.fn((fn) => {
+              messageListener = fn;
+            }),
+          },
+          sendMessage: vi.fn(),
+        },
+      };
+
+      const doc = createMockElement('document');
+      const mockWin = {
+        document: doc,
+        location: { href: 'https://example.com/watch' },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as Window;
+
+      const detector = initVideoDetector(mockWin, doc as unknown as Document);
+      expect(detector).not.toBeNull();
+      expect(messageListener).not.toBeNull();
+
+      const resetSpy = vi.spyOn(detector!, 'reset');
+      const sendResponse = vi.fn();
+      messageListener!({ type: 'rescan' }, {}, sendResponse);
+
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      expect(sendResponse).toHaveBeenCalledWith({ ok: true });
+      detector!.stop();
+    });
   });
 });

@@ -77,6 +77,7 @@ const settings = {
   directViaChrome: true,
   minDirectBytes: 262144,
   dualStreamLayout: 'side-by-side',
+  useCookies: true,
   segmentToleranceRate: 0.02,
 };
 

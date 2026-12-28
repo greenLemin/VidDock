@@ -38,16 +38,8 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": [
-    "storage",
-    "webRequest",
-    "cookies",
-    "scripting",
-    "nativeMessaging",
-    "downloads",
-    "alarms",
-    "notifications"
-  ],
+  "permissions": ["storage", "webRequest", "cookies", "nativeMessaging", "downloads", "alarms"],
+  "optional_permissions": ["notifications", "scripting"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [
     {

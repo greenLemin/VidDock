@@ -205,5 +205,50 @@ describe('apps/extension: mediasite_detector.ts', () => {
       const second = initMediasiteDetector(mockWin);
       expect(second).toBe(first);
     });
+
+    it('calls reset() when receiving a rescan runtime message', () => {
+      let messageListener: ((msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => void) | null =
+        null;
+      (globalThis as Record<string, unknown>).chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn: (msg: unknown, sender: unknown, sendResponse: (res: unknown) => void) => void) => {
+              messageListener = fn;
+            },
+          },
+          sendMessage: () => {},
+        },
+      };
+
+      const mockWin = {
+        document: {
+          readyState: 'complete',
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        },
+        location: { href: 'https://university.edu/Mediasite/Play/chem102' },
+        addEventListener: () => {},
+      } as unknown as Window;
+
+      const detector = initMediasiteDetector(mockWin);
+      expect(detector).not.toBeNull();
+      expect(messageListener).not.toBeNull();
+
+      let resetCount = 0;
+      const origReset = detector!.reset.bind(detector!);
+      detector!.reset = () => {
+        resetCount++;
+        origReset();
+      };
+
+      let reply: unknown = null;
+      messageListener!({ type: 'rescan' }, {}, (res) => {
+        reply = res;
+      });
+
+      expect(resetCount).toBe(1);
+      expect(reply).toEqual({ ok: true });
+      detector!.stop();
+    });
   });
 });

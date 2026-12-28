@@ -186,7 +186,7 @@ export class MediaSniffer {
     await mediaStore.updateTabBadge(activeInfo.tabId);
   };
 
-  onBeforeRequest = (details: chrome.webRequest.WebRequestBodyDetails): void => {
+  onBeforeRequest = (details: chrome.webRequest.WebRequestDetails): void => {
     if (details.tabId <= 0 || !details.url) return;
     const url = details.url;
 

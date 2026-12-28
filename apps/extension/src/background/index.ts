@@ -16,6 +16,7 @@ taskCoordinator.init().catch(() => {});
 
 let chromeListenersRegistered = false;
 let webRequestListenersRegistered = false;
+let notificationListenersRegistered = false;
 
 /** Privileged request types may only come from VidDock's own extension pages, never content scripts. */
 const PRIVILEGED_REQUEST_TYPES: ReadonlySet<BgRequest['type']> = new Set<BgRequest['type']>([
@@ -72,11 +73,10 @@ export function registerWebRequestListeners(): void {
   if (typeof chrome === 'undefined' || !chrome.webRequest) return;
 
   if (chrome.webRequest.onBeforeRequest) {
-    chrome.webRequest.onBeforeRequest.addListener(
-      sniffer.onBeforeRequest,
-      { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media'] },
-      ['requestBody'],
-    );
+    chrome.webRequest.onBeforeRequest.addListener(sniffer.onBeforeRequest, {
+      urls: ['<all_urls>'],
+      types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media'],
+    });
   }
 
   if (chrome.webRequest.onHeadersReceived) {
@@ -90,6 +90,41 @@ export function registerWebRequestListeners(): void {
   }
 
   webRequestListenersRegistered = true;
+}
+
+/** Register optional notification click handlers once the notifications permission is available. */
+export function registerNotificationListeners(): void {
+  if (notificationListenersRegistered) return;
+  if (typeof chrome === 'undefined' || !chrome.notifications) return;
+
+  let attached = false;
+  if (chrome.notifications.onClicked?.addListener) {
+    chrome.notifications.onClicked.addListener(handleNotificationClick);
+    attached = true;
+  }
+
+  if (chrome.notifications.onButtonClicked?.addListener) {
+    chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
+      void handleNotificationButtonClick(notificationId, buttonIndex);
+    });
+    attached = true;
+  }
+
+  if (attached) {
+    notificationListenersRegistered = true;
+  }
+}
+
+export function handlePermissionsAdded(permissions: chrome.permissions.Permissions): void {
+  if (permissions.permissions?.includes('notifications')) {
+    registerNotificationListeners();
+  }
+}
+
+export function handlePermissionsRemoved(permissions: chrome.permissions.Permissions): void {
+  if (permissions.permissions?.includes('notifications')) {
+    notificationListenersRegistered = false;
+  }
 }
 
 // 2. Synchronous Top-Level Event Listeners (Manifest V3 Compliance)
@@ -109,14 +144,14 @@ if (typeof chrome !== 'undefined') {
     registerWebRequestListeners();
   }
 
-  if (chrome.notifications?.onClicked) {
-    chrome.notifications.onClicked.addListener(handleNotificationClick);
+  registerNotificationListeners();
+
+  if (chrome.permissions?.onAdded?.addListener) {
+    chrome.permissions.onAdded.addListener(handlePermissionsAdded);
   }
 
-  if (chrome.notifications?.onButtonClicked) {
-    chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
-      void handleNotificationButtonClick(notificationId, buttonIndex);
-    });
+  if (chrome.permissions?.onRemoved?.addListener) {
+    chrome.permissions.onRemoved.addListener(handlePermissionsRemoved);
   }
 
   if (chrome.runtime?.onConnect) {
@@ -302,14 +337,29 @@ export function handleRuntimeMessage(
             break;
           }
           await mediaStore.clearTabMedia(req.tabId);
-          try {
-            if (typeof chrome !== 'undefined' && chrome.scripting?.executeScript) {
-              await chrome.scripting.executeScript({
-                target: { tabId: req.tabId, allFrames: true },
-                files: ['content_video.js', 'content_mediasite.js'],
-              });
+          let delivered = false;
+          if (typeof chrome !== 'undefined' && typeof chrome.tabs?.sendMessage === 'function') {
+            try {
+              await chrome.tabs.sendMessage(req.tabId, { type: 'rescan' });
+              delivered = true;
+            } catch {
+              delivered = false;
             }
-          } catch {}
+          }
+          if (!delivered && typeof chrome !== 'undefined' && chrome.scripting?.executeScript) {
+            try {
+              const hasScripting =
+                typeof chrome.permissions?.contains === 'function'
+                  ? await chrome.permissions.contains({ permissions: ['scripting'] })
+                  : false;
+              if (hasScripting) {
+                await chrome.scripting.executeScript({
+                  target: { tabId: req.tabId, allFrames: true },
+                  files: ['content_video.js', 'content_mediasite.js'],
+                });
+              }
+            } catch {}
+          }
           sendResponse({ ok: true, data: undefined });
           break;
         }

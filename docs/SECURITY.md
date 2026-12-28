@@ -173,7 +173,24 @@ A malicious webpage attempts cross-site scripting (XSS) within the extension's U
 
 ---
 
-## 4. Privacy & Telemetry Audit
+## 4. Browser Permissions & Least Privilege
+
+VidDock declares the minimum required permissions in `apps/extension/manifest.json` and moves non-essential capabilities to `optional_permissions`:
+
+| Permission        | Scope    | Purpose & Guardrails                                                                                                                                                                                                  |
+| :---------------- | :------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `storage`         | Required | Local-only settings and bounded download history (`chrome.storage.local`), plus ephemeral per-tab detected media (`chrome.storage.session`). Never uses `chrome.storage.sync`.                                        |
+| `webRequest`      | Required | Inspects media-relevant request URLs (`onBeforeRequest`, **without** `requestBody`) and response headers (`onHeadersReceived`: `Content-Type`, `Content-Length`) to detect streams.                                   |
+| `cookies`         | Required | Collects exact-origin cookies in memory on user-initiated downloads to replay authenticated sessions. Can be disabled via **Forward Browser Cookies** (`useCookies: false`) in Settings.                              |
+| `nativeMessaging` | Required | Connects exclusively to the locally registered `com.viddock.host` companion over stdio for segmented stream download and local FFmpeg remuxing.                                                                       |
+| `downloads`       | Required | Delegates direct MP4/WebM downloads to Chrome's download manager when **Direct Downloads via Chrome** is enabled, and observes `chrome.downloads.onChanged`.                                                          |
+| `alarms`          | Required | Runs Manifest V3 service-worker watchdog and orphaned session-media pruning timers.                                                                                                                                   |
+| `notifications`   | Optional | Requested on direct user gesture only when enabling **Completion Notifications** in Settings. Click listeners attach via `chrome.permissions.onAdded`; missing permission degrades silently.                          |
+| `scripting`       | Optional | Fallback only for manual popup Refresh. Refresh first messages already-loaded content scripts (`{ type: 'rescan' }`) and invokes `chrome.scripting.executeScript` only if messaging fails and `scripting` is granted. |
+
+---
+
+## 5. Privacy & Telemetry Audit
 
 VidDock was created specifically to counter invasive commercial browser extensions that track user activity:
 

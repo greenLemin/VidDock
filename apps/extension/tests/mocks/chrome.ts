@@ -137,7 +137,7 @@ export function setupChromeMock() {
     [];
   const tabRemovedListeners: ((tabId: number) => void)[] = [];
   const tabActivatedListeners: ((activeInfo: chrome.tabs.TabActiveInfo) => void)[] = [];
-  const webRequestBeforeListeners: ((details: chrome.webRequest.WebRequestBodyDetails) => void)[] = [];
+  const webRequestBeforeListeners: ((details: chrome.webRequest.WebRequestDetails) => void)[] = [];
   const webRequestHeadersListeners: ((details: chrome.webRequest.WebResponseHeadersDetails) => void)[] = [];
 
   const mockChrome = {
@@ -272,9 +272,8 @@ export function setupChromeMock() {
     },
     webRequest: {
       onBeforeRequest: {
-        addListener: (fn: (details: chrome.webRequest.WebRequestBodyDetails) => void) =>
-          webRequestBeforeListeners.push(fn),
-        dispatch: (details: chrome.webRequest.WebRequestBodyDetails) => {
+        addListener: (fn: (details: chrome.webRequest.WebRequestDetails) => void) => webRequestBeforeListeners.push(fn),
+        dispatch: (details: chrome.webRequest.WebRequestDetails) => {
           for (const fn of webRequestBeforeListeners) fn(details);
         },
       },
@@ -288,6 +287,12 @@ export function setupChromeMock() {
     },
     scripting: {
       executeScript: async (_details: chrome.scripting.ScriptInjection<unknown[], unknown>) => [],
+    },
+    permissions: {
+      contains: async (_perms: chrome.permissions.Permissions) => false,
+      request: async (_perms: chrome.permissions.Permissions) => true,
+      onAdded: { addListener: (_fn: (perms: chrome.permissions.Permissions) => void) => {} },
+      onRemoved: { addListener: (_fn: (perms: chrome.permissions.Permissions) => void) => {} },
     },
   };
 

@@ -7,6 +7,8 @@ import { sniffer } from '../src/background/sniffer.ts';
 import { taskCoordinator } from '../src/background/task_coordinator.ts';
 import {
   handleNotificationClick,
+  handlePermissionsAdded,
+  handlePermissionsRemoved,
   handleRuntimeMessage,
   handleUiPortConnection,
   registerWebRequestListeners,
@@ -29,6 +31,7 @@ interface MockChrome {
     get: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
     update: ReturnType<typeof vi.fn>;
+    sendMessage: ReturnType<typeof vi.fn>;
     onUpdated: { addListener: ReturnType<typeof vi.fn> };
     onRemoved: { addListener: ReturnType<typeof vi.fn> };
     onActivated: { addListener: ReturnType<typeof vi.fn> };
@@ -43,9 +46,16 @@ interface MockChrome {
   };
   notifications: {
     onClicked: { addListener: ReturnType<typeof vi.fn> };
+    onButtonClicked: { addListener: ReturnType<typeof vi.fn> };
   };
   scripting: {
     executeScript: ReturnType<typeof vi.fn>;
+  };
+  permissions: {
+    contains: ReturnType<typeof vi.fn>;
+    request: ReturnType<typeof vi.fn>;
+    onAdded: { addListener: ReturnType<typeof vi.fn> };
+    onRemoved: { addListener: ReturnType<typeof vi.fn> };
   };
 }
 
@@ -90,6 +100,7 @@ describe('Background Message Routing & Handlers', () => {
         get: vi.fn(),
         create: vi.fn(),
         update: vi.fn(),
+        sendMessage: vi.fn().mockResolvedValue({ ok: true }),
         onUpdated: { addListener: vi.fn() },
         onRemoved: { addListener: vi.fn() },
         onActivated: { addListener: vi.fn() },
@@ -104,9 +115,16 @@ describe('Background Message Routing & Handlers', () => {
       },
       notifications: {
         onClicked: { addListener: vi.fn() },
+        onButtonClicked: { addListener: vi.fn() },
       },
       scripting: {
         executeScript: vi.fn().mockResolvedValue([]),
+      },
+      permissions: {
+        contains: vi.fn().mockResolvedValue(false),
+        request: vi.fn().mockResolvedValue(true),
+        onAdded: { addListener: vi.fn() },
+        onRemoved: { addListener: vi.fn() },
       },
     };
 
@@ -250,7 +268,7 @@ describe('Background Message Routing & Handlers', () => {
       expect(res.data.tabTitle).toBe('Active Window Tab');
     });
 
-    it('handles refresh with valid tabId and reinjects detector scripts', async () => {
+    it('handles refresh with valid tabId by messaging content scripts without calling scripting', async () => {
       const clearSpy = vi.spyOn(mediaStore, 'clearTabMedia').mockResolvedValue();
       const req: BgRequest = { type: 'refresh', tabId: 12 };
 
@@ -260,10 +278,42 @@ describe('Background Message Routing & Handlers', () => {
 
       expect(res.ok).toBe(true);
       expect(clearSpy).toHaveBeenCalledWith(12);
+      expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(12, { type: 'rescan' });
+      expect(mockChrome.scripting.executeScript).not.toHaveBeenCalled();
+    });
+
+    it('falls back to chrome.scripting.executeScript on refresh only when messaging fails and scripting is granted', async () => {
+      const clearSpy = vi.spyOn(mediaStore, 'clearTabMedia').mockResolvedValue();
+      mockChrome.tabs.sendMessage.mockRejectedValueOnce(new Error('Receiving end does not exist'));
+      mockChrome.permissions.contains.mockResolvedValueOnce(true);
+
+      const req: BgRequest = { type: 'refresh', tabId: 12 };
+      const res = await new Promise<TestResponse>((resolve) => {
+        handleRuntimeMessage(req, extensionSender, (response) => resolve(response as TestResponse));
+      });
+
+      expect(res.ok).toBe(true);
+      expect(clearSpy).toHaveBeenCalledWith(12);
+      expect(mockChrome.permissions.contains).toHaveBeenCalledWith({ permissions: ['scripting'] });
       expect(mockChrome.scripting.executeScript).toHaveBeenCalledWith({
         target: { tabId: 12, allFrames: true },
         files: ['content_video.js', 'content_mediasite.js'],
       });
+    });
+
+    it('skips chrome.scripting.executeScript on refresh when messaging fails and scripting is not granted', async () => {
+      vi.spyOn(mediaStore, 'clearTabMedia').mockResolvedValue();
+      mockChrome.tabs.sendMessage.mockRejectedValueOnce(new Error('Receiving end does not exist'));
+      mockChrome.permissions.contains.mockResolvedValueOnce(false);
+
+      const req: BgRequest = { type: 'refresh', tabId: 12 };
+      const res = await new Promise<TestResponse>((resolve) => {
+        handleRuntimeMessage(req, extensionSender, (response) => resolve(response as TestResponse));
+      });
+
+      expect(res.ok).toBe(true);
+      expect(mockChrome.permissions.contains).toHaveBeenCalledWith({ permissions: ['scripting'] });
+      expect(mockChrome.scripting.executeScript).not.toHaveBeenCalled();
     });
 
     it('rejects refresh when tabId <= 0', async () => {
@@ -441,19 +491,28 @@ describe('Background Message Routing & Handlers', () => {
   });
 
   describe('WebRequest listener registration', () => {
-    it('limits webRequest listeners to media-relevant request types', () => {
+    it('limits webRequest listeners to media-relevant request types without requestBody', () => {
       registerWebRequestListeners();
 
-      expect(mockChrome.webRequest.onBeforeRequest.addListener).toHaveBeenCalledWith(
-        sniffer.onBeforeRequest,
-        { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media'] },
-        ['requestBody'],
-      );
+      expect(mockChrome.webRequest.onBeforeRequest.addListener).toHaveBeenCalledWith(sniffer.onBeforeRequest, {
+        urls: ['<all_urls>'],
+        types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media'],
+      });
       expect(mockChrome.webRequest.onHeadersReceived.addListener).toHaveBeenCalledWith(
         expect.any(Function),
         { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media'] },
         ['responseHeaders'],
       );
+    });
+  });
+
+  describe('Optional notifications permission listener registration', () => {
+    it('attaches notification click listeners when notifications permission is added', () => {
+      handlePermissionsRemoved({ permissions: ['notifications'] });
+      handlePermissionsAdded({ permissions: ['notifications'] });
+
+      expect(mockChrome.notifications.onClicked.addListener).toHaveBeenCalledWith(handleNotificationClick);
+      expect(mockChrome.notifications.onButtonClicked.addListener).toHaveBeenCalledWith(expect.any(Function));
     });
   });
 

@@ -266,6 +266,8 @@ export interface Settings {
   minDirectBytes: number;
   /** User's dual-stream layout preference for multi-feed presentations. */
   dualStreamLayout: DualStreamLayout;
+  /** Forward browser cookies for same-origin authenticated downloads. */
+  useCookies: boolean;
   segmentToleranceRate?: number;
 }
 
@@ -284,5 +286,6 @@ export const DEFAULT_SETTINGS: Settings = {
   directViaChrome: true,
   minDirectBytes: 262144,
   dualStreamLayout: 'side-by-side',
+  useCookies: true,
   segmentToleranceRate: 0.02,
 };
