@@ -497,6 +497,126 @@ input:checked + .slider:before {
   flex-shrink: 0;
 }
 
+/* Advanced & Stream Tuning Disclosure */
+.advanced-details {
+  gap: 0;
+}
+
+.advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  margin: -2px;
+  user-select: none;
+}
+
+.advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.advanced-summary-title {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.advanced-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.advanced-modified-badge {
+  color: var(--text-accent);
+  background: var(--accent-subtle);
+  border: 1px solid var(--border-subtle);
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.advanced-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  color: var(--text-secondary);
+  transition: transform 0.2s ease;
+}
+
+.advanced-details[open] .advanced-chevron {
+  transform: rotate(180deg);
+}
+
+.advanced-content {
+  margin-top: 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Reset Preferences */
+.reset-section {
+  padding: 16px 20px;
+}
+
+.reset-row {
+  padding: 0;
+}
+
+.reset-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.reset-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reset-confirm-prompt {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+
+@media (forced-colors: active) {
+  .advanced-summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .advanced-modified-badge {
+    border: 1px solid ButtonText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .advanced-chevron {
+    transition: none;
+  }
+}
+
 /* Narrow windows: stack setting rows and diagnostics without clipping. */
 @media (max-width: 640px) {
   .settings-header,
@@ -510,6 +630,14 @@ input:checked + .slider:before {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
+  }
+
+  .advanced-summary {
+    align-items: flex-start;
+  }
+
+  .reset-actions {
+    justify-content: flex-start;
   }
 
   .segmented-control {

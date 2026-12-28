@@ -742,6 +742,6 @@ describe('Settings third pass: debounce, platform copy, ARIA radiogroup', () => 
     expect(html).not.toContain('Follow macOS system appearance');
     expect(html).not.toContain('aria-label="Use Chrome for direct files"');
     expect(html).toContain('Companion download folder for HLS/DASH/Mediasite captures');
-    expect(html).toContain('Applied to companion downloads');
+    expect(html).toContain('Applied to both companion downloads');
   });
 });

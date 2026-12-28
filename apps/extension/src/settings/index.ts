@@ -12,6 +12,27 @@ export function parseBoundedNumber(raw: string, min: number, max: number, intege
   return value;
 }
 
+/** Count how many Advanced & Stream Tuning controls differ from DEFAULT_SETTINGS. */
+export function countModifiedAdvancedSettings(settings: Settings): number {
+  let count = 0;
+  if (settings.segmentConcurrency !== DEFAULT_SETTINGS.segmentConcurrency) count += 1;
+  if (settings.maxSimultaneous !== DEFAULT_SETTINGS.maxSimultaneous) count += 1;
+  if (settings.maxRetries !== DEFAULT_SETTINGS.maxRetries) count += 1;
+  const defaultTolerance = DEFAULT_SETTINGS.segmentToleranceRate ?? 0.02;
+  const currentTolerance = settings.segmentToleranceRate ?? defaultTolerance;
+  if (Math.abs(currentTolerance - defaultTolerance) > 1e-9) count += 1;
+  if (settings.minDirectBytes !== DEFAULT_SETTINGS.minDirectBytes) count += 1;
+  return count;
+}
+
+const NUMERIC_SETTING_IDS = [
+  'pref-concurrency',
+  'pref-max-simultaneous',
+  'pref-max-retries',
+  'pref-tolerance',
+  'pref-min-direct-bytes',
+] as const;
+
 export type CompanionPlatform = 'windows' | 'macos' | 'linux' | 'unknown';
 
 /** Normalise the native host's `platform` field (darwin/win32/linux/...). */
@@ -472,6 +493,25 @@ export class SettingsController {
         }
       }
     });
+
+    // Inline Reset to Defaults Confirmation
+    const resetBtn = document.getElementById('btn-reset-defaults') as HTMLButtonElement | null;
+    const confirmResetBtn = document.getElementById('btn-confirm-reset') as HTMLButtonElement | null;
+    const cancelResetBtn = document.getElementById('btn-cancel-reset') as HTMLButtonElement | null;
+
+    resetBtn?.addEventListener('click', () => {
+      this.setResetConfirmOpen(true);
+      confirmResetBtn?.focus?.();
+    });
+
+    cancelResetBtn?.addEventListener('click', () => {
+      this.setResetConfirmOpen(false);
+      resetBtn?.focus?.();
+    });
+
+    confirmResetBtn?.addEventListener('click', () => {
+      void this.resetToDefaults();
+    });
   }
 
   private bindNumericSetting(id: string, options: NumericSettingOptions): void {
@@ -505,6 +545,82 @@ export class SettingsController {
     input.removeAttribute('aria-invalid');
     const errorEl = document.getElementById(errorId);
     if (errorEl) errorEl.textContent = '';
+  }
+
+  private clearAllFieldErrors(): void {
+    for (const id of NUMERIC_SETTING_IDS) {
+      const input = document.getElementById(id) as HTMLInputElement | null;
+      if (input) {
+        this.clearFieldError(input, `error-${id}`);
+      } else {
+        const errorEl = document.getElementById(`error-${id}`);
+        if (errorEl) errorEl.textContent = '';
+      }
+    }
+  }
+
+  private setResetConfirmOpen(open: boolean): void {
+    document.getElementById('btn-reset-defaults')?.classList.toggle('hidden', open);
+    document.getElementById('reset-confirm-group')?.classList.toggle('hidden', !open);
+  }
+
+  private updateAdvancedModifiedBadge(): void {
+    const badge = document.getElementById('advanced-modified-badge');
+    if (!badge) return;
+    const count = countModifiedAdvancedSettings(this.settings);
+    badge.setAttribute('data-count', String(count));
+    if (count > 0) {
+      badge.textContent = `${count} modified`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '';
+      badge.classList.add('hidden');
+    }
+  }
+
+  private async resetToDefaults(): Promise<void> {
+    if (this.templateSaveTimer !== null) {
+      clearTimeout(this.templateSaveTimer);
+      this.templateSaveTimer = null;
+    }
+    this.pendingTemplateValue = null;
+
+    const confirmBtn = document.getElementById('btn-confirm-reset') as HTMLButtonElement | null;
+    const cancelBtn = document.getElementById('btn-cancel-reset') as HTMLButtonElement | null;
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+
+    const defaults: Settings = { ...DEFAULT_SETTINGS };
+    this.settings = { ...defaults };
+
+    try {
+      const res = await chrome.runtime.sendMessage<unknown, BgResponse<Settings>>({
+        type: 'setSettings',
+        settings: defaults,
+      });
+      if (res && res.ok) {
+        const nextSettings = res.data ? { ...defaults, ...res.data } : { ...defaults };
+        this.settings = { ...nextSettings };
+        this.persistedSettings = { ...nextSettings };
+        this.clearAllFieldErrors();
+        this.populateForm();
+        this.clearSaveError();
+        this.showSaveToast('Defaults restored');
+        return;
+      }
+
+      this.settings = { ...this.persistedSettings };
+      this.populateForm();
+      this.showSaveError(res && !res.ok ? res.error : 'the background service did not confirm the reset.');
+    } catch (error) {
+      this.settings = { ...this.persistedSettings };
+      this.populateForm();
+      this.showSaveError(describeUiError(error));
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      this.setResetConfirmOpen(false);
+    }
   }
 
   private applyTheme(theme: 'system' | 'light' | 'dark'): void {
@@ -717,11 +833,15 @@ export class SettingsController {
     // Mediasite Layout
     const layout = this.settings.dualStreamLayout || 'side-by-side';
     this.applyMediasiteLayout(layout);
+
+    // Advanced & Stream Tuning modified-count badge
+    this.updateAdvancedModifiedBadge();
   }
 
-  private showSaveToast(): void {
+  private showSaveToast(message = 'Saved'): void {
     const toast = document.getElementById('settings-save-toast');
     if (!toast) return;
+    toast.textContent = message;
     toast.classList.remove('hidden');
     if (this.saveToastTimer) {
       clearTimeout(this.saveToastTimer);
@@ -769,6 +889,7 @@ export class SettingsController {
             this.settings[key] = persisted as never;
           }
         }
+        this.updateAdvancedModifiedBadge();
         this.clearSaveError();
         this.showSaveToast();
         return;

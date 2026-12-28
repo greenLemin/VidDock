@@ -139,34 +139,51 @@ Open the Dashboard by clicking the **Dashboard** button in the popup header or r
 
 Click the **Settings** icon in the popup or dashboard to customize VidDock:
 
-### 1. Download Destination Directory
+### 1. Appearance
 
-- **Default:** `~/Downloads/VidDock`
-- Specify any directory inside your user home folder (e.g., `~/Movies/Lectures`).
-- _Note:_ For security, VidDock enforces that download directories must reside within your user account (`~`).
+- **Theme Mode:** Choose **System**, **Light**, or **Dark** mode.
 
-### 2. Maximum Concurrent Downloads
+### 2. Download Preferences
 
-- Slider from **1** to **8** parallel tasks.
-- Defaults to **3** simultaneous tasks to optimize bandwidth without saturating your network connection.
+Everyday download options appear in the primary **Download Preferences** card:
 
-### 3. Preferred Output Container
+- **Preferred Video Quality:** Default resolution selected when multiple stream qualities are found (`Best Available`, `1080p`, `720p`, `480p`, or `360p`).
+- **Output Container Format:**
+  - **Auto (Preserve Stream):** Chooses the best container without re-encoding (MP4 for H.264/AAC, WebM for VP9/Opus, MKV for complex or multi-track media).
+  - **MP4 (.mp4):** Saves as MP4 whenever compatible. If codecs cannot be placed in MP4 without transcoding (e.g., VP9 or Vorbis), VidDock falls back to MKV.
+  - **Matroska (.mkv)** or **WebM (.webm):** Forces the selected container format.
+- **Output Directory:** Companion download folder for HLS, DASH, and Mediasite captures (leave empty for the host default, e.g., `~/Downloads`). Direct MP4/WebM downloads handled by Chrome use Chrome's download folder instead. For security, companion download directories must reside within your user home folder (`~`).
+- **Subtitle Handling:** Default subtitle behavior (`Download as separate files`, `Embed in the video file`, or `Do not download subtitles`). Per-item choices in the popup still take precedence.
+- **Direct Downloads via Chrome:** Use Chrome's built-in download manager for plain MP4 and WebM files. HLS, DASH, and Mediasite downloads always use the native companion.
+- **Completion Notifications:** Show system notifications when downloads finish or fail.
 
-- **Auto (Recommended):** Chooses the best container without re-encoding (MP4 for H.264/AAC, WebM for VP9/Opus, MKV for complex or multi-track media).
-- **Force MP4:** Saves as MP4 whenever compatible. If codecs cannot be placed in MP4 without transcoding (e.g., VP9 or Vorbis), VidDock saves as MKV and alerts you in the dashboard.
-- **Force MKV:** Stores all media in open Matroska containers.
+### 3. Mediasite Lecture Options
 
-### 4. Filename Naming Template
+- **Default Dual-Stream Layout:** Choose `Side-by-Side`, `Picture-in-Picture`, `Multi-Track`, or `Separate Files` for multi-stream presentations.
 
-Customize output filenames using template variables:
+### 4. Filename Template Builder
+
+Customize output filenames using template variables. The template applies to **both** companion downloads (HLS, DASH, and Mediasite) and direct MP4/WebM downloads handled by Chrome:
 
 - Supported tokens:
   - `{title}`: Presentation or video title.
-  - `{quality}`: Resolution or bitrate (e.g., `1080p`).
-  - `{site}`: Domain of the source website (e.g., `mediasite.edu`).
-  - `{id}`: Unique presentation or video identifier.
-  - `{track}`: Stream label (e.g., `Camera`, `Slides`, or `Side-by-Side`).
+  - `{quality}`: Resolution or quality label (e.g., `1080p`).
   - `{date}`: Download date in `YYYY-MM-DD` format.
-  - `{time}`: Download time in `HH-MM-SS` format.
-- **Default Template:** `{title} - {quality}`
-- Example Result: `CS101 Lecture 14 - 1080p.mp4`
+  - `{id}`: Unique task or video identifier.
+  - `{site}`: Domain of the source website (e.g., `canvas.edu`).
+- **Default Template:** `{title}`
+- Example Result: `CS101 Lecture 03 - 1080p.mp4`
+
+### 5. Advanced & Stream Tuning
+
+Collapsed by default to keep everyday preferences uncluttered. A modified-count badge appears in the section header whenever any tuning value differs from its default:
+
+- **Segment Concurrency (1–16, default 6):** Parallel segment download workers per HLS/DASH stream.
+- **Max Simultaneous Downloads (1–10, default 3):** Maximum number of downloads the companion processes at once.
+- **Max Retries per Segment (0–20, default 5):** Retry attempts for failed network requests before a task fails.
+- **Segment Tolerance (0–10%, default 2%):** Maximum percentage of missing (HTTP 404) media segments to skip before failing a download.
+- **Minimum Direct File Size (KB, default 256 KB):** Ignore network-detected plain media files smaller than this size.
+
+### 6. Reset Preferences
+
+Use **Reset to defaults** and confirm the inline prompt to restore all preferences, filename templates, and advanced tuning controls to their default values.

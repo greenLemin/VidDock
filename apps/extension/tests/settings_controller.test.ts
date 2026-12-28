@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
-import { SettingsController, parseBoundedNumber } from '../src/settings/index.ts';
+import { SettingsController, countModifiedAdvancedSettings, parseBoundedNumber } from '../src/settings/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -131,6 +131,7 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'pref-container',
       'pref-concurrency',
       'concurrency-val',
+      'error-pref-concurrency',
       'pref-max-simultaneous',
       'error-pref-max-simultaneous',
       'pref-max-retries',
@@ -148,6 +149,11 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'template-preview-text',
       'diag-cache-size',
       'btn-clear-cache',
+      'advanced-modified-badge',
+      'btn-reset-defaults',
+      'reset-confirm-group',
+      'btn-confirm-reset',
+      'btn-cancel-reset',
     ];
 
     for (const id of ids) {
@@ -156,7 +162,9 @@ describe('Settings Controller & Diagnostics Tests', () => {
         id === 'settings-error-banner' ||
         id === 'settings-save-toast' ||
         id === 'settings-save-error' ||
-        id === 'companion-test-error'
+        id === 'companion-test-error' ||
+        id === 'advanced-modified-badge' ||
+        id === 'reset-confirm-group'
       ) {
         el.classList.add('hidden');
       }
@@ -635,5 +643,209 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('places everyday download controls before a collapsed Advanced & Stream Tuning disclosure with accurate copy', () => {
+    const htmlPath = path.resolve(__dirname, '../src/settings/index.html');
+    const html = fs.readFileSync(htmlPath, 'utf8');
+
+    const detailsStart = html.indexOf('<details id="advanced-tuning-details"');
+    const detailsEnd = html.indexOf('</details>', detailsStart);
+    expect(detailsStart).toBeGreaterThan(-1);
+    expect(detailsEnd).toBeGreaterThan(detailsStart);
+
+    // Disclosure starts collapsed (no `open` attribute on the opening tag)
+    const openingTag = html.slice(detailsStart, html.indexOf('>', detailsStart) + 1);
+    expect(openingTag).not.toMatch(/\bopen\b/);
+
+    // Everyday controls appear before the advanced disclosure
+    for (const id of [
+      'pref-quality',
+      'pref-container',
+      'pref-output-dir',
+      'pref-subtitle-mode',
+      'pref-direct-chrome',
+      'pref-notifications',
+    ]) {
+      const pos = html.indexOf(`id="${id}"`);
+      expect(pos).toBeGreaterThan(-1);
+      expect(pos).toBeLessThan(detailsStart);
+    }
+
+    // All 5 tuning and detection controls live inside the advanced disclosure
+    const detailsHtml = html.slice(detailsStart, detailsEnd);
+    for (const id of [
+      'pref-concurrency',
+      'pref-max-simultaneous',
+      'pref-max-retries',
+      'pref-tolerance',
+      'pref-min-direct-bytes',
+    ]) {
+      expect(detailsHtml).toContain(`id="${id}"`);
+    }
+
+    // Segment Tolerance copy accurately describes HTTP 404 skip tolerance
+    expect(detailsHtml).toMatch(/missing \(HTTP 404\) media segments/i);
+    expect(html.toLowerCase()).not.toContain('duration mismatch');
+
+    // Filename Template Builder copy accurately covers both companion and Chrome direct downloads
+    expect(html).toMatch(/both companion downloads.*direct MP4\/WebM downloads handled by\s+Chrome/i);
+    expect(html.toLowerCase()).not.toContain('keep their original filename');
+  });
+
+  it('counts modified advanced settings and updates the summary badge on load and save', async () => {
+    expect(countModifiedAdvancedSettings({ ...DEFAULT_SETTINGS })).toBe(0);
+    expect(
+      countModifiedAdvancedSettings({
+        ...DEFAULT_SETTINGS,
+        segmentConcurrency: 10,
+        maxRetries: 8,
+        segmentToleranceRate: 0.05,
+        minDirectBytes: 512 * 1024,
+      }),
+    ).toBe(4);
+
+    const controller = new SettingsController();
+    (controller as unknown as { settings: Settings }).settings = { ...DEFAULT_SETTINGS };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = { ...DEFAULT_SETTINGS };
+    (controller as unknown as { populateForm: () => void }).populateForm();
+
+    const badge = elements.get('advanced-modified-badge')!;
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(badge.getAttribute('data-count')).toBe('0');
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: true,
+      data: { ...DEFAULT_SETTINGS, maxSimultaneous: 6 },
+    } as never);
+
+    await (controller as unknown as { savePartialSettings: (p: Partial<Settings>) => Promise<void> })[
+      'savePartialSettings'
+    ]({ maxSimultaneous: 6 });
+
+    expect(badge.classList.contains('hidden')).toBe(false);
+    expect(badge.getAttribute('data-count')).toBe('1');
+    expect(badge.textContent).toBe('1 modified');
+  });
+
+  it('asks for inline confirmation and restores DEFAULT_SETTINGS on confirm reset', async () => {
+    const controller = new SettingsController();
+    const modified: Settings = {
+      ...DEFAULT_SETTINGS,
+      preferredQuality: 720,
+      container: 'mkv',
+      outputDir: '/tmp/custom',
+      subtitleMode: 'embed',
+      directViaChrome: false,
+      notifications: false,
+      filenameTemplate: '{title} - {quality}',
+      segmentConcurrency: 12,
+      maxSimultaneous: 8,
+      maxRetries: 10,
+      segmentToleranceRate: 0.08,
+      minDirectBytes: 1024 * 1024,
+    };
+    (controller as unknown as { settings: Settings }).settings = { ...modified };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = { ...modified };
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    (controller as unknown as { populateForm: () => void }).populateForm();
+
+    // Seed a field validation error to verify reset clears it
+    const maxSimInput = elements.get('pref-max-simultaneous')!;
+    maxSimInput.setAttribute('aria-invalid', 'true');
+    elements.get('error-pref-max-simultaneous')!.textContent = 'Max simultaneous downloads must be a whole number.';
+
+    const badge = elements.get('advanced-modified-badge')!;
+    expect(badge.getAttribute('data-count')).toBe('5');
+    expect(badge.classList.contains('hidden')).toBe(false);
+
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({
+      ok: true,
+      data: { ...DEFAULT_SETTINGS },
+    } as never);
+
+    const resetBtn = elements.get('btn-reset-defaults')!;
+    const confirmGroup = elements.get('reset-confirm-group')!;
+    const confirmBtn = elements.get('btn-confirm-reset')!;
+    const cancelBtn = elements.get('btn-cancel-reset')!;
+
+    // Opening and cancelling should not send setSettings
+    resetBtn.dispatchEvent({ type: 'click' });
+    expect(resetBtn.classList.contains('hidden')).toBe(true);
+    expect(confirmGroup.classList.contains('hidden')).toBe(false);
+
+    cancelBtn.dispatchEvent({ type: 'click' });
+    expect(resetBtn.classList.contains('hidden')).toBe(false);
+    expect(confirmGroup.classList.contains('hidden')).toBe(true);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Opening and confirming restores DEFAULT_SETTINGS
+    resetBtn.dispatchEvent({ type: 'click' });
+    confirmBtn.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'setSettings',
+        settings: { ...DEFAULT_SETTINGS },
+      });
+    });
+
+    expect(elements.get('pref-quality')!.value).toBe(String(DEFAULT_SETTINGS.preferredQuality));
+    expect(elements.get('pref-container')!.value).toBe(DEFAULT_SETTINGS.container);
+    expect(elements.get('pref-output-dir')!.value).toBe(DEFAULT_SETTINGS.outputDir);
+    expect(elements.get('pref-subtitle-mode')!.value).toBe(DEFAULT_SETTINGS.subtitleMode);
+    expect(elements.get('pref-direct-chrome')!.checked).toBe(DEFAULT_SETTINGS.directViaChrome);
+    expect(elements.get('pref-notifications')!.checked).toBe(DEFAULT_SETTINGS.notifications);
+    expect(elements.get('pref-concurrency')!.value).toBe(String(DEFAULT_SETTINGS.segmentConcurrency));
+    expect(elements.get('pref-max-simultaneous')!.value).toBe(String(DEFAULT_SETTINGS.maxSimultaneous));
+    expect(elements.get('pref-max-retries')!.value).toBe(String(DEFAULT_SETTINGS.maxRetries));
+    expect(elements.get('pref-tolerance')!.value).toBe('2');
+    expect(elements.get('pref-min-direct-bytes')!.value).toBe('256');
+    expect(elements.get('filename-template-input')!.value).toBe(DEFAULT_SETTINGS.filenameTemplate);
+    expect(elements.get('template-preview-text')!.textContent).toBe('CS101 Lecture 03.mp4');
+
+    expect(maxSimInput.hasAttribute('aria-invalid')).toBe(false);
+    expect(elements.get('error-pref-max-simultaneous')!.textContent).toBe('');
+    expect(badge.getAttribute('data-count')).toBe('0');
+    expect(badge.classList.contains('hidden')).toBe(true);
+    expect(elements.get('settings-save-toast')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('settings-save-error')!.classList.contains('hidden')).toBe(true);
+    expect(confirmGroup.classList.contains('hidden')).toBe(true);
+    expect(resetBtn.classList.contains('hidden')).toBe(false);
+  });
+
+  it('reverts to persistedSettings and shows settings-save-error when reset fails', async () => {
+    const controller = new SettingsController();
+    const persisted: Settings = {
+      ...DEFAULT_SETTINGS,
+      preferredQuality: 1080,
+      maxSimultaneous: 7,
+      maxRetries: 12,
+    };
+    (controller as unknown as { settings: Settings }).settings = { ...persisted };
+    (controller as unknown as { persistedSettings: Settings }).persistedSettings = { ...persisted };
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    (controller as unknown as { populateForm: () => void }).populateForm();
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValueOnce({
+      ok: false,
+      error: 'Storage write rejected',
+    } as never);
+
+    elements.get('btn-reset-defaults')!.dispatchEvent({ type: 'click' });
+    elements.get('btn-confirm-reset')!.dispatchEvent({ type: 'click' });
+
+    await vi.waitFor(() => {
+      expect(elements.get('settings-save-error')!.classList.contains('hidden')).toBe(false);
+    });
+
+    expect(elements.get('settings-save-error-text')!.textContent).toContain('Storage write rejected');
+    expect(elements.get('pref-quality')!.value).toBe('1080');
+    expect(elements.get('pref-max-simultaneous')!.value).toBe('7');
+    expect(elements.get('pref-max-retries')!.value).toBe('12');
+    expect(elements.get('advanced-modified-badge')!.getAttribute('data-count')).toBe('2');
+    expect(elements.get('advanced-modified-badge')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('reset-confirm-group')!.classList.contains('hidden')).toBe(true);
+    expect(elements.get('btn-reset-defaults')!.classList.contains('hidden')).toBe(false);
   });
 });

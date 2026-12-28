@@ -944,6 +944,11 @@ async function verifySettingsControls(page) {
     );
   }
 
+  const advancedDetails = page.locator('#advanced-tuning-details');
+  const startsCollapsed = (await advancedDetails.getAttribute('open')) === null;
+  record('settings: Advanced & Stream Tuning starts collapsed by default', startsCollapsed);
+  await page.locator('#advanced-tuning-summary').click();
+
   const maxInput = page.locator('#pref-max-simultaneous');
   await maxInput.fill('0');
   await maxInput.dispatchEvent('change');
@@ -959,6 +964,7 @@ async function verifySettingsControls(page) {
   await maxInput.dispatchEvent('change');
   const cleared = await page.locator('#error-pref-max-simultaneous').textContent();
   record('settings: valid numeric input clears the inline error', cleared?.trim() === '', `error="${cleared?.trim()}"`);
+  await page.locator('#advanced-tuning-summary').click();
 
   const previewText = (await page.locator('#template-preview-text').textContent())?.trim();
   record(
