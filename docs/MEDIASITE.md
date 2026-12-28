@@ -28,14 +28,12 @@ Mediasite presentation URLs follow recognizable patterns:
 https://mediasite.institution.edu/Mediasite/Play/a1b2c3d4e5f67890123456789abcdef01d
 ```
 
-VidDock extracts the 32-character hexadecimal presentation ID using `mediasitePresentationId()`:
+VidDock detects Mediasite pages using `isMediasiteUrl()` and extracts the presentation ID from `Presentation.Id` in the intercepted `GetPlayerOptions` response (`parsePlayerOptions()`):
 
 ```typescript
-export function mediasitePresentationId(url: string): string | undefined {
+export function isMediasiteUrl(url: string): boolean {
   const u = parseUrl(url);
-  if (!u) return undefined;
-  const m = /\/Play\/([0-9a-f]{32}[0-9a-f]*)/i.exec(u.pathname);
-  return m?.[1];
+  return !!u && /\/mediasite\//i.test(u.pathname);
 }
 ```
 

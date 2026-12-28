@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  deriveHlsFromSmooth,
-  isMediasiteUrl,
-  kindFromMime,
-  mediasitePresentationId,
-  parsePlayerOptions,
-} from '../src/mediasite.ts';
+import { deriveHlsFromSmooth, isMediasiteUrl, kindFromMime, parsePlayerOptions } from '../src/mediasite.ts';
 
 describe('mediasite url helpers', () => {
   it('correctly identifies mediasite playback urls', () => {
@@ -13,14 +7,6 @@ describe('mediasite url helpers', () => {
     expect(isMediasiteUrl('https://example.com/mediasite/show')).toBe(true);
     expect(isMediasiteUrl('https://youtube.com/watch?v=123')).toBe(false);
     expect(isMediasiteUrl('not-a-url')).toBe(false);
-  });
-
-  it('extracts presentation id from playback url', () => {
-    const id = 'abcdef1234567890abcdef12345678901d';
-    const url = `https://myuni.mediasite.com/Mediasite/Play/${id}`;
-    expect(mediasitePresentationId(url)).toBe(id);
-    expect(mediasitePresentationId('https://myuni.mediasite.com/Mediasite/Catalog')).toBeUndefined();
-    expect(mediasitePresentationId('invalid-url')).toBeUndefined();
   });
 
   it('derives hls manifest url from smooth streaming url', () => {

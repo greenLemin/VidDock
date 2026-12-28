@@ -41,18 +41,3 @@ export function formatBytes(n: number | undefined): string {
   }
   return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
 }
-
-export function formatDuration(sec: number | undefined): string {
-  if (sec === undefined || !Number.isFinite(sec) || sec < 0) return '—';
-  const s = Math.round(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  const p = (x: number) => String(x).padStart(2, '0');
-  return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${m}:${p(r)}`;
-}
-
-export function formatRate(bytesPerSec: number | undefined): string {
-  if (!bytesPerSec || bytesPerSec <= 0) return '—';
-  return `${formatBytes(bytesPerSec)}/s`;
-}

@@ -94,7 +94,7 @@ describe('NativeClient Protocol & Reconnect Tests', () => {
 
   it('rejects sendRequest on timeout', async () => {
     const client = new NativeClient();
-    const promise = client.sendRequest({ type: 'tasks.list' }, 3000);
+    const promise = client.sendRequest({ type: 'diagnostics' }, 3000);
 
     vi.advanceTimersByTime(3500);
 

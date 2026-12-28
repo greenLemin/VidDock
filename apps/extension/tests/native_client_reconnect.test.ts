@@ -24,7 +24,7 @@ describe('NativeClient reconnect hardening', () => {
     const firstPort = mockEnv.getNativePort()!;
     expect(firstPort.messagesSent[0]?.type).toBe('hello');
 
-    const pending = client.sendRequest({ type: 'tasks.list' }, 60_000);
+    const pending = client.sendRequest({ type: 'diagnostics' }, 60_000);
     const pendingRejection = expect(pending).rejects.toThrow(/timed out/);
 
     await vi.advanceTimersByTimeAsync(10_100);
@@ -138,7 +138,7 @@ describe('NativeClient reconnect hardening', () => {
     const client = new NativeClient();
     const firstPort = mockEnv.getNativePort()!;
 
-    const pending = client.sendRequest({ type: 'tasks.list' }, 60_000);
+    const pending = client.sendRequest({ type: 'diagnostics' }, 60_000);
     const pendingRejection = expect(pending).rejects.toThrow(/Reconnecting/);
 
     client.reconnectNow();

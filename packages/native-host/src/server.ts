@@ -289,9 +289,6 @@ export class HostServer {
           this.manager.remove(this.taskId(m));
           this.reply(id);
           break;
-        case 'tasks.list':
-          this.reply(id, this.manager.list());
-          break;
         case 'config': {
           const n = (m as { maxSimultaneous?: unknown }).maxSimultaneous;
           if (typeof n !== 'number' || !Number.isFinite(n)) throw new Error('maxSimultaneous must be a number');

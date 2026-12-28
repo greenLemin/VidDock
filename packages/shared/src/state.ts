@@ -25,11 +25,6 @@ export function isActive(state: TaskState): boolean {
   return state === 'preparing' || state === 'downloading' || state === 'processing' || state === 'verifying';
 }
 
-/** States that count against the "max simultaneous downloads" limit. */
-export function occupiesSlot(state: TaskState): boolean {
-  return isActive(state);
-}
-
 export function emptyProgress() {
   return {
     bytesDownloaded: 0,
