@@ -67,8 +67,7 @@ body {
   padding: 12px 14px 6px 14px;
 }
 
-.section-actions,
-.section-header-actions {
+.section-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -307,8 +306,7 @@ body {
   flex-wrap: wrap;
 }
 
-.media-controls-row .select-wrapper,
-.subtitle-select-wrapper {
+.media-controls-row .select-wrapper {
   flex: 1;
   min-width: 0;
   position: relative;

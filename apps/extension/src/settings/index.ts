@@ -89,7 +89,6 @@ export class SettingsController {
   /** Last values confirmed by the background, used to revert failed writes. */
   private persistedSettings: Settings = { ...DEFAULT_SETTINGS };
   private nativeStatus: NativeStatus = { connected: false };
-  private selectedMediasiteLayout: DualStreamLayout = 'side-by-side';
   private saveToastTimer: ReturnType<typeof setTimeout> | null = null;
   private loading = true;
   private settingsError: string | null = null;
@@ -525,7 +524,6 @@ export class SettingsController {
   }
 
   private applyMediasiteLayout(layout: DualStreamLayout): void {
-    this.selectedMediasiteLayout = layout;
     document.querySelectorAll('#mediasite-layout-segmented .segment-btn').forEach((b) => {
       const active = b.getAttribute('data-layout') === layout;
       b.classList.toggle('active', active);
