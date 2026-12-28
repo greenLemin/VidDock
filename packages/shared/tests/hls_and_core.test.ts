@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseAttributes, isMasterPlaylist, parseHls } from '../src/hls.ts';
 import { describeHls, describeDash } from '../src/describe.ts';
-import { DASH_LIMITS, parseMpd } from '../src/dash.ts';
+import { DASH_LIMITS, expandRepresentationSegments, formatTemplate, parseMpd } from '../src/dash.ts';
+import * as urlModule from '../src/url.ts';
 import { qualityLabel, sortQualities, dedupeQualities, pickQuality } from '../src/quality.ts';
 import {
   isRetryableStatus,
@@ -873,5 +874,184 @@ describe('DASH MPD parser expansion bounds (packages/shared/src/dash.ts)', () =>
       (_v, i) => chunkRep(i),
     ).join('')}</AdaptationSet></Period></MPD>`;
     expect(() => parseMpd(tooManySegments, 'https://example.com/manifest.mpd')).toThrow(/total segments/);
+  });
+});
+
+describe('DASH MPD lazy segment expansion (packages/shared/src/dash.ts)', () => {
+  const multiRepMpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="v1080" bandwidth="5000000" width="1920" height="1080">
+        <SegmentTemplate timescale="1000" initialization="v1080/init.mp4" media="v1080/seg-$RepresentationID$-$Bandwidth$-$Number%04d$-$Time$.m4s" startNumber="1">
+          <SegmentTimeline>
+            <S t="0" d="2000" r="9" />
+            <S d="4000" />
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+      <Representation id="v720" bandwidth="2500000" width="1280" height="720">
+        <SegmentTemplate timescale="1000" initialization="v720/init.mp4" media="v720/seg-$Number$.m4s" startNumber="1" duration="2000" />
+      </Representation>
+      <Representation id="v360" bandwidth="800000" width="640" height="360">
+        <SegmentList timescale="1000" duration="2000">
+          <Initialization sourceURL="v360/init.mp4" range="0-511" />
+          <SegmentURL media="v360/seg-1.m4s" mediaRange="512-1023" />
+          <SegmentURL media="v360/seg-2.m4s" mediaRange="1024-2047" />
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2" lang="en">
+      <Representation id="a128" bandwidth="128000">
+        <SegmentTemplate timescale="1000" initialization="a128/init.mp4" media="a128/seg-$Number$.m4s" startNumber="1">
+          <SegmentTimeline>
+            <S t="0" d="2000" r="11" />
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+  it('skips per-segment URL expansion in describeDash and parseMpd({ expandSegments: false })', () => {
+    const resolveSpy = vi.spyOn(urlModule, 'resolveUrl');
+    try {
+      const lazy = parseMpd(multiRepMpd, 'https://example.com/dash/manifest.mpd', { expandSegments: false });
+      const resolvedLazyRefs = resolveSpy.mock.calls.map((c) => c[0]);
+      // Only initialization URLs should be resolved; no per-segment URLs.
+      expect(resolvedLazyRefs.some((ref) => ref.includes('seg-'))).toBe(false);
+      for (const a of lazy.periods[0]!.adaptations) {
+        for (const r of a.representations) {
+          expect(r.segments).toEqual([]);
+        }
+      }
+
+      resolveSpy.mockClear();
+      const desc = describeDash(multiRepMpd, 'https://example.com/dash/manifest.mpd');
+      const resolvedDescRefs = resolveSpy.mock.calls.map((c) => c[0]);
+      expect(resolvedDescRefs.some((ref) => ref.includes('seg-'))).toBe(false);
+      expect(desc.qualities).toHaveLength(3);
+      expect(desc.audioTracks).toHaveLength(1);
+      // Duration fallback without @mediaPresentationDuration: 10 * 2s + 4s = 24s
+      expect(desc.durationSec).toBe(24);
+    } finally {
+      resolveSpy.mockRestore();
+    }
+  });
+
+  it('expandRepresentationSegments matches eager parseMpd output and only expands the chosen representation', () => {
+    const eager = parseMpd(multiRepMpd, 'https://example.com/dash/manifest.mpd');
+    const lazy = parseMpd(multiRepMpd, 'https://example.com/dash/manifest.mpd', { expandSegments: false });
+
+    expect(lazy.durationSec).toBe(eager.durationSec);
+    expect(lazy.isLive).toBe(eager.isLive);
+
+    const eagerVideoReps = eager.periods[0]!.adaptations[0]!.representations;
+    const lazyVideoReps = lazy.periods[0]!.adaptations[0]!.representations;
+
+    // Expand only v1080 (SegmentTimeline), v720 (SegmentTemplate @duration), and v360 (SegmentList) one by one
+    const expanded1080 = expandRepresentationSegments(lazyVideoReps[0]!);
+    expect(expanded1080).toEqual(eagerVideoReps[0]!.segments);
+    // Other representations remain unexpanded
+    expect(lazyVideoReps[1]!.segments).toEqual([]);
+    expect(lazyVideoReps[2]!.segments).toEqual([]);
+    expect(lazy.periods[0]!.adaptations[1]!.representations[0]!.segments).toEqual([]);
+
+    // Idempotent second call returns same array reference
+    expect(expandRepresentationSegments(lazyVideoReps[0]!)).toBe(expanded1080);
+
+    // SegmentTemplate @duration and SegmentList match eager expansion identically
+    expect(expandRepresentationSegments(lazyVideoReps[1]!)).toEqual(eagerVideoReps[1]!.segments);
+    expect(expandRepresentationSegments(lazyVideoReps[2]!)).toEqual(eagerVideoReps[2]!.segments);
+  });
+
+  it('computes identical durationSec fallback when @mediaPresentationDuration is omitted for SegmentTemplate and SegmentList', () => {
+    const templateOnlyMpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period id="0" duration="PT10S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000">
+        <SegmentTemplate timescale="1000" media="seg-$Number$.m4s" duration="2500" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const eagerTpl = parseMpd(templateOnlyMpd, 'https://example.com/manifest.mpd');
+    const lazyTpl = parseMpd(templateOnlyMpd, 'https://example.com/manifest.mpd', { expandSegments: false });
+    expect(lazyTpl.durationSec).toBe(eagerTpl.durationSec);
+    expect(describeDash(templateOnlyMpd, 'https://example.com/manifest.mpd').durationSec).toBe(10);
+
+    const listOnlyMpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period id="0">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000">
+        <SegmentList timescale="1000" duration="3000">
+          <SegmentURL media="s1.m4s" />
+          <SegmentURL media="s2.m4s" />
+          <SegmentURL media="s3.m4s" />
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const eagerList = parseMpd(listOnlyMpd, 'https://example.com/manifest.mpd');
+    const lazyList = parseMpd(listOnlyMpd, 'https://example.com/manifest.mpd', { expandSegments: false });
+    expect(lazyList.durationSec).toBe(eagerList.durationSec);
+    expect(describeDash(listOnlyMpd, 'https://example.com/manifest.mpd').durationSec).toBe(9);
+  });
+
+  it('enforces identical validation errors when expandSegments is false', () => {
+    const missingMedia = `<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"><SegmentTemplate timescale="1000" duration="2000"/></Representation></AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(missingMedia, 'https://example.com/m.mpd', { expandSegments: false })).toThrow(
+      /SegmentTemplate without @media/,
+    );
+
+    const badDuration = `<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"><SegmentTemplate timescale="1000" media="s-$Number$.m4s" duration="0"/></Representation></AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(badDuration, 'https://example.com/m.mpd', { expandSegments: false })).toThrow(
+      /positive finite @duration/,
+    );
+
+    const badTimelineD = `<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"><SegmentTemplate timescale="1000" media="s-$Number$.m4s"><SegmentTimeline><S t="0" d="0"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(badTimelineD, 'https://example.com/m.mpd', { expandSegments: false })).toThrow(
+      /@d must be a positive finite number/,
+    );
+
+    const badPadding = `<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"><SegmentTemplate timescale="1000" media="s-$Number%999d$.m4s" duration="2000"/></Representation></AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(badPadding, 'https://example.com/m.mpd', { expandSegments: false })).toThrow(/padding width/);
+
+    const noSegInfo = `<MPD><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="1000"/></AdaptationSet></Period></MPD>`;
+    expect(() => parseMpd(noSegInfo, 'https://example.com/m.mpd', { expandSegments: false })).toThrow(
+      /no segment information/,
+    );
+  });
+
+  it('pre-substitutes RepresentationID, Bandwidth, and escaped $$ without double-unescaping', () => {
+    const mpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period id="0" duration="PT4S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="rep-$Number$" bandwidth="500000">
+        <SegmentTemplate timescale="1000" media="$$Number$$-$RepresentationID$-$Bandwidth%08d$-$Number%03d$.m4s" startNumber="7" duration="2000" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const parsed = parseMpd(mpd, 'https://example.com/dash/manifest.mpd');
+    const rep = parsed.periods[0]!.adaptations[0]!.representations[0]!;
+    const expected0 = formatTemplate('$$Number$$-$RepresentationID$-$Bandwidth%08d$-$Number%03d$.m4s', {
+      id: 'rep-$Number$',
+      bandwidth: 500000,
+      number: 7,
+      time: 0,
+    });
+    const expected1 = formatTemplate('$$Number$$-$RepresentationID$-$Bandwidth%08d$-$Number%03d$.m4s', {
+      id: 'rep-$Number$',
+      bandwidth: 500000,
+      number: 8,
+      time: 2000,
+    });
+    expect(rep.segments[0]!.url).toBe(`https://example.com/dash/${expected0}`);
+    expect(rep.segments[1]!.url).toBe(`https://example.com/dash/${expected1}`);
   });
 });

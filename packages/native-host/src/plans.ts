@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { areCodecsCompatible, isAudioUrlOrMime, parseHls, parseMpd, pickQuality, sortQualities } from '@viddock/shared';
+import {
+  areCodecsCompatible,
+  expandRepresentationSegments,
+  isAudioUrlOrMime,
+  parseHls,
+  parseMpd,
+  pickQuality,
+  sortQualities,
+} from '@viddock/shared';
 import type {
   DashPeriod,
   DashRepresentation,
@@ -388,7 +396,8 @@ async function dashStream(
         });
       }
     }
-    for (const s of rep.segments) {
+    const segments = expandRepresentationSegments(rep);
+    for (const s of segments) {
       parts.push({ url: s.url, range: parseRange(s.range), dest: path.join(dir, `${pad(idx++)}.seg`) });
     }
   }
@@ -416,7 +425,7 @@ async function planDash(track: Extract<NativeTrack, { type: 'dash' }>, ctx: Plan
   const { text, finalUrl } = await ctx.client.getText(track.url, ctx.signal);
   let mpd;
   try {
-    mpd = parseMpd(text, finalUrl);
+    mpd = parseMpd(text, finalUrl, { expandSegments: false });
   } catch (e) {
     throw new UserFacingError((e as Error).message, 'BAD_MANIFEST');
   }

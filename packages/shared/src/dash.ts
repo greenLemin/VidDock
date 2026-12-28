@@ -46,6 +46,15 @@ export interface DashManifest {
   drm?: string;
 }
 
+export interface ParseMpdOptions {
+  /**
+   * When true (default), eagerly materializes every representation's `segments` array.
+   * When false, validates the manifest and computes durations without expanding per-segment URLs;
+   * callers can materialize segments on demand via `expandRepresentationSegments(rep)`.
+   */
+  expandSegments?: boolean;
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Node = any;
 
@@ -69,6 +78,27 @@ interface DashBudget {
   totalSegments: number;
 }
 
+type SegmentExpander = () => DashRepresentation['segments'];
+
+/**
+ * Scoped to the parsed DashRepresentation object so expanders are garbage collected as soon as
+ * callers discard the manifest, without mutating DashRepresentation's public shape or retaining
+ * raw XML nodes.
+ */
+const lazySegmentExpanders = new WeakMap<DashRepresentation, SegmentExpander>();
+
+/**
+ * Materialize and cache `rep.segments` for a representation parsed with `{ expandSegments: false }`.
+ * Safe to call repeatedly or on eagerly expanded representations.
+ */
+export function expandRepresentationSegments(rep: DashRepresentation): DashRepresentation['segments'] {
+  const expander = lazySegmentExpanders.get(rep);
+  if (!expander) return rep.segments;
+  lazySegmentExpanders.delete(rep);
+  rep.segments = expander();
+  return rep.segments;
+}
+
 function rejectManifest(reason: string): never {
   throw new Error(`DASH manifest rejected: ${reason}`);
 }
@@ -82,19 +112,16 @@ function parseTimescale(raw: unknown, context: string): number {
   return value;
 }
 
-function pushSegment(
-  out: DashRepresentation,
-  budget: DashBudget,
-  segment: DashRepresentation['segments'][number],
-): void {
-  if (out.segments.length >= DASH_LIMITS.maxSegmentsPerRepresentation) {
+function reserveSegments(out: DashRepresentation, budget: DashBudget, currentCount: number, addCount: number): number {
+  const nextRepCount = currentCount + addCount;
+  if (nextRepCount > DASH_LIMITS.maxSegmentsPerRepresentation) {
     rejectManifest(`representation "${out.id}" exceeds ${DASH_LIMITS.maxSegmentsPerRepresentation} segments`);
   }
-  if (budget.totalSegments >= DASH_LIMITS.maxTotalSegments) {
+  if (budget.totalSegments + addCount > DASH_LIMITS.maxTotalSegments) {
     rejectManifest(`manifest exceeds ${DASH_LIMITS.maxTotalSegments} total segments`);
   }
-  out.segments.push(segment);
-  budget.totalSegments += 1;
+  budget.totalSegments += addCount;
+  return nextRepCount;
 }
 
 const ARRAY_TAGS = new Set([
@@ -108,6 +135,16 @@ const ARRAY_TAGS = new Set([
   'Label',
   'Role',
 ]);
+
+const MPD_XML_PARSER = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  removeNSPrefix: true,
+  isArray: (name: string) => ARRAY_TAGS.has(name),
+  parseAttributeValue: false,
+  parseTagValue: false,
+  processEntities: true,
+});
 
 export function parseIsoDuration(value: string | undefined): number {
   if (!value) return 0;
@@ -152,41 +189,114 @@ export function parseByteRange(range: unknown): string | undefined {
   return m ? `${m[1]}-${m[2]}` : undefined;
 }
 
+const TEMPLATE_TOKEN_RE = /\$(RepresentationID|Bandwidth|Number|Time)(?:%0?(\d+)?[du])?\$|\$\$/g;
+
+interface CompiledMediaTemplate {
+  parts: string[];
+  tokens: { kind: 'number' | 'time'; pad: number }[];
+}
+
+function parseTemplatePadding(width: string | undefined): number {
+  const pad = width === undefined ? 1 : Number(width);
+  if (!Number.isFinite(pad) || pad < 1 || pad > DASH_LIMITS.maxTemplatePadding) {
+    rejectManifest(`template padding width ${String(width)} exceeds ${DASH_LIMITS.maxTemplatePadding} characters`);
+  }
+  return pad;
+}
+
+/**
+ * Pre-substitute invariant `$RepresentationID$`, `$Bandwidth$`, and `$$` tokens once per
+ * representation, validating all padding widths upfront and leaving only `$Number$` / `$Time$`
+ * tokens for per-segment rendering.
+ */
+function compileMediaTemplate(tpl: string, id: string, bandwidth: number): CompiledMediaTemplate {
+  const parts: string[] = [];
+  const tokens: { kind: 'number' | 'time'; pad: number }[] = [];
+  const bwStr = String(bandwidth);
+  let staticBuf = '';
+  let lastIndex = 0;
+
+  TEMPLATE_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TEMPLATE_TOKEN_RE.exec(tpl)) !== null) {
+    if (match.index > lastIndex) {
+      staticBuf += tpl.slice(lastIndex, match.index);
+    }
+    const token = match[0];
+    if (token === '$$') {
+      staticBuf += '$';
+    } else {
+      const name = match[1]!;
+      const width = match[2];
+      const pad = parseTemplatePadding(width);
+      if (name === 'RepresentationID') {
+        staticBuf += width ? id.padStart(pad, '0') : id;
+      } else if (name === 'Bandwidth') {
+        staticBuf += bwStr.padStart(pad, '0');
+      } else {
+        parts.push(staticBuf);
+        staticBuf = '';
+        tokens.push({ kind: name === 'Number' ? 'number' : 'time', pad });
+      }
+    }
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex < tpl.length) {
+    staticBuf += tpl.slice(lastIndex);
+  }
+  parts.push(staticBuf);
+  return { parts, tokens };
+}
+
+function renderCompiledTemplate(compiled: CompiledMediaTemplate, number: number, time: number): string {
+  const { parts, tokens } = compiled;
+  if (tokens.length === 0) return parts[0]!;
+  let out = parts[0]!;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const raw = String(tok.kind === 'number' ? number : time);
+    out += tok.pad > 1 ? raw.padStart(tok.pad, '0') : raw;
+    out += parts[i + 1]!;
+  }
+  return out;
+}
+
 export function formatTemplate(
   tpl: string,
   vars: { id: string; bandwidth: number; number?: number; time?: number },
 ): string {
-  return tpl.replace(
-    /\$(RepresentationID|Bandwidth|Number|Time)(?:%0?(\d+)?[du])?\$|\$\$/g,
-    (m, name: string, width?: string) => {
-      if (m === '$$') return '$';
-      let val: string;
-      switch (name) {
-        case 'RepresentationID':
-          val = vars.id;
-          break;
-        case 'Bandwidth':
-          val = String(vars.bandwidth);
-          break;
-        case 'Number':
-          val = String(vars.number ?? 0);
-          break;
-        default:
-          val = String(vars.time ?? 0);
-      }
-      const pad = width === undefined ? 1 : Number(width);
-      if (!Number.isFinite(pad) || pad < 1 || pad > DASH_LIMITS.maxTemplatePadding) {
-        rejectManifest(`template padding width ${String(width)} exceeds ${DASH_LIMITS.maxTemplatePadding} characters`);
-      }
-      return name === 'RepresentationID' && !width ? val : val.padStart(pad, '0');
-    },
-  );
+  return tpl.replace(TEMPLATE_TOKEN_RE, (m, name: string, width?: string) => {
+    if (m === '$$') return '$';
+    let val: string;
+    switch (name) {
+      case 'RepresentationID':
+        val = vars.id;
+        break;
+      case 'Bandwidth':
+        val = String(vars.bandwidth);
+        break;
+      case 'Number':
+        val = String(vars.number ?? 0);
+        break;
+      default:
+        val = String(vars.time ?? 0);
+    }
+    const pad = parseTemplatePadding(width);
+    return name === 'RepresentationID' && !width ? val : val.padStart(pad, '0');
+  });
 }
 
 function mergeTemplate(parent: Node, child: Node): Node {
   if (!child) return parent;
   if (!parent) return child;
   return { ...parent, ...child };
+}
+
+interface TimelineRun {
+  startTime: number;
+  startNumber: number;
+  d: number;
+  count: number;
 }
 
 function buildRepresentation(
@@ -197,6 +307,7 @@ function buildRepresentation(
   mpdDuration: number,
   periodDuration: number,
   budget: DashBudget,
+  expandSegments: boolean,
 ): DashRepresentation {
   const id = String(rep['@_id'] ?? '');
   const bandwidth = Number(rep['@_bandwidth'] ?? 0);
@@ -237,6 +348,8 @@ function buildRepresentation(
       let number = startNumber;
       let firstSegmentSec: number | undefined;
       let timelineDurationSec = 0;
+      let repSegmentCount = 0;
+      const runs: TimelineRun[] = [];
       for (const s of arr(timeline.S)) {
         if (s['@_t'] !== undefined) {
           time = Number(s['@_t']);
@@ -278,20 +391,45 @@ function buildRepresentation(
               `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
           );
         }
-        for (let k = 0; k < count; k++) {
+        if (count > 0) {
+          repSegmentCount = reserveSegments(out, budget, repSegmentCount, count);
           if (firstSegmentSec === undefined) firstSegmentSec = time / timescale;
-          pushSegment(out, budget, {
-            url: resolveUrl(formatTemplate(media, { id, bandwidth, number, time }), repBase),
-            duration: d / timescale,
-          });
-          timelineDurationSec += d / timescale;
-          time += d;
-          number += 1;
+          runs.push({ startTime: time, startNumber: number, d, count });
+          timelineDurationSec += (count * d) / timescale;
+          time += count * d;
+          number += count;
         }
       }
       if (firstSegmentSec !== undefined) {
         out.timelineStartSec = firstSegmentSec;
         out.timelineDurationSec = timelineDurationSec;
+      }
+      if (runs.length > 0) {
+        const compiled = compileMediaTemplate(media, id, bandwidth);
+        const totalCount = repSegmentCount;
+        const materialize: SegmentExpander = () => {
+          const segments: DashRepresentation['segments'] = new Array(totalCount);
+          let idx = 0;
+          for (const run of runs) {
+            const segDur = run.d / timescale;
+            let t = run.startTime;
+            let num = run.startNumber;
+            for (let k = 0; k < run.count; k++) {
+              segments[idx++] = {
+                url: resolveUrl(renderCompiledTemplate(compiled, num, t), repBase),
+                duration: segDur,
+              };
+              t += run.d;
+              num += 1;
+            }
+          }
+          return segments;
+        };
+        if (expandSegments) {
+          out.segments = materialize();
+        } else {
+          lazySegmentExpanders.set(out, materialize);
+        }
       }
     } else {
       const dur = Number(tpl['@_duration'] ?? 0);
@@ -310,12 +448,23 @@ function buildRepresentation(
             `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
         );
       }
+      reserveSegments(out, budget, 0, count);
       out.timelineDurationSec = count * segDur;
-      for (let k = 0; k < count; k++) {
-        pushSegment(out, budget, {
-          url: resolveUrl(formatTemplate(media, { id, bandwidth, number: startNumber + k, time: k * dur }), repBase),
-          duration: segDur,
-        });
+      const compiled = compileMediaTemplate(media, id, bandwidth);
+      const materialize: SegmentExpander = () => {
+        const segments: DashRepresentation['segments'] = new Array(count);
+        for (let k = 0; k < count; k++) {
+          segments[k] = {
+            url: resolveUrl(renderCompiledTemplate(compiled, startNumber + k, k * dur), repBase),
+            duration: segDur,
+          };
+        }
+        return segments;
+      };
+      if (expandSegments) {
+        out.segments = materialize();
+      } else {
+        lazySegmentExpanders.set(out, materialize);
       }
     }
   } else if (list) {
@@ -336,15 +485,30 @@ function buildRepresentation(
           `(limit ${DASH_LIMITS.maxSegmentsPerRepresentation})`,
       );
     }
-    for (const su of segmentUrls) {
-      const mediaRef = typeof su === 'object' ? su?.['@_media'] : undefined;
-      pushSegment(out, budget, {
-        url: mediaRef ? resolveUrl(mediaRef, repBase) : repBase,
-        duration: dur,
-        range: typeof su === 'object' ? su?.['@_mediaRange'] : undefined,
+    reserveSegments(out, budget, 0, segmentUrls.length);
+    out.timelineDurationSec = segmentUrls.length * dur;
+    if (expandSegments) {
+      out.segments = segmentUrls.map((su) => {
+        const mediaRef = typeof su === 'object' ? su?.['@_media'] : undefined;
+        return {
+          url: mediaRef ? resolveUrl(mediaRef, repBase) : repBase,
+          duration: dur,
+          range: typeof su === 'object' ? su?.['@_mediaRange'] : undefined,
+        };
       });
+    } else if (segmentUrls.length > 0) {
+      const rawItems = segmentUrls.map((su) => ({
+        media: (typeof su === 'object' ? su?.['@_media'] : undefined) as string | undefined,
+        range: (typeof su === 'object' ? su?.['@_mediaRange'] : undefined) as string | undefined,
+      }));
+      lazySegmentExpanders.set(out, () =>
+        rawItems.map((su) => ({
+          url: su.media ? resolveUrl(su.media, repBase) : repBase,
+          duration: dur,
+          range: su.range,
+        })),
+      );
     }
-    out.timelineDurationSec = out.segments.reduce((sum, s) => sum + s.duration, 0);
   } else if (segBase || arr(rep.BaseURL).length > 0) {
     out.singleFile = repBase;
   } else {
@@ -364,19 +528,11 @@ function parseFrameRate(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-export function parseMpd(xml: string, mpdUrl: string): DashManifest {
-  const parser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    removeNSPrefix: true,
-    isArray: (name: string) => ARRAY_TAGS.has(name),
-    parseAttributeValue: false,
-    parseTagValue: false,
-    processEntities: true,
-  });
+export function parseMpd(xml: string, mpdUrl: string, options?: ParseMpdOptions): DashManifest {
+  const expandSegments = options?.expandSegments ?? true;
   let doc: Node;
   try {
-    doc = parser.parse(xml);
+    doc = MPD_XML_PARSER.parse(xml);
   } catch (e) {
     throw new Error(`Invalid MPD XML: ${(e as Error).message}`);
   }
@@ -444,7 +600,9 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
       const reps: DashRepresentation[] = [];
       for (const rep of representationNodes) {
         if (contentType === 'text') continue;
-        reps.push(buildRepresentation(rep, set, period, periodBase, mpdDuration, periodDuration, budget));
+        reps.push(
+          buildRepresentation(rep, set, period, periodBase, mpdDuration, periodDuration, budget, expandSegments),
+        );
       }
       adaptations.push({
         id: String(set['@_id'] ?? adaptations.length),
@@ -466,7 +624,7 @@ export function parseMpd(xml: string, mpdUrl: string): DashManifest {
       const rep =
         p.adaptations.find((a) => a.contentType === 'video' || a.contentType === 'audio')?.representations[0] ??
         p.adaptations[0]?.representations[0];
-      return total + (rep?.segments.reduce((s, x) => s + x.duration, 0) ?? 0);
+      return total + (rep?.timelineDurationSec ?? rep?.segments.reduce((s, x) => s + x.duration, 0) ?? 0);
     }, 0);
   return { isLive, durationSec, periods, drm };
 }

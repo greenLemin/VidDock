@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as sharedUrl from '../../shared/src/url.ts';
 import {
   assembleStream,
   assertDownloadableHls,
@@ -579,6 +580,62 @@ video_1080p.m3u8`;
       );
       expect(normalPlan.streams.map((s) => s.kind)).toEqual(['video', 'audio']);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('planDash expands segments only for the selected video and audio representations', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-dash-lazy-plan-'));
+    const videoReps = Array.from(
+      { length: 8 },
+      (_, i) => `
+      <Representation id="v${i}" bandwidth="${(i + 1) * 500000}" width="${320 + i * 200}" height="${180 + i * 112}" codecs="avc1.4d401f">
+        <SegmentTemplate timescale="1000" initialization="v${i}/init.mp4" media="v${i}/seg-$Number$.m4s" startNumber="1" duration="2000" />
+      </Representation>`,
+    ).join('');
+    const audioReps = Array.from(
+      { length: 2 },
+      (_, i) => `
+      <Representation id="a${i}" bandwidth="${(i + 1) * 64000}" codecs="mp4a.40.2">
+        <SegmentTemplate timescale="1000" initialization="a${i}/init.mp4" media="a${i}/seg-$Number$.m4s" startNumber="1" duration="2000" />
+      </Representation>`,
+    ).join('');
+    const mpdContent = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT20S">
+  <Period id="0" duration="PT20S">
+    <AdaptationSet contentType="video" mimeType="video/mp4">${videoReps}
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">${audioReps}
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const mockClient = {
+      getText: async (url: string) => ({ text: mpdContent, finalUrl: url }),
+    } as unknown as HttpClient;
+    const ctx: PlanContext = {
+      client: mockClient,
+      workDir: tmpDir,
+      signal: new AbortController().signal,
+      trackIndex: 0,
+    };
+
+    const resolveSpy = vi.spyOn(sharedUrl, 'resolveUrl');
+    try {
+      const plan = await planTrack(
+        { type: 'dash', url: 'https://example.com/manifest.mpd', videoRepId: 'v3', audioRepId: 'a0' },
+        ctx,
+      );
+      expect(plan.streams).toHaveLength(2);
+      // 1 init + 10 media segments per selected representation
+      expect(plan.streams[0]!.parts).toHaveLength(11);
+      expect(plan.streams[1]!.parts).toHaveLength(11);
+
+      const resolvedSegmentRefs = resolveSpy.mock.calls.map((c) => c[0]).filter((ref) => ref.includes('/seg-'));
+      // Exactly 20 segment URLs expanded (10 for v3 + 10 for a0), NOT 100 across all 10 representations
+      expect(resolvedSegmentRefs).toHaveLength(20);
+      expect(resolvedSegmentRefs.every((ref) => ref.startsWith('v3/') || ref.startsWith('a0/'))).toBe(true);
+    } finally {
+      resolveSpy.mockRestore();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
