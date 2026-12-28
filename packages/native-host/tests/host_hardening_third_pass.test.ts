@@ -103,11 +103,14 @@ interface EncryptedHlsFixture {
   iv: Buffer;
 }
 
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
 function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   const dir = tempDir('aes-map');
   const fragPath = path.join(dir, 'frag.mp4');
   execFileSync(
-    'ffmpeg',
+    ffmpegBin!,
     [
       '-hide_banner',
       '-loglevel',
@@ -168,7 +171,7 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+describe.skipIf(!ffmpegBin || !ffprobeBin)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
   let fixture: EncryptedHlsFixture;
   beforeAll(() => {
     fixture = createEncryptedFmp4Fixture();
@@ -325,8 +328,8 @@ seg-b0.m4s
       },
       {
         workRoot,
-        ffmpeg: 'ffmpeg',
-        ffprobe: 'ffprobe',
+        ffmpeg: ffmpegBin!,
+        ffprobe: ffprobeBin!,
         // Only the final remux is stubbed: the assembled stream is already a valid fMP4.
         runFfmpeg: async (_bin, args) => {
           const inputIndex = args.indexOf('-i');
