@@ -70,6 +70,7 @@ export interface MediasiteStream {
   /** True when the stream is only slide images (no downloadable video). */
   slidesOnly: boolean;
   slides?: MediasiteSlide[];
+  hasAudio?: boolean;
 }
 
 export interface MediasiteCaption {

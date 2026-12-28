@@ -628,6 +628,295 @@ segment1.ts
     expect(item!.unsupportedReason).toContain('could not be verified');
   });
 
+  it('falls back from Smooth Streaming at urls[0] to native HLS at urls[1] and extracts real qualities and subtitles', async () => {
+    const msHlsMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Manifest CC",LANGUAGE="en",URI="subs.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,AUDIO="aud"
+360p.m3u8`;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://lecture.example.edu/native/master.m3u8') {
+        return new Response(msHlsMaster, { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/ms05',
+      payload: {
+        Presentation: {
+          Id: 'pres_ms05_hls',
+          Title: 'MS-05 Fallback Lecture',
+          Duration: 1800000,
+          Transcripts: [{ Url: 'https://lecture.example.edu/captions.vtt', Language: 'en', Name: 'Lecture CC' }],
+          Streams: [
+            {
+              StreamType: 0,
+              HasAudio: true,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/video.ism/manifest', MimeType: 'application/vnd.ms-sstr+xml' },
+                {
+                  Location: 'https://lecture.example.edu/native/master.m3u8',
+                  MimeType: 'application/vnd.apple.mpegurl',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_ms05_hls');
+    expect(item).toBeDefined();
+    expect(item!.kind).toBe('hls');
+    expect(item!.url).toBe('https://lecture.example.edu/native/master.m3u8');
+    expect(item!.unsupportedReason).toBeUndefined();
+    expect(item!.qualities.map((q) => q.height)).toEqual([720, 360]);
+    expect(item!.audioTracks).toHaveLength(1);
+    expect(item!.audioTracks[0]!.ref).toBe('https://lecture.example.edu/native/audio.m3u8');
+    expect(item!.subtitles.map((s) => s.url)).toEqual([
+      'https://lecture.example.edu/captions.vtt',
+      'https://lecture.example.edu/native/subs.m3u8',
+    ]);
+    expect(item!.durationSec).toBe(1800);
+    expect(item!.hasAudio).toBe(true);
+  });
+
+  it('falls back from Smooth Streaming at urls[0] to direct MP4 at urls[1]', async () => {
+    const fetchMock = vi.fn(async () => new Response('Not found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/ms05mp4',
+      payload: {
+        Presentation: {
+          Id: 'pres_ms05_mp4',
+          Title: 'MS-05 MP4 Fallback',
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/video.ism/manifest', MimeType: 'application/vnd.ms-sstr+xml' },
+                { Location: 'https://lecture.example.edu/fallback/video.mp4', MimeType: 'video/mp4' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_ms05_mp4');
+    expect(item).toBeDefined();
+    expect(item!.kind).toBe('direct');
+    expect(item!.url).toBe('https://lecture.example.edu/fallback/video.mp4');
+    expect(item!.unsupportedReason).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sets unsupportedReason only when every candidate in VideoUrls fails verification or manifest checks', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('Forbidden', { status: 403 })),
+    );
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/allfail',
+      payload: {
+        Presentation: {
+          Id: 'pres_all_fail',
+          Title: 'All Candidates Failed',
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/video.ism/manifest', MimeType: 'application/vnd.ms-sstr+xml' },
+                {
+                  Location: 'https://lecture.example.edu/broken/master.m3u8',
+                  MimeType: 'application/vnd.apple.mpegurl',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_all_fail');
+    expect(item).toBeDefined();
+    expect(item!.unsupportedReason).toBeDefined();
+  });
+
+  it('tries remaining VideoUrls when native HLS returns DRM error and extracts DASH qualities and fallback duration', async () => {
+    const drmHls = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay-key"
+#EXTINF:10.0,
+seg0.ts
+#EXT-X-ENDLIST`;
+
+    const dashMpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT45M30S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="init-$RepresentationID$.m4s" media="seg-$RepresentationID$-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S t="0" d="4000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1080" width="1920" height="1080" bandwidth="4500000" codecs="avc1.640028"/>
+      <Representation id="v480" width="854" height="480" bandwidth="1200000" codecs="avc1.4d401e"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+      <SegmentTemplate timescale="1000" initialization="init-$RepresentationID$.m4s" media="seg-$RepresentationID$-$Number$.m4s" startNumber="1">
+        <SegmentTimeline><S t="0" d="4000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('.m3u8')) return new Response(drmHls, { status: 200 });
+        if (url.endsWith('.mpd')) return new Response(dashMpd, { status: 200 });
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/dashfallback',
+      payload: {
+        Presentation: {
+          Id: 'pres_dash_fallback',
+          Title: 'DASH Fallback Lecture',
+          Transcripts: [{ Url: 'https://lecture.example.edu/pres-cc.vtt', Language: 'en', Name: 'Pres CC' }],
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/drm/index.m3u8', MimeType: 'application/vnd.apple.mpegurl' },
+                { Location: 'https://lecture.example.edu/clear/manifest.mpd', MimeType: 'application/dash+xml' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_dash_fallback');
+    expect(item).toBeDefined();
+    expect(item!.kind).toBe('dash');
+    expect(item!.url).toBe('https://lecture.example.edu/clear/manifest.mpd');
+    expect(item!.unsupportedReason).toBeUndefined();
+    expect(item!.qualities.map((q) => q.height)).toEqual([1080, 480]);
+    expect(item!.audioTracks).toHaveLength(1);
+    expect(item!.durationSec).toBe(2730);
+    expect(item!.subtitles).toHaveLength(1);
+    expect(item!.subtitles[0]!.url).toBe('https://lecture.example.edu/pres-cc.vtt');
+  });
+
+  it('keeps a native Mediasite manifest downloadable with a default quality on transient timeout when no later candidate succeeds', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('native.m3u8')) {
+          throw new DOMException('Request timed out', 'AbortError');
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/timeout',
+      payload: {
+        Presentation: {
+          Id: 'pres_timeout',
+          Title: 'Timeout Fallback',
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/native.m3u8', MimeType: 'application/vnd.apple.mpegurl' },
+                { Location: 'https://lecture.example.edu/video.ism/manifest', MimeType: 'application/vnd.ms-sstr+xml' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_timeout');
+    expect(item).toBeDefined();
+    expect(item!.kind).toBe('hls');
+    expect(item!.url).toBe('https://lecture.example.edu/native.m3u8');
+    expect(item!.unsupportedReason).toBeUndefined();
+    expect(item!.qualities).toEqual([{ id: 'q0', label: 'Default', ref: 'https://lecture.example.edu/native.m3u8' }]);
+  });
+
+  it('reports hasAudio: false for video-only Mediasite slide streams', async () => {
+    const slideHls = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1920x1080
+slides-1080p.m3u8`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(slideHls, { status: 200 })),
+    );
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/dual',
+      payload: {
+        Presentation: {
+          Id: 'pres_dual_audio',
+          Title: 'Dual Stream Lecture',
+          Streams: [
+            {
+              StreamType: 0,
+              HasAudio: true,
+              VideoUrls: [{ Location: 'https://lecture.example.edu/cam.mp4', MimeType: 'video/mp4' }],
+            },
+            {
+              StreamType: 1,
+              HasAudio: false,
+              VideoUrls: [
+                { Location: 'https://lecture.example.edu/slides.m3u8', MimeType: 'application/vnd.apple.mpegurl' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const cam = items.find((candidate) => candidate.url === 'https://lecture.example.edu/cam.mp4');
+    const slides = items.find((candidate) => candidate.url === 'https://lecture.example.edu/slides.m3u8');
+    expect(cam).toBeDefined();
+    expect(cam!.hasAudio).toBe(true);
+    expect(cam!.hasVideo).toBe(true);
+    expect(slides).toBeDefined();
+    expect(slides!.hasAudio).toBe(false);
+    expect(slides!.hasVideo).toBe(true);
+    expect(slides!.qualities.map((q) => q.height)).toEqual([1080]);
+  });
+
   it('persists sender.frameId for MEDIA_DETECTED reports (STORE-2)', async () => {
     const report: MediaDetectedReport = {
       type: 'MEDIA_DETECTED',

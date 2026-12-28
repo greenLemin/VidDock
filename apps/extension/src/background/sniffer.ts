@@ -6,8 +6,10 @@ import type {
   MediaDetectedReport,
   MediaItem,
   MediaKind,
+  MediasiteMediaUrl,
   MediasiteReport,
   Quality,
+  SubtitleTrack,
 } from '@viddock/shared';
 import {
   dedupeKey,
@@ -713,49 +715,55 @@ export class MediaSniffer {
       defaultLayout = (await taskCoordinator.getSettings()).dualStreamLayout || 'side-by-side';
     } catch {}
 
+    const presSubtitles: SubtitleTrack[] = pres.captions.map((c, i) => ({
+      id: `c_${i}`,
+      label: c.label,
+      language: c.language,
+      url: c.url,
+      format: 'vtt',
+    }));
+
     for (const s of pres.streams) {
       if (s.slidesOnly || s.urls.length === 0) continue;
-      const primaryUrl = s.urls[0];
-      if (!primaryUrl) continue;
 
-      const usesDerivedHls = Boolean(primaryUrl.derivedHls);
-      const streamUrl = primaryUrl.derivedHls || primaryUrl.url;
-      const streamKind = primaryUrl.kind === 'smooth' ? 'hls' : primaryUrl.kind;
-      const isAudio = s.streamType === 2 || isAudioUrlOrMime(primaryUrl.mimeType, streamUrl);
+      const resolved = await this.resolveMediasiteStream(s.urls, s.streamType);
+      if (!resolved) continue;
 
-      let unsupportedReason: string | undefined;
-      if (primaryUrl.kind === 'smooth' && !primaryUrl.derivedHls) {
-        unsupportedReason = 'Smooth Streaming manifest has no verified HLS derivative';
-      } else if (usesDerivedHls && !(await this.verifyUrlReachable(streamUrl))) {
-        // Never present a derived URL as if it were verified.
-        unsupportedReason = 'Derived HLS URL could not be verified (Smooth Streaming)';
+      const { streamUrl, streamKind, isAudio, described, unsupportedReason } = resolved;
+
+      const mergedSubtitles: SubtitleTrack[] = [...presSubtitles];
+      const seenSubtitleUrls = new Set(presSubtitles.map((sub) => sub.url));
+      for (const sub of described.subtitles) {
+        if (!seenSubtitleUrls.has(sub.url)) {
+          seenSubtitleUrls.add(sub.url);
+          mergedSubtitles.push(sub);
+        }
       }
+
+      const hasVideo = !isAudio && described.hasVideo;
+      const hasAudio = isAudio ? true : s.hasAudio !== undefined ? s.hasAudio : described.hasAudio;
 
       // Tab-scoped so the same Mediasite presentation open in two tabs cannot collide.
       const rawItemId = `ms_${tabId}_${groupId}_${s.index}`;
       const item: MediaItem = {
         id: isSafeMediaId(rawItemId) ? rawItemId : deriveMediaId('ms', rawItemId),
         tabId,
-        kind: streamKind as MediaKind,
+        kind: streamKind,
         url: streamUrl,
         title: `${sanitizeFilename(pres.title)} - ${s.label}`,
         pageUrl: report.pageUrl,
-        durationSec: pres.durationSec,
-        qualities: [{ id: 'best', label: 'Best Quality', ref: streamUrl }],
-        audioTracks: [],
-        subtitles: pres.captions.map((c, i) => ({
-          id: `c_${i}`,
-          label: c.label,
-          language: c.language,
-          url: c.url,
-          format: 'vtt',
-        })),
+        durationSec: pres.durationSec ?? described.durationSec,
+        qualities:
+          described.qualities.length > 0 ? described.qualities : [{ id: 'q0', label: 'Default', ref: streamUrl }],
+        audioTracks: described.audioTracks,
+        subtitles: mergedSubtitles,
         source: 'mediasite',
         groupId,
         trackLabel: s.label,
         layout: defaultLayout,
-        hasVideo: !isAudio,
-        hasAudio: true,
+        hasVideo,
+        hasAudio,
+        isLive: described.isLive,
         unsupportedReason,
         detectedAt: Date.now(),
       };
@@ -765,16 +773,214 @@ export class MediaSniffer {
     }
   }
 
-  private async verifyUrlReachable(url: string): Promise<boolean> {
-    try {
-      const head = await fetchWithTimeout(url, { method: 'HEAD', credentials: 'include' }, VERIFY_TIMEOUT_MS);
-      if (head.ok) return true;
-      // Some CDNs reject HEAD; a cheap ranged/short GET is the fallback.
-      const get = await fetchWithTimeout(url, { credentials: 'include' }, VERIFY_TIMEOUT_MS);
-      return get.ok;
-    } catch {
-      return false;
+  private async resolveMediasiteStream(
+    urls: MediasiteMediaUrl[],
+    streamType?: number,
+  ): Promise<
+    | {
+        streamUrl: string;
+        streamKind: MediaKind;
+        isAudio: boolean;
+        described: DescribedMedia;
+        unsupportedReason?: string;
+      }
+    | undefined
+  > {
+    // Prefer native HLS, DASH, and direct candidates over derived Smooth Streaming URLs.
+    const orderedUrls = [...urls.filter((u) => u.kind !== 'smooth'), ...urls.filter((u) => u.kind === 'smooth')];
+
+    type CandidateResult = {
+      streamUrl: string;
+      streamKind: MediaKind;
+      isAudio: boolean;
+      described: DescribedMedia;
+      unsupportedReason?: string;
+    };
+
+    let timeoutFallback: CandidateResult | undefined;
+    let firstFailure: CandidateResult | undefined;
+
+    for (const candidate of orderedUrls) {
+      const usesDerivedHls = candidate.kind === 'smooth' && Boolean(candidate.derivedHls);
+      const streamUrl = usesDerivedHls ? (candidate.derivedHls as string) : candidate.url;
+      const streamKind: MediaKind = candidate.kind === 'smooth' ? 'hls' : candidate.kind;
+      const isAudio = streamType === 2 || isAudioUrlOrMime(candidate.mimeType, streamUrl);
+
+      if (candidate.kind === 'smooth' && !candidate.derivedHls) {
+        if (!firstFailure) {
+          firstFailure = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described: {
+              qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+              audioTracks: [],
+              subtitles: [],
+              hasVideo: !isAudio,
+              hasAudio: true,
+            },
+            unsupportedReason: 'Smooth Streaming manifest has no verified HLS derivative',
+          };
+        }
+        continue;
+      }
+
+      if (streamKind === 'direct') {
+        return {
+          streamUrl,
+          streamKind,
+          isAudio,
+          described: {
+            qualities: [{ id: 'direct0', label: 'Original', ref: streamUrl }],
+            audioTracks: [],
+            subtitles: [],
+            hasVideo: !isAudio,
+            hasAudio: true,
+          },
+        };
+      }
+
+      let response: Response | undefined;
+      let fetchFailed = false;
+      try {
+        response = await fetchWithTimeout(
+          streamUrl,
+          { credentials: 'include' },
+          usesDerivedHls ? VERIFY_TIMEOUT_MS : MANIFEST_FETCH_TIMEOUT_MS,
+        );
+      } catch {
+        fetchFailed = true;
+      }
+
+      if (fetchFailed) {
+        if (usesDerivedHls) {
+          // Never present a derived URL as if it were verified.
+          if (!firstFailure) {
+            firstFailure = {
+              streamUrl,
+              streamKind,
+              isAudio,
+              described: {
+                qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+                audioTracks: [],
+                subtitles: [],
+                hasVideo: !isAudio,
+                hasAudio: true,
+              },
+              unsupportedReason: 'Derived HLS URL could not be verified (Smooth Streaming)',
+            };
+          }
+        } else if (!timeoutFallback) {
+          // Keep native manifest downloadable with a default quality if no later candidate succeeds.
+          timeoutFallback = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described: {
+              qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+              audioTracks: [],
+              subtitles: [],
+              hasVideo: !isAudio,
+              hasAudio: true,
+            },
+          };
+        }
+        continue;
+      }
+
+      if (!response || !response.ok) {
+        if (!firstFailure) {
+          firstFailure = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described: {
+              qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+              audioTracks: [],
+              subtitles: [],
+              hasVideo: !isAudio,
+              hasAudio: true,
+            },
+            unsupportedReason: usesDerivedHls
+              ? 'Derived HLS URL could not be verified (Smooth Streaming)'
+              : response
+                ? `Manifest request failed (HTTP ${response.status})`
+                : 'Manifest request failed',
+          };
+        }
+        continue;
+      }
+
+      let text = '';
+      try {
+        text = await readManifestText(response);
+      } catch {
+        if (!firstFailure) {
+          firstFailure = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described: {
+              qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+              audioTracks: [],
+              subtitles: [],
+              hasVideo: !isAudio,
+              hasAudio: true,
+            },
+            unsupportedReason: usesDerivedHls
+              ? 'Derived HLS URL could not be verified (Smooth Streaming)'
+              : 'Manifest could not be read',
+          };
+        }
+        continue;
+      }
+
+      let described: DescribedMedia;
+      try {
+        described = streamKind === 'hls' ? describeHls(text, streamUrl) : describeDash(text, streamUrl);
+      } catch {
+        if (!firstFailure) {
+          firstFailure = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described: {
+              qualities: [{ id: 'q0', label: 'Default', ref: streamUrl }],
+              audioTracks: [],
+              subtitles: [],
+              hasVideo: !isAudio,
+              hasAudio: true,
+            },
+            unsupportedReason: usesDerivedHls
+              ? 'Derived HLS URL could not be verified (Smooth Streaming)'
+              : 'Manifest could not be parsed',
+          };
+        }
+        continue;
+      }
+
+      if (described.unsupportedReason) {
+        if (!firstFailure) {
+          firstFailure = {
+            streamUrl,
+            streamKind,
+            isAudio,
+            described,
+            unsupportedReason: described.unsupportedReason,
+          };
+        }
+        continue;
+      }
+
+      return {
+        streamUrl,
+        streamKind,
+        isAudio,
+        described,
+      };
     }
+
+    return timeoutFallback ?? firstFailure;
   }
 }
 

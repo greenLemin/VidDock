@@ -89,6 +89,9 @@ function splitTopLevelBoxes(buf: Buffer): Box[] {
   return boxes;
 }
 
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
 const KEY = crypto.randomBytes(16);
 function encrypt(plain: Buffer, iv: Buffer): Buffer {
   const c = crypto.createCipheriv('aes-128-cbc', KEY, iv);
@@ -102,9 +105,6 @@ interface EncryptedHlsFixture {
   plainFmp4: Buffer;
   iv: Buffer;
 }
-
-const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
-const ffprobeBin = ffmpegModule.findBinary('ffprobe');
 
 function createEncryptedFmp4Fixture(ffmpegPath: string): EncryptedHlsFixture {
   const dir = tempDir('aes-map');
