@@ -32,9 +32,64 @@ function mk(...p: string[]): string {
   return d;
 }
 
+const FIXTURE_LOCK = path.resolve(FIXTURE_ROOT, '../fixtures.lock');
+const LOCK_STALE_MS = 120_000;
+let inflightFixtures: Promise<string> | null = null;
+
+async function withFixtureLock<T>(fn: () => Promise<T>): Promise<T> {
+  fs.mkdirSync(path.dirname(FIXTURE_LOCK), { recursive: true });
+  const deadline = Date.now() + LOCK_STALE_MS;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(FIXTURE_LOCK, 'wx');
+      fs.writeSync(fd, `${process.pid}\n`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(FIXTURE_LOCK);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.rmSync(FIXTURE_LOCK, { force: true });
+          continue;
+        }
+      } catch {
+        // Lock was just released by another worker; retry immediately.
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for fixture lock: ${FIXTURE_LOCK}`);
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    try {
+      fs.rmSync(FIXTURE_LOCK, { force: true });
+    } catch {}
+  }
+}
+
 /** Build deterministic, locally generated media fixtures (no third-party media). Cached under .tmp/fixtures. */
 export async function ensureFixtures(): Promise<string> {
   const marker = path.join(FIXTURE_ROOT, '.complete-v2');
+  if (fs.existsSync(marker)) {
+    ensureMultiPeriodManifest();
+    return FIXTURE_ROOT;
+  }
+  if (!inflightFixtures) {
+    inflightFixtures = withFixtureLock(() => buildFixtures(marker)).finally(() => {
+      inflightFixtures = null;
+    });
+  }
+  return inflightFixtures;
+}
+
+async function buildFixtures(marker: string): Promise<string> {
   if (fs.existsSync(marker)) {
     ensureMultiPeriodManifest();
     return FIXTURE_ROOT;
