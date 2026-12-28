@@ -307,17 +307,26 @@ try {
 
   await popup.reload({ waitUntil: 'load' });
   await popup.waitForTimeout(1000);
+  const completedStatusText = (
+    (await popup
+      .locator(`${popupCardSelector} .card-task-status--completed`)
+      .first()
+      .innerText()
+      .catch(() => '')) || ''
+  ).trim();
   const downloadButtonText = (
     (await popup
-      .locator(`${popupCardSelector} button.btn-primary`)
+      .locator(`${popupCardSelector} button.card-task-redownload, ${popupCardSelector} button.btn-primary`)
       .first()
       .innerText()
       .catch(() => '')) || ''
   ).trim();
   check(
-    'real popup keeps the seeded card after reload and exposes a Download button',
-    (await popup.locator(popupCardSelector).count()) > 0 && downloadButtonText.includes('Download Video'),
-    `button="${downloadButtonText}"`,
+    'real popup keeps the seeded card after reload and syncs completed task status',
+    (await popup.locator(popupCardSelector).count()) > 0 &&
+      completedStatusText === 'Downloaded' &&
+      downloadButtonText.includes('Download Again'),
+    `status="${completedStatusText}" button="${downloadButtonText}"`,
   );
   check('real popup has no uncaught page errors', popupErrors.length === 0, popupErrors.join('; '));
   await popup.screenshot({ path: path.join(screenshots, 'popup-real-extension-380.png') });

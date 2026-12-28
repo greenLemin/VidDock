@@ -1155,4 +1155,584 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  describe('Non-live media card task state synchronization', () => {
+    const makeVodItem = (overrides: Partial<MediaItem> = {}): MediaItem => ({
+      id: 'vod-1',
+      url: 'https://cdn.example.com/lecture/master.m3u8',
+      pageUrl: 'https://example.com/watch/1',
+      tabId: 1,
+      title: 'Intro to Algorithms',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', ref: 'https://cdn.example.com/lecture/1080.m3u8', height: 1080 },
+        { id: 'q720', label: '720p', ref: 'https://cdn.example.com/lecture/720.m3u8', height: 720 },
+      ],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: 1000,
+      ...overrides,
+    });
+
+    const makeMediasiteGroup = (): MediaItem[] => [
+      {
+        id: 'ms-cam',
+        url: 'https://mediasite.edu/stream/camera.m3u8',
+        pageUrl: 'https://mediasite.edu/play/pres-1',
+        tabId: 1,
+        title: 'CS101 Lecture 4 - Primary video',
+        kind: 'hls',
+        source: 'mediasite',
+        groupId: 'pres-1',
+        trackLabel: 'Camera',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [{ id: 'q0', label: '720p', ref: 'https://mediasite.edu/stream/camera.m3u8', height: 720 }],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: 1000,
+      },
+      {
+        id: 'ms-slides',
+        url: 'https://mediasite.edu/stream/slides.m3u8',
+        pageUrl: 'https://mediasite.edu/play/pres-1',
+        tabId: 1,
+        title: 'CS101 Lecture 4 - Slides',
+        kind: 'hls',
+        source: 'mediasite',
+        groupId: 'pres-1',
+        trackLabel: 'Slides',
+        hasVideo: true,
+        hasAudio: false,
+        qualities: [{ id: 'q0', label: '720p', ref: 'https://mediasite.edu/stream/slides.m3u8', height: 720 }],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: 1001,
+      },
+    ];
+
+    const makeTask = (overrides: Partial<DownloadTask> = {}): DownloadTask => ({
+      id: 'task-1',
+      title: 'Intro to Algorithms',
+      state: 'queued',
+      engine: 'native',
+      kind: 'hls',
+      sourceUrl: 'https://cdn.example.com/lecture/master.m3u8',
+      pageUrl: 'https://example.com/watch/1',
+      progress: {
+        bytesDownloaded: 0,
+        bytesPerSec: 0,
+        segmentsDone: 0,
+        segmentsTotal: 100,
+        percent: 0,
+        elapsedMs: 0,
+      },
+      createdAt: 1000,
+      updatedAt: 1000,
+      ...overrides,
+    });
+
+    it('renders queued, downloading, processing, paused, failed, completed, and cancelled states on VOD cards', () => {
+      const controller = new PopupController();
+      const item = makeVodItem();
+      const setTasks = (tasks: DownloadTask[]) => {
+        (controller as unknown as { state: Partial<PopupState> }).state = {
+          tabId: 1,
+          items: [item],
+          tasks,
+          native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+          settings: {
+            preferredQuality: 'best',
+            subtitleMode: 'separate',
+            dualStreamLayout: 'side-by-side',
+          } as PopupState['settings'],
+        };
+      };
+      const renderCard = () =>
+        (controller as unknown as { createMediaCard: (m: MediaItem) => MockElement })['createMediaCard'](item);
+
+      // Queued
+      setTasks([makeTask({ state: 'queued' })]);
+      let btn = renderCard().querySelector('button.card-task-btn')!;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toBe('Queued');
+      expect(btn.getAttribute('data-task-state')).toBe('queued');
+
+      // Downloading with rounded percent
+      setTasks([
+        makeTask({
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 4200,
+            totalBytes: 10000,
+            bytesPerSec: 500,
+            segmentsDone: 42,
+            segmentsTotal: 100,
+            percent: 42.4,
+            elapsedMs: 1000,
+          },
+        }),
+      ]);
+      btn = renderCard().querySelector('button.card-task-btn')!;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toBe('Downloading 42%');
+
+      // Processing
+      setTasks([makeTask({ state: 'processing' })]);
+      btn = renderCard().querySelector('button.card-task-btn')!;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toBe('Processing...');
+
+      // Paused
+      setTasks([makeTask({ state: 'paused' })]);
+      btn = renderCard().querySelector('button.card-task-btn')!;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toBe('Paused');
+
+      // Failed
+      setTasks([makeTask({ state: 'failed', error: 'Network reset' })]);
+      btn = renderCard().querySelector('button.card-task-btn--failed')!;
+      expect(btn.disabled).toBeFalsy();
+      expect(btn.textContent).toBe('Retry Download');
+      expect(btn.title).toBe('Network reset');
+
+      // Completed
+      setTasks([makeTask({ state: 'completed' })]);
+      const completedCard = renderCard();
+      const badge = completedCard.querySelector('.card-task-status--completed')!;
+      const redownloadBtn = completedCard.querySelector('button.card-task-redownload')!;
+      expect(badge.textContent).toBe('Downloaded');
+      expect(redownloadBtn.disabled).toBeFalsy();
+      expect(redownloadBtn.textContent).toBe('Download Again');
+
+      // Cancelled returns to default Download Video button
+      setTasks([makeTask({ state: 'cancelled' })]);
+      const cancelledCard = renderCard();
+      expect(cancelledCard.querySelector('.card-task-btn')).toBeNull();
+      expect(cancelledCard.querySelector('.card-task-completed-row')).toBeNull();
+      const defaultBtn = cancelledCard.querySelector('button.btn-primary')!;
+      expect(defaultBtn.disabled).toBeFalsy();
+      expect(defaultBtn.innerHTML).toContain('Download Video');
+    });
+
+    it('matches tasks by request.tracks[].url and ranks active > queued > paused > failed > completed and newest updatedAt', () => {
+      const controller = new PopupController();
+      const item = makeVodItem();
+      const setTasks = (tasks: DownloadTask[]) => {
+        (controller as unknown as { state: Partial<PopupState> }).state = {
+          tabId: 1,
+          items: [item],
+          tasks,
+          native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+          settings: {
+            preferredQuality: 'best',
+            subtitleMode: 'separate',
+            dualStreamLayout: 'side-by-side',
+          } as PopupState['settings'],
+        };
+      };
+      const renderCard = () =>
+        (controller as unknown as { createMediaCard: (m: MediaItem) => MockElement })['createMediaCard'](item);
+
+      // Match via request.tracks[].url even when sourceUrl differs
+      setTasks([
+        makeTask({
+          id: 'track-match',
+          sourceUrl: 'https://cdn.example.com/other/manifest.m3u8',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 500,
+            totalBytes: 1000,
+            bytesPerSec: 100,
+            segmentsDone: 5,
+            segmentsTotal: 10,
+            percent: 50,
+            elapsedMs: 1000,
+          },
+          request: {
+            taskId: 'track-match',
+            title: item.title,
+            fileName: 'intro',
+            container: 'mp4',
+            tracks: [{ type: 'hls', url: item.url }],
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 500 },
+          },
+        }),
+      ]);
+      expect(renderCard().querySelector('button.card-task-btn')?.textContent).toBe('Downloading 50%');
+
+      // Priority ranking: active beats newer failed/completed/cancelled tasks
+      setTasks([
+        makeTask({ id: 't-cancelled', state: 'cancelled', updatedAt: 9000 }),
+        makeTask({ id: 't-completed', state: 'completed', updatedAt: 8000 }),
+        makeTask({ id: 't-failed', state: 'failed', updatedAt: 7000 }),
+        makeTask({ id: 't-paused', state: 'paused', updatedAt: 6000 }),
+        makeTask({ id: 't-queued', state: 'queued', updatedAt: 5000 }),
+        makeTask({
+          id: 't-active',
+          state: 'downloading',
+          updatedAt: 4000,
+          progress: {
+            bytesDownloaded: 150,
+            totalBytes: 1000,
+            bytesPerSec: 50,
+            segmentsDone: 1,
+            segmentsTotal: 10,
+            percent: 15,
+            elapsedMs: 1000,
+          },
+        }),
+      ]);
+      expect(renderCard().querySelector('button.card-task-btn')?.getAttribute('data-task-id')).toBe('t-active');
+
+      // Tie-breaker: newest updatedAt wins within the same priority
+      setTasks([
+        makeTask({ id: 't-fail-old', state: 'failed', error: 'Old error', updatedAt: 1000 }),
+        makeTask({ id: 't-fail-new', state: 'failed', error: 'New error', updatedAt: 2000 }),
+      ]);
+      const retryBtn = renderCard().querySelector('button.card-task-btn--failed')!;
+      expect(retryBtn.getAttribute('data-task-id')).toBe('t-fail-new');
+      expect(retryBtn.title).toBe('New error');
+    });
+
+    it('matches Mediasite presentation cards across bundled request.tracks and separate layout child tasks', () => {
+      const controller = new PopupController();
+      const groupItems = makeMediasiteGroup();
+      const setTasks = (tasks: DownloadTask[]) => {
+        (controller as unknown as { state: Partial<PopupState> }).state = {
+          tabId: 1,
+          items: groupItems,
+          tasks,
+          native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+          settings: {
+            preferredQuality: 'best',
+            subtitleMode: 'separate',
+            dualStreamLayout: 'side-by-side',
+          } as PopupState['settings'],
+        };
+      };
+      const renderMediasiteCard = () =>
+        (
+          controller as unknown as {
+            createMediasitePresentationCard: (groupId: string, items: MediaItem[]) => MockElement;
+          }
+        )['createMediasitePresentationCard']('pres-1', groupItems);
+
+      // Separate layout: camera completed, slides failed -> failed surfaces over completed
+      setTasks([
+        makeTask({
+          id: 'ms-cam-task',
+          sourceUrl: groupItems[0]!.url,
+          state: 'completed',
+          updatedAt: 5000,
+        }),
+        makeTask({
+          id: 'ms-slides-task',
+          sourceUrl: groupItems[1]!.url,
+          state: 'failed',
+          error: 'Slides segment 404',
+          updatedAt: 4000,
+        }),
+      ]);
+      const failedBtn = renderMediasiteCard().querySelector('button.card-task-btn--failed')!;
+      expect(failedBtn.textContent).toBe('Retry Download');
+      expect(failedBtn.getAttribute('data-task-id')).toBe('ms-slides-task');
+
+      // Bundled layout: matched by request.tracks[].url
+      setTasks([
+        makeTask({
+          id: 'ms-bundled-task',
+          sourceUrl: 'https://mediasite.edu/play/pres-1',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 630,
+            totalBytes: 1000,
+            bytesPerSec: 120,
+            segmentsDone: 63,
+            segmentsTotal: 100,
+            percent: 63,
+            elapsedMs: 1000,
+          },
+          request: {
+            taskId: 'ms-bundled-task',
+            title: 'CS101 Lecture 4',
+            fileName: 'cs101',
+            container: 'mp4',
+            tracks: [
+              { type: 'hls', url: groupItems[0]!.url },
+              { type: 'hls', url: groupItems[1]!.url },
+            ],
+            subtitles: [],
+            subtitleMode: 'none',
+            headers: {},
+            options: { segmentConcurrency: 4, maxRetries: 3, retryBaseMs: 500 },
+          },
+        }),
+      ]);
+      const activeBtn = renderMediasiteCard().querySelector('button.card-task-btn')!;
+      expect(activeBtn.disabled).toBe(true);
+      expect(activeBtn.textContent).toBe('Downloading 63%');
+    });
+
+    it('updates cards live across snapshot, task.update, and task.remove port events and clears Queued in VidDock', async () => {
+      const controller = new PopupController();
+      const item = makeVodItem();
+      const sendSpy = vi
+        .spyOn(chrome.runtime, 'sendMessage')
+        .mockResolvedValue({ ok: true, data: { taskId: 'task-live-sync' } } as never);
+      const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+
+      (controller as unknown as { state: Partial<PopupState> }).state = {
+        tabId: 1,
+        items: [item],
+        tasks: [],
+        native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+        settings: {
+          preferredQuality: 'best',
+          subtitleMode: 'separate',
+          dualStreamLayout: 'side-by-side',
+        } as PopupState['settings'],
+      };
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+      (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+
+      const port = connectSpy.mock.results[0]!.value as unknown as { simulateReceive: (msg: unknown) => void };
+      const mediaList = elements.get('media-list')!;
+
+      // Click Download Video -> temporarily shows Queued in VidDock
+      const initialBtn = mediaList.querySelector('button.btn-primary')!;
+      await (controller as unknown as { downloadMediaItem: (m: MediaItem, c?: MockElement) => Promise<void> })[
+        'downloadMediaItem'
+      ](item, mediaList.querySelector('.media-card')!);
+      expect(initialBtn.textContent).toBe('Queued in VidDock');
+      expect(sendSpy).toHaveBeenCalled();
+
+      // Background publishes task.update (queued) -> clears Queued in VidDock and shows Queued
+      port.simulateReceive({
+        type: 'task.update',
+        task: makeTask({ id: 'task-live-sync', state: 'queued', updatedAt: 2000 }),
+      });
+      expect(mediaList.querySelector('button.card-task-btn')?.textContent).toBe('Queued');
+
+      // Background publishes task.update (downloading 42%)
+      port.simulateReceive({
+        type: 'task.update',
+        task: makeTask({
+          id: 'task-live-sync',
+          state: 'downloading',
+          updatedAt: 3000,
+          progress: {
+            bytesDownloaded: 420,
+            totalBytes: 1000,
+            bytesPerSec: 100,
+            segmentsDone: 42,
+            segmentsTotal: 100,
+            percent: 42,
+            elapsedMs: 1000,
+          },
+        }),
+      });
+      expect(mediaList.querySelector('button.card-task-btn')?.textContent).toBe('Downloading 42%');
+
+      // Background publishes snapshot (completed)
+      port.simulateReceive({
+        type: 'snapshot',
+        tasks: [makeTask({ id: 'task-live-sync', state: 'completed', updatedAt: 4000 })],
+      });
+      expect(mediaList.querySelector('.card-task-status--completed')?.textContent).toBe('Downloaded');
+
+      // Background publishes task.remove -> card returns to default Download Video button
+      port.simulateReceive({ type: 'task.remove', taskId: 'task-live-sync' });
+      expect(mediaList.querySelector('.card-task-completed-row')).toBeNull();
+      expect(mediaList.querySelector('button.btn-primary')?.innerHTML).toContain('Download Video');
+
+      controller.dispose();
+    });
+
+    it('dispatches taskAction retry on failed cards and starts re-download on completed cards', async () => {
+      const controller = new PopupController();
+      const item = makeVodItem();
+      const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true } as never);
+
+      (controller as unknown as { state: Partial<PopupState> }).state = {
+        tabId: 1,
+        items: [item],
+        tasks: [makeTask({ id: 'failed-task-42', state: 'failed', error: 'Connection lost' })],
+        native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+        settings: {
+          preferredQuality: 'best',
+          subtitleMode: 'separate',
+          dualStreamLayout: 'side-by-side',
+        } as PopupState['settings'],
+      };
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+      const mediaList = elements.get('media-list')!;
+      const retryBtn = mediaList.querySelector('button.card-task-btn--failed')!;
+      retryBtn.click?.();
+
+      await vi.waitFor(() => {
+        expect(sendSpy).toHaveBeenCalledWith({
+          type: 'taskAction',
+          taskId: 'failed-task-42',
+          action: 'retry',
+        });
+      });
+
+      // Completed card re-download button dispatches startDownload
+      sendSpy.mockClear();
+      (controller as unknown as { state: Partial<PopupState> }).state.tasks = [
+        makeTask({ id: 'done-task-1', state: 'completed' }),
+      ];
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+      const redownloadBtn = mediaList.querySelector('button.card-task-redownload')!;
+      redownloadBtn.click?.();
+
+      await vi.waitFor(() => {
+        expect(sendSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'startDownload',
+            params: expect.objectContaining({ itemId: item.id }),
+          }),
+        );
+      });
+
+      controller.dispose();
+    });
+
+    it('skips DOM rebuilds for unrelated tasks and sub-percent ticks, and preserves focus across real state updates', () => {
+      const controller = new PopupController();
+      const item = makeVodItem();
+      const connectSpy = vi.spyOn(chrome.runtime, 'connect');
+
+      (controller as unknown as { state: Partial<PopupState> }).state = {
+        tabId: 1,
+        items: [item],
+        tasks: [
+          makeTask({
+            id: 'task-1',
+            state: 'downloading',
+            progress: {
+              bytesDownloaded: 421,
+              totalBytes: 1000,
+              bytesPerSec: 100,
+              segmentsDone: 42,
+              segmentsTotal: 100,
+              percent: 42.1,
+              elapsedMs: 1000,
+            },
+          }),
+        ],
+        native: { connected: true, version: '2.0.0', ffmpegAvailable: true } as NativeStatus,
+        settings: {
+          preferredQuality: 'best',
+          subtitleMode: 'separate',
+          dualStreamLayout: 'side-by-side',
+        } as PopupState['settings'],
+      };
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+      (controller as unknown as { connectStreamingPort: () => void })['connectStreamingPort']();
+
+      const port = connectSpy.mock.results[0]!.value as unknown as { simulateReceive: (msg: unknown) => void };
+      const mediaList = elements.get('media-list')!;
+      const initialCard = mediaList.querySelector('.media-card')!;
+
+      // Unrelated task update must not rebuild the card DOM
+      port.simulateReceive({
+        type: 'task.update',
+        task: makeTask({
+          id: 'unrelated-task',
+          sourceUrl: 'https://other.example.com/different.m3u8',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 500,
+            totalBytes: 1000,
+            bytesPerSec: 100,
+            segmentsDone: 50,
+            segmentsTotal: 100,
+            percent: 50,
+            elapsedMs: 1000,
+          },
+        }),
+      });
+      expect(mediaList.querySelector('.media-card')).toBe(initialCard);
+
+      // Sub-percent tick (42.1 -> 42.4 rounds to 42) must not rebuild the card DOM
+      port.simulateReceive({
+        type: 'task.update',
+        task: makeTask({
+          id: 'task-1',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 424,
+            totalBytes: 1000,
+            bytesPerSec: 100,
+            segmentsDone: 42,
+            segmentsTotal: 100,
+            percent: 42.4,
+            elapsedMs: 1000,
+          },
+        }),
+      });
+      expect(mediaList.querySelector('.media-card')).toBe(initialCard);
+
+      // Real state update (42% -> 43%) rebuilds DOM and restores focus on the quality selector
+      const bodyEl = createMockElement('body', 'body');
+      const qualitySelect = mediaList.querySelector('select.select-apple')!;
+      const doc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      doc.body = bodyEl;
+      doc.activeElement = qualitySelect;
+
+      // Simulate browser losing focus to body when mediaList.innerHTML is cleared
+      const origInnerHtmlDesc = Object.getOwnPropertyDescriptor(mediaList, 'innerHTML')!;
+      Object.defineProperty(mediaList, 'innerHTML', {
+        get: () => origInnerHtmlDesc.get!.call(mediaList),
+        set: (val: string) => {
+          origInnerHtmlDesc.set!.call(mediaList, val);
+          if (val === '') doc.activeElement = bodyEl;
+        },
+        configurable: true,
+      });
+
+      const origCreateElement = doc.createElement as (tag: string) => MockElement;
+      doc.createElement = (tag: string) => {
+        const el = origCreateElement(tag);
+        el.focus = () => {
+          doc.activeElement = el;
+        };
+        return el;
+      };
+
+      port.simulateReceive({
+        type: 'task.update',
+        task: makeTask({
+          id: 'task-1',
+          state: 'downloading',
+          progress: {
+            bytesDownloaded: 430,
+            totalBytes: 1000,
+            bytesPerSec: 100,
+            segmentsDone: 43,
+            segmentsTotal: 100,
+            percent: 43.2,
+            elapsedMs: 1000,
+          },
+        }),
+      });
+
+      const rebuiltSelect = mediaList.querySelector('select.select-apple')!;
+      expect(rebuiltSelect).not.toBe(qualitySelect);
+      expect(doc.activeElement).toBe(rebuiltSelect);
+      expect(mediaList.querySelector('button.card-task-btn')?.textContent).toBe('Downloading 43%');
+
+      controller.dispose();
+    });
+  });
 });

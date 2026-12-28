@@ -9,6 +9,7 @@ import type {
   Quality,
   Settings,
   StartDownloadParams,
+  TaskState,
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
@@ -507,9 +508,9 @@ export class PopupController {
             if (msg.native) {
               this.state.native = msg.native;
               this.renderHostStatus(msg.native);
-              this.renderMediaList();
             }
             this.renderTasksDock();
+            this.renderMediaList();
           } else if (msg.type === 'native.status' && msg.native) {
             if (this.state) {
               this.state.native = msg.native;
@@ -526,9 +527,11 @@ export class PopupController {
               this.state.tasks.push(msg.task);
             }
             this.renderTasksDock();
+            this.renderMediaList();
           } else if (msg.type === 'task.remove' && msg.taskId && this.state) {
             this.state.tasks = this.state.tasks.filter((t) => t.id !== msg.taskId);
             this.renderTasksDock();
+            this.renderMediaList();
           } else if (msg.type === 'media.detected' && msg.item && this.state && msg.tabId === this.state.tabId) {
             const idx = this.state.items.findIndex((i) => i.id === msg.item!.id);
             if (idx >= 0) {
@@ -892,6 +895,168 @@ export class PopupController {
     }
   }
 
+  private taskStatePriority(state: TaskState): number {
+    if (isActive(state)) return 5;
+    switch (state) {
+      case 'queued':
+        return 4;
+      case 'paused':
+        return 3;
+      case 'failed':
+        return 2;
+      case 'completed':
+        return 1;
+      case 'cancelled':
+      default:
+        return 0;
+    }
+  }
+
+  /**
+   * Match a MediaItem or Mediasite presentation group against current tasks by
+   * sourceUrl or request.tracks[].url. Ranks active and queued tasks ahead of
+   * paused, failed, and completed tasks, breaking ties by newest updatedAt.
+   * Cancelled tasks are ignored so the card returns to its default state.
+   */
+  private findMatchingTask(items: readonly MediaItem[]): DownloadTask | undefined {
+    const tasks = this.state?.tasks;
+    if (!tasks || tasks.length === 0) return undefined;
+
+    const urls = new Set(items.map((item) => item.url).filter(Boolean));
+    if (urls.size === 0) return undefined;
+
+    let bestTask: DownloadTask | undefined;
+    let bestPriority = 0;
+    let bestUpdatedAt = -1;
+
+    for (const task of tasks) {
+      if (task.state === 'cancelled') continue;
+      const matches = urls.has(task.sourceUrl) || Boolean(task.request?.tracks?.some((track) => urls.has(track.url)));
+      if (!matches) continue;
+
+      const priority = this.taskStatePriority(task.state);
+      const updatedAt = typeof task.updatedAt === 'number' ? task.updatedAt : 0;
+      if (!bestTask || priority > bestPriority || (priority === bestPriority && updatedAt > bestUpdatedAt)) {
+        bestTask = task;
+        bestPriority = priority;
+        bestUpdatedAt = updatedAt;
+      }
+    }
+
+    return bestTask;
+  }
+
+  private roundedTaskPercent(task: DownloadTask): number | null {
+    if (task.state !== 'downloading' || isIndeterminateTask(task)) return null;
+    return Math.round(clampPercent(task.progress?.percent));
+  }
+
+  private formatTaskStatusLabel(task: DownloadTask): string {
+    switch (task.state) {
+      case 'queued':
+        return 'Queued';
+      case 'paused':
+        return 'Paused';
+      case 'preparing':
+        return 'Preparing...';
+      case 'downloading': {
+        const percent = this.roundedTaskPercent(task);
+        return percent === null ? 'Downloading...' : `Downloading ${percent}%`;
+      }
+      case 'processing':
+        return 'Processing...';
+      case 'verifying':
+        return 'Verifying...';
+      default:
+        return 'Downloading...';
+    }
+  }
+
+  private createTaskActionControl(
+    task: DownloadTask,
+    options: { itemId: string; title: string; onDownload: () => Promise<void> },
+  ): HTMLElement {
+    if (task.state === 'failed') {
+      const btnRetry = document.createElement('button');
+      btnRetry.type = 'button';
+      btnRetry.className = 'btn-danger card-task-btn card-task-btn--failed';
+      btnRetry.style.width = '100%';
+      btnRetry.textContent = 'Retry Download';
+      btnRetry.setAttribute('data-task-id', task.id);
+      btnRetry.setAttribute('data-task-state', task.state);
+      btnRetry.setAttribute('aria-label', `Retry download: ${options.title}`);
+      btnRetry.setAttribute(FOCUS_KEY_ATTR, 'download');
+      btnRetry.setAttribute(FOCUS_ITEM_ATTR, options.itemId);
+      if (task.error) {
+        btnRetry.title = task.error;
+      }
+      btnRetry.addEventListener('click', async () => {
+        btnRetry.disabled = true;
+        btnRetry.textContent = 'Retrying...';
+        try {
+          const res = await chrome.runtime.sendMessage<unknown, BgResponse<unknown>>({
+            type: 'taskAction',
+            taskId: task.id,
+            action: 'retry',
+          });
+          if (res && !res.ok) {
+            btnRetry.disabled = false;
+            btnRetry.textContent = 'Retry Download';
+            return;
+          }
+        } catch {
+          btnRetry.disabled = false;
+          btnRetry.textContent = 'Retry Download';
+          return;
+        }
+        this.scheduleTimer(() => {
+          void this.refreshState();
+        }, 500);
+      });
+      return btnRetry;
+    }
+
+    if (task.state === 'completed') {
+      const row = document.createElement('div');
+      row.className = 'card-task-completed-row';
+      row.setAttribute('data-task-id', task.id);
+      row.setAttribute('data-task-state', task.state);
+
+      const statusBadge = document.createElement('span');
+      statusBadge.className = 'card-task-status card-task-status--completed';
+      statusBadge.textContent = 'Downloaded';
+      row.appendChild(statusBadge);
+
+      const btnRedownload = document.createElement('button');
+      btnRedownload.type = 'button';
+      btnRedownload.className = 'btn-secondary card-task-redownload';
+      btnRedownload.textContent = 'Download Again';
+      btnRedownload.setAttribute('aria-label', `Download again: ${options.title}`);
+      btnRedownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+      btnRedownload.setAttribute(FOCUS_ITEM_ATTR, options.itemId);
+      btnRedownload.addEventListener('click', async () => {
+        await options.onDownload();
+      });
+      row.appendChild(btnRedownload);
+      return row;
+    }
+
+    const label = this.formatTaskStatusLabel(task);
+    const stateModifier = task.state === 'queued' ? 'queued' : task.state === 'paused' ? 'paused' : 'active';
+    const btnStatus = document.createElement('button');
+    btnStatus.type = 'button';
+    btnStatus.className = `btn-primary card-task-btn card-task-btn--${stateModifier}`;
+    btnStatus.style.width = '100%';
+    btnStatus.disabled = true;
+    btnStatus.textContent = label;
+    btnStatus.setAttribute('data-task-id', task.id);
+    btnStatus.setAttribute('data-task-state', task.state);
+    btnStatus.setAttribute('aria-label', `${label}: ${options.title}`);
+    btnStatus.setAttribute(FOCUS_KEY_ATTR, 'download');
+    btnStatus.setAttribute(FOCUS_ITEM_ATTR, options.itemId);
+    return btnStatus;
+  }
+
   /**
    * Cheap deep signature of everything renderMediaList output depends on.
    * User selection state is deliberately excluded: those controls are updated
@@ -901,8 +1066,38 @@ export class PopupController {
   private mediaListSignature(): string {
     if (!this.state) return '';
     const settings = this.state.settings;
+    const items = this.state.items || [];
+    const mediasiteGroups = new Map<string, MediaItem[]>();
+    const otherItems: MediaItem[] = [];
+    for (const item of items) {
+      if (item.source === 'mediasite' && item.groupId) {
+        const group = mediasiteGroups.get(item.groupId) || [];
+        group.push(item);
+        mediasiteGroups.set(item.groupId, group);
+      } else {
+        otherItems.push(item);
+      }
+    }
+
+    const cardTasks: Array<[string, { id: string; state: TaskState; percent: number | null } | null]> = [];
+    for (const [groupId, groupItems] of mediasiteGroups.entries()) {
+      const matched = this.findMatchingTask(groupItems);
+      cardTasks.push([
+        groupId,
+        matched ? { id: matched.id, state: matched.state, percent: this.roundedTaskPercent(matched) } : null,
+      ]);
+    }
+    for (const item of otherItems) {
+      if (item.isLive) continue;
+      const matched = this.findMatchingTask([item]);
+      cardTasks.push([
+        item.id,
+        matched ? { id: matched.id, state: matched.state, percent: this.roundedTaskPercent(matched) } : null,
+      ]);
+    }
+
     const payload = {
-      items: this.state.items,
+      items,
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
       dualStreamLayout: settings?.dualStreamLayout,
@@ -911,6 +1106,7 @@ export class PopupController {
       activeLiveTaskIds: (this.state.tasks || [])
         .filter((task) => task.isLive && isActive(task.state))
         .map((task) => task.id),
+      cardTasks,
     };
     try {
       return JSON.stringify(payload);
@@ -1517,6 +1713,23 @@ export class PopupController {
         }
       });
     } else {
+      const matchedTask = !item.isLive ? this.findMatchingTask([item]) : undefined;
+      if (matchedTask) {
+        card.appendChild(
+          this.createTaskActionControl(matchedTask, {
+            itemId: item.id,
+            title: item.title,
+            onDownload: async () => {
+              await this.downloadMediaItem(item, card);
+              this.scheduleTimer(() => {
+                void this.refreshState();
+              }, 500);
+            },
+          }),
+        );
+        return card;
+      }
+
       btnDownload.innerHTML = item.isLive
         ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
         : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
@@ -1817,6 +2030,23 @@ export class PopupController {
         }
       });
     } else {
+      const matchedTask = this.findMatchingTask(items);
+      if (matchedTask) {
+        card.appendChild(
+          this.createTaskActionControl(matchedTask, {
+            itemId: groupId,
+            title: titleText,
+            onDownload: async () => {
+              await this.downloadMediasiteGroup(groupId, items, card);
+              this.scheduleTimer(() => {
+                void this.refreshState();
+              }, 500);
+            },
+          }),
+        );
+        return card;
+      }
+
       btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
       btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
       btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
@@ -2081,7 +2311,8 @@ export class PopupController {
         ? (document.querySelector(`[data-item-id="${escapeSelectorValue(item.id)}"]`) as HTMLElement | null)
         : null);
     const btnDownload = targetCard?.querySelector
-      ? (targetCard.querySelector('button.btn-primary:not(.btn-stop)') as HTMLButtonElement | null)
+      ? ((targetCard.querySelector('button.btn-primary:not(.btn-stop)') ||
+          targetCard.querySelector('button.card-task-redownload')) as HTMLButtonElement | null)
       : null;
 
     if (btnDownload) {
@@ -2205,7 +2436,8 @@ export class PopupController {
           (document.querySelector(`[data-item-id="${escapeSelectorValue(presentationId)}"]`) as HTMLElement | null)
         : null);
     const btnDownload = targetCard?.querySelector
-      ? (targetCard.querySelector('button.btn-primary') as HTMLButtonElement | null)
+      ? ((targetCard.querySelector('button.btn-primary') ||
+          targetCard.querySelector('button.card-task-redownload')) as HTMLButtonElement | null)
       : null;
 
     if (btnDownload) {
