@@ -40,6 +40,91 @@ export function extractBalancedJson(text: string, startIndex: number): string | 
 const RESCAN_INTERVAL_MS = 2000;
 const MAX_RESCAN_ATTEMPTS = 20;
 const SCAN_DEBOUNCE_MS = 200;
+const PRESENTATION_KEY = '"Presentation"';
+
+interface BraceFrame {
+  start: number;
+  hasPresentationKey: boolean;
+  hasChildPresentation: boolean;
+}
+
+function isPresentationPayload(parsed: unknown): boolean {
+  return Boolean(
+    parsed &&
+    typeof parsed === 'object' &&
+    ('Presentation' in (parsed as Record<string, unknown>) ||
+      Boolean((parsed as { d?: { Presentation?: unknown } })?.d?.Presentation)),
+  );
+}
+
+function findPresentationPayload(text: string): unknown | null {
+  if (!text.includes(PRESENTATION_KEY)) {
+    return null;
+  }
+
+  const stack: BraceFrame[] = [];
+  let inString = false;
+  let stringChar = '';
+  let escape = false;
+  const len = text.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === stringChar) {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      if (stack.length > 0 && text.startsWith(PRESENTATION_KEY, i)) {
+        let j = i + PRESENTATION_KEY.length;
+        while (j < len) {
+          const code = text.charCodeAt(j);
+          if (code === 32 || code === 9 || code === 10 || code === 13) {
+            j++;
+          } else {
+            break;
+          }
+        }
+        if (j < len && text.charCodeAt(j) === 58 /* ':' */) {
+          stack[stack.length - 1]!.hasPresentationKey = true;
+          if (stack.length >= 2) {
+            stack[stack.length - 2]!.hasChildPresentation = true;
+          }
+          i = j;
+          continue;
+        }
+      }
+      inString = true;
+      stringChar = '"';
+    } else if (ch === "'") {
+      inString = true;
+      stringChar = "'";
+    } else if (ch === '{') {
+      stack.push({ start: i, hasPresentationKey: false, hasChildPresentation: false });
+    } else if (ch === '}') {
+      const frame = stack.pop();
+      if (frame && (frame.hasPresentationKey || frame.hasChildPresentation)) {
+        const candidate = text.slice(frame.start, i + 1);
+        try {
+          const parsed = JSON.parse(candidate);
+          if (isPresentationPayload(parsed)) {
+            return parsed;
+          }
+        } catch {}
+      }
+    }
+  }
+
+  return null;
+}
 
 export class MediasiteDetector {
   private reported = false;
@@ -52,6 +137,7 @@ export class MediasiteDetector {
   private rescanAttempts = 0;
   private routeListenersAttached = false;
   private observing = false;
+  private scannedScripts = new WeakMap<object, string>();
 
   private boundRouteListener = () => this.handleRouteChange();
   private boundLoadListener = () => this.scan();
@@ -189,54 +275,18 @@ export class MediasiteDetector {
     // 1. Look for embedded Mediasite Player Options in script tags
     const scripts = this.doc?.querySelectorAll ? this.doc.querySelectorAll('script') : [];
     for (const s of Array.from(scripts)) {
-      const text = s.textContent || '';
-      if (
-        text.includes('GetPlayerOptions') ||
-        text.includes('MediasitePlayerConfiguration') ||
-        text.includes('"Presentation"')
-      ) {
-        // Try balanced-brace extraction around "Presentation" matches
-        const presRegex = /["']?Presentation["']?/g;
-        let presMatch: RegExpExecArray | null;
-        while ((presMatch = presRegex.exec(text)) !== null) {
-          const presIdx = presMatch.index;
-          for (let i = presIdx - 1; i >= 0; i--) {
-            if (text[i] === '{') {
-              const candidate = extractBalancedJson(text, i);
-              if (candidate && i + candidate.length > presIdx) {
-                try {
-                  const parsed = JSON.parse(candidate);
-                  if (
-                    parsed &&
-                    typeof parsed === 'object' &&
-                    ('Presentation' in (parsed as Record<string, unknown>) ||
-                      Boolean((parsed as { d?: { Presentation?: unknown } })?.d?.Presentation))
-                  ) {
-                    return this.dispatchReport(parsed);
-                  }
-                } catch {}
-              }
-            }
-          }
-        }
+      const text = s?.textContent || '';
+      const isCacheableScript = typeof s === 'object' && s !== null;
+      if (isCacheableScript && this.scannedScripts.get(s) === text) {
+        continue;
+      }
+      if (isCacheableScript) {
+        this.scannedScripts.set(s, text);
+      }
 
-        // Try extracting JSON payload
-        const jsonMatch = text.match(/\{["']?Presentation["']?\s*:\s*\{[\s\S]*?\}\s*\}\s*\}/);
-        if (jsonMatch) {
-          try {
-            const parsed = JSON.parse(jsonMatch[0]);
-            return this.dispatchReport(parsed);
-          } catch {}
-        }
-
-        // Try extracting broader object containing Presentation
-        const varMatch = text.match(/var\s+\w+\s*=\s*(\{[\s\S]*?"Presentation"[\s\S]*?\});/);
-        if (varMatch && varMatch[1]) {
-          try {
-            const parsed = JSON.parse(varMatch[1]);
-            return this.dispatchReport(parsed);
-          } catch {}
-        }
+      const parsed = findPresentationPayload(text);
+      if (parsed !== null) {
+        return this.dispatchReport(parsed);
       }
     }
 
@@ -290,6 +340,7 @@ export class MediasiteDetector {
     this.reported = false;
     this.lastProvisionalKey = '';
     this.rescanAttempts = 0;
+    this.scannedScripts = new WeakMap<object, string>();
     this.stopObservation();
     this.active = false;
     this.start();
@@ -325,6 +376,7 @@ export class MediasiteDetector {
     this.reported = false;
     this.lastProvisionalKey = '';
     this.rescanAttempts = 0;
+    this.scannedScripts = new WeakMap<object, string>();
     if (this.active) {
       this.startObservation();
       this.scheduleScan();

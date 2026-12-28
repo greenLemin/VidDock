@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { MediasiteReport } from '@viddock/shared';
 import { extractBalancedJson, initMediasiteDetector, MediasiteDetector } from '../src/content/mediasite_detector.ts';
 
@@ -204,6 +204,214 @@ describe('apps/extension: mediasite_detector.ts', () => {
 
       const second = initMediasiteDetector(mockWin);
       expect(second).toBe(first);
+    });
+
+    it('extracts direct Presentation objects and d.Presentation wrappers', () => {
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/direct123' },
+      } as unknown as Window;
+
+      const directScript = `var payload = { "Presentation" : { "Title": "Direct Lecture", "Streams": [] } };`;
+      const directDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: directScript }] : []),
+      } as unknown as Document;
+
+      const directDetector = new MediasiteDetector(undefined, directDoc, mockWin);
+      const directReport = directDetector.scan();
+      expect(directReport).not.toBeNull();
+      expect((directReport?.payload as { Presentation: { Title: string } }).Presentation.Title).toBe('Direct Lecture');
+
+      const wrappedPayload = {
+        d: {
+          Presentation: {
+            Title: 'Wrapped Lecture',
+            Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/wrapped.m3u8' }] }],
+          },
+        },
+      };
+      const wrappedScript = `window.__MEDIASITE_RESPONSE__ = ${JSON.stringify(wrappedPayload)};`;
+      const wrappedDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: wrappedScript }] : []),
+      } as unknown as Document;
+
+      const wrappedDetector = new MediasiteDetector(undefined, wrappedDoc, mockWin);
+      const wrappedReport = wrappedDetector.scan();
+      expect(wrappedReport).not.toBeNull();
+      const root = wrappedReport?.payload as {
+        d?: { Presentation?: { Title: string } };
+        Presentation?: { Title: string };
+      };
+      const title = root.Presentation?.Title ?? root.d?.Presentation?.Title;
+      expect(title).toBe('Wrapped Lecture');
+    });
+
+    it('handles escaped quotes, braces inside strings, and unclosed outer braces', () => {
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/escaped123' },
+      } as unknown as Window;
+
+      const payload = {
+        Presentation: {
+          Title: 'Lecture "Math" } {101} \\\\ end',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/math.m3u8' }] }],
+        },
+      };
+      // Includes an unclosed outer `{`, a single-quoted string with a fake Presentation key,
+      // and escaped quotes/braces inside the real payload string.
+      const scriptContent = `
+        function bootstrap() {
+          const fake = '{"Presentation": {"Title": "Fake"}}';
+          const note = "ignored \\"Presentation\\": {}";
+          window.opts = ${JSON.stringify(payload)};
+      `;
+      const mockDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: scriptContent }] : []),
+      } as unknown as Document;
+
+      const detector = new MediasiteDetector(undefined, mockDoc, mockWin);
+      const report = detector.scan();
+      expect(report).not.toBeNull();
+      expect((report?.payload as { Presentation: { Title: string } }).Presentation.Title).toBe(
+        'Lecture "Math" } {101} \\\\ end',
+      );
+    });
+
+    it('skips unchanged scripts on rescan, detects in-place hydration, and handles non-object mocks', () => {
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/cache123' },
+      } as unknown as Window;
+
+      // Flagged-but-invalid JSON so scan() does not mark reported=true, allowing us to observe JSON.parse calls.
+      const scriptEl = { textContent: 'var broken = { "Presentation": notValidJson };' };
+      const mockDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) =>
+          sel === 'script' ? [null as unknown as { textContent: string }, scriptEl] : [],
+      } as unknown as Document;
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      try {
+        const detector = new MediasiteDetector(undefined, mockDoc, mockWin);
+
+        expect(detector.scan()).toBeNull();
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+
+        // Unchanged script should be skipped via WeakMap cache without calling JSON.parse again.
+        expect(detector.scan()).toBeNull();
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+
+        // In-place textContent hydration invalidates the cached string for this element.
+        scriptEl.textContent = `window.cfg = ${JSON.stringify({
+          Presentation: { Title: 'Hydrated In Place', Streams: [] },
+        })};`;
+        const report = detector.scan();
+        expect(report).not.toBeNull();
+        expect((report?.payload as { Presentation: { Title: string } }).Presentation.Title).toBe('Hydrated In Place');
+        expect(parseSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        parseSpy.mockRestore();
+      }
+    });
+
+    it('clears the script cache on reset() and SPA route changes', () => {
+      const listeners = new Map<string, Set<() => void>>();
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/route1' },
+        addEventListener: (type: string, fn: () => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => listeners.get(type)?.delete(fn),
+      } as unknown as Window;
+
+      const scriptEl = { textContent: 'var broken = { "Presentation": notValidJson };' };
+      const mockDoc = {
+        readyState: 'complete',
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' ? [scriptEl] : []),
+      } as unknown as Document;
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      try {
+        const detector = new MediasiteDetector(undefined, mockDoc, mockWin);
+        detector.start();
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+
+        // Cached on rescan.
+        detector.scan();
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+
+        // reset() clears the cache and re-scans immediately via start().
+        detector.reset();
+        expect(parseSpy).toHaveBeenCalledTimes(2);
+
+        // Cached again until route change.
+        detector.scan();
+        expect(parseSpy).toHaveBeenCalledTimes(2);
+
+        // Route change clears the cache so the next scan parses the script again.
+        mockWin.location.href = 'https://university.edu/Mediasite/Play/route2';
+        for (const fn of listeners.get('hashchange') ?? []) fn();
+        detector.scan();
+        expect(parseSpy).toHaveBeenCalledTimes(3);
+        detector.stop();
+      } finally {
+        parseSpy.mockRestore();
+      }
+    });
+
+    it('ignores non-JSON PresentationId identifiers and scans large nested scripts in linear time', () => {
+      const mockWin = {
+        location: { href: 'https://university.edu/Mediasite/Play/perf123' },
+      } as unknown as Window;
+
+      const nestedBlock = 'function f(){ if(a){ const PresentationId = "abc"; const x = { PresentationId: 1 }; } }\n';
+      const filler = nestedBlock.repeat(3200); // ~280 KB with thousands of braces & PresentationId tokens
+      const deepOpen = '{'.repeat(250);
+      const deepClose = '}'.repeat(250);
+      const noiseOnlyScript = `window.MediasitePlayerConfiguration = {}; ${filler} ${deepOpen} const PresentationId = "z"; ${deepClose}`;
+
+      const noiseDoc = {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: noiseOnlyScript }] : []),
+      } as unknown as Document;
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      try {
+        const noiseDetector = new MediasiteDetector(undefined, noiseDoc, mockWin);
+        const startNoiseMs = performance.now();
+        expect(noiseDetector.scan()).toBeNull();
+        expect(performance.now() - startNoiseMs).toBeLessThan(50);
+        expect(parseSpy).not.toHaveBeenCalled();
+
+        // Also exercise the full forward brace-stack pass across ~300 KB ending with a real payload.
+        const payload = {
+          Presentation: {
+            Title: 'Large Bundle Lecture',
+            Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/large.m3u8' }] }],
+          },
+        };
+        const largeWithPayload = `${noiseOnlyScript}\nwindow.__OPTS__ = ${JSON.stringify(payload)};`;
+        const payloadDoc = {
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => (sel === 'script' ? [{ textContent: largeWithPayload }] : []),
+        } as unknown as Document;
+
+        const payloadDetector = new MediasiteDetector(undefined, payloadDoc, mockWin);
+        const startPayloadMs = performance.now();
+        const report = payloadDetector.scan();
+        expect(performance.now() - startPayloadMs).toBeLessThan(50);
+        expect(report).not.toBeNull();
+        expect((report?.payload as { Presentation: { Title: string } }).Presentation.Title).toBe(
+          'Large Bundle Lecture',
+        );
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        parseSpy.mockRestore();
+      }
     });
   });
 });
