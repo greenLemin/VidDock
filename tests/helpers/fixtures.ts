@@ -32,45 +32,38 @@ function mk(...p: string[]): string {
   return d;
 }
 
-const FIXTURE_LOCK = path.resolve(FIXTURE_ROOT, '../fixtures.lock');
+const LOCK_DIR = `${FIXTURE_ROOT}.lock`;
 const LOCK_STALE_MS = 120_000;
-let inflightFixtures: Promise<string> | null = null;
+const LOCK_TIMEOUT_MS = 120_000;
+const LOCK_POLL_MS = 100;
 
-async function withFixtureLock<T>(fn: () => Promise<T>): Promise<T> {
-  fs.mkdirSync(path.dirname(FIXTURE_LOCK), { recursive: true });
-  const deadline = Date.now() + LOCK_STALE_MS;
-  let fd: number | null = null;
-  while (fd === null) {
-    try {
-      fd = fs.openSync(FIXTURE_LOCK, 'wx');
-      fs.writeSync(fd, `${process.pid}\n`);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        const stat = fs.statSync(FIXTURE_LOCK);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          fs.rmSync(FIXTURE_LOCK, { force: true });
-          continue;
-        }
-      } catch {
-        // Lock was just released by another worker; retry immediately.
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`Timed out waiting for fixture lock: ${FIXTURE_LOCK}`);
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  }
+let inFlight: Promise<string> | null = null;
+
+function tryAcquireLock(): boolean {
+  fs.mkdirSync(path.dirname(LOCK_DIR), { recursive: true });
   try {
-    return await fn();
-  } finally {
+    fs.mkdirSync(LOCK_DIR);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EEXIST') throw err;
     try {
-      fs.closeSync(fd);
-    } catch {}
-    try {
-      fs.rmSync(FIXTURE_LOCK, { force: true });
-    } catch {}
+      const stat = fs.statSync(LOCK_DIR);
+      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        fs.rmSync(LOCK_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    } catch {
+      // Lock was released between EEXIST and stat/rm; retry on next poll.
+    }
+    return false;
+  }
+}
+
+function releaseLock(): void {
+  try {
+    fs.rmSync(LOCK_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {
+    // Ignore cleanup errors if already removed.
   }
 }
 
@@ -81,20 +74,43 @@ export async function ensureFixtures(): Promise<string> {
     ensureMultiPeriodManifest();
     return FIXTURE_ROOT;
   }
-  if (!inflightFixtures) {
-    inflightFixtures = withFixtureLock(() => buildFixtures(marker)).finally(() => {
-      inflightFixtures = null;
+  if (!inFlight) {
+    inFlight = ensureFixturesLocked(marker).finally(() => {
+      inFlight = null;
     });
   }
-  return inflightFixtures;
+  return inFlight;
 }
 
-async function buildFixtures(marker: string): Promise<string> {
-  if (fs.existsSync(marker)) {
-    ensureMultiPeriodManifest();
-    return FIXTURE_ROOT;
+async function ensureFixturesLocked(marker: string): Promise<string> {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (true) {
+    if (fs.existsSync(marker)) {
+      ensureMultiPeriodManifest();
+      return FIXTURE_ROOT;
+    }
+    if (tryAcquireLock()) {
+      break;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for fixture generation lock at ${LOCK_DIR}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
   }
-  fs.rmSync(FIXTURE_ROOT, { recursive: true, force: true });
+
+  try {
+    if (fs.existsSync(marker)) {
+      ensureMultiPeriodManifest();
+      return FIXTURE_ROOT;
+    }
+    await buildFixtures(marker);
+    return FIXTURE_ROOT;
+  } finally {
+    releaseLock();
+  }
+}
+
+async function buildFixtures(marker: string): Promise<void> {
   mk();
   const enc = await pickH264();
   const gop = ['-g', '25', '-keyint_min', '25', '-sc_threshold', '0'];
@@ -283,7 +299,6 @@ async function buildFixtures(marker: string): Promise<string> {
   ensureMultiPeriodManifest();
 
   fs.writeFileSync(marker, new Date().toISOString());
-  return FIXTURE_ROOT;
 }
 
 export function ensureMultiPeriodManifest(): void {
@@ -358,7 +373,18 @@ export function ensureMultiPeriodManifest(): void {
 </MPD>
 `;
     fs.mkdirSync(path.dirname(multiPath), { recursive: true });
-    fs.writeFileSync(multiPath, multiMpd);
+    const tmpPath = `${multiPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, multiMpd);
+    try {
+      fs.renameSync(tmpPath, multiPath);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup error.
+      }
+      if (!fs.existsSync(multiPath)) throw err;
+    }
   }
 }
 

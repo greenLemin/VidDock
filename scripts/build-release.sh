@@ -5,7 +5,7 @@
 # require `zip` or `shasum` binaries. This wrapper is kept for POSIX users and CI scripts that
 # invoke the historical entry point directly.
 #
-# Usage:  npm run package  (or)  bash scripts/build-release.sh [--verify] [--skip-source]
+# Usage:  npm run package  (or)  bash scripts/build-release.sh [--verify] [--skip-source] [--allow-dirty]
 
 set -euo pipefail
 

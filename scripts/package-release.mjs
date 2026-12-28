@@ -5,12 +5,13 @@
  * Produces in `release/`:
  *  - VidDock-v<version>-chrome.zip           store build of the extension (minified, no *.map)
  *  - VidDock-v<version>-macos-installer.zip  native companion host bundle + installer scripts
- *  - VidDock-v<version>-source.zip           tracked + untracked-but-not-ignored working-tree source
+ *  - VidDock-v<version>-source.zip           clean source archive built from committed HEAD (`git archive`)
  *  - SHA256SUMS.txt                          SHA-256 checksums (Node crypto; `shasum` not required)
  *
  * Flags:
  *  --verify       run typecheck + lint before packaging (CI normally runs the full gate first)
  *  --skip-source  skip the source archive (useful on machines without git)
+ *  --allow-dirty  allow packaging on a dirty working tree (local-only; source archive still uses HEAD)
  *
  * `scripts/build-release.sh` is a POSIX wrapper around this script. Packaging never depends on
  * `zip` or `shasum` binaries, so `npm run package` works on Windows too.
@@ -33,6 +34,7 @@ const hostDist = path.join(root, 'dist', 'host');
 const args = new Set(process.argv.slice(2));
 const runVerify = args.has('--verify');
 const skipSource = args.has('--skip-source');
+const allowDirty = args.has('--allow-dirty');
 
 function log(message) {
   console.log(`[package] ${message}`);
@@ -209,47 +211,57 @@ function packageCompanionInstaller() {
   }
 }
 
-function listGitSourceFiles() {
-  const result = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-    cwd: root,
-    encoding: 'utf8',
-    maxBuffer: 128 * 1024 * 1024,
-  });
-  if (result.error || result.status !== 0) return null;
-  return result.stdout.split('\0').filter(Boolean);
-}
-
 function packageSourceArchive() {
   step('Packaging source archive');
-  const listed = listGitSourceFiles();
-  if (!listed) {
-    log('  WARNING: git is unavailable; skipping source archive (use --skip-source to silence this)');
+  const headCheck = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: root,
+    encoding: 'utf8',
+  });
+  if (headCheck.error || headCheck.status !== 0) {
+    log(
+      '  WARNING: git is unavailable or repository has no HEAD commit; skipping source archive (use --skip-source to silence this)',
+    );
     return null;
   }
 
-  const dirty = spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout.trim();
-  if (dirty) {
-    log('  WARNING: working tree is dirty; the source archive captures the current working-tree files.');
-    log('           Release source archives are only reproducible from a clean, tagged commit.');
-  }
-
-  const included = listed.filter((relative) => {
-    const normalised = relative.split(path.sep).join('/');
-    if (/^(node_modules|release|dist|coverage|\.tmp|\.git)\//.test(normalised)) return false;
-    if (/(^|\/)\.DS_Store$/i.test(normalised)) return false;
-    if (normalised.endsWith('.map')) return false;
-    return true;
+  const statusResult = spawnSync('git', ['status', '--porcelain'], {
+    cwd: root,
+    encoding: 'utf8',
   });
-
-  const entries = [];
-  for (const relative of included) {
-    const absolute = path.join(root, relative);
-    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) continue;
-    const name = `VidDock-${tag}/${relative.split(path.sep).join('/')}`;
-    const mode = path.basename(relative).endsWith('.sh') ? 0o100755 : 0o100644;
-    entries.push({ name, data: fs.readFileSync(absolute), mode });
+  if (statusResult.error || statusResult.status !== 0) {
+    fail(
+      `failed to check git working tree status: ${statusResult.error?.message || statusResult.stderr?.trim() || 'unknown error'}`,
+    );
   }
-  return writeArtifact(`VidDock-${tag}-source.zip`, entries);
+  const dirty = statusResult.stdout.trim();
+  if (dirty) {
+    if (!allowDirty) {
+      fail(
+        'working tree is dirty (uncommitted or untracked files present). ' +
+          'Commit, stash, or clean your local changes (run `git status` to inspect) before packaging, ' +
+          'or pass `--allow-dirty` for a local-only build (the source archive will still be created strictly from HEAD).',
+      );
+    }
+    log('  WARNING: --allow-dirty specified on a dirty working tree; archiving committed HEAD only.');
+  }
+
+  const fileName = `VidDock-${tag}-source.zip`;
+  const target = path.join(releaseDir, fileName);
+  const archive = spawnSync(
+    'git',
+    ['archive', '--format=zip', `--prefix=VidDock-${tag}/`, '--output', target, 'HEAD'],
+    {
+      cwd: root,
+      encoding: 'utf8',
+    },
+  );
+  if (archive.error || archive.status !== 0) {
+    fail(`git archive failed: ${archive.error?.message || archive.stderr?.trim() || `exit code ${archive.status}`}`);
+  }
+
+  const size = fs.statSync(target).size;
+  log(`  ${fileName}  ${size.toLocaleString('en-US')} bytes (git archive HEAD)`);
+  return { fileName, size };
 }
 
 function writeChecksums(artifacts) {

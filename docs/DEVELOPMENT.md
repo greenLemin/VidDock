@@ -220,14 +220,15 @@ The packager:
       HTML/CSS, icons), minified, no source maps.
    2. `VidDock-v1.1.0-macos-installer.zip` — native companion bundle: pre-built host, `.sh`/`.cmd`
       launchers, install/uninstall/verify scripts, LICENSE, README.
-   3. `VidDock-v1.1.0-source.zip` — source archive built from the working tree (tracked files plus
-      untracked-but-not-ignored files). It prints a warning when the tree is dirty; release archives
-      are only reproducible from a clean tag.
+   3. `VidDock-v1.1.0-source.zip` — clean source archive built strictly from committed `HEAD` via
+      `git archive`. Packaging fails on a dirty working tree unless `--allow-dirty` is passed for
+      local-only testing.
    4. `SHA256SUMS.txt` — SHA-256 digests generated with Node `crypto` (compatible with
       `sha256sum -c` / `shasum -a 256 -c`; on Windows use `Get-FileHash`).
 4. Does **not** re-run the test suite by default (CI runs `npm run verify` before packaging). Flags:
    `--verify` also runs `typecheck` + `lint`; `--skip-source` skips the source archive on machines
-   without git.
+   without git; `--allow-dirty` allows local-only packaging on a dirty working tree (the source
+   archive still captures `HEAD` only).
 
 `release/` is gitignored; artifacts are never committed. `npm run build` remains the unminified
 developer build **with** source maps for debugging; only the packaged store build is minified.
