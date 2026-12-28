@@ -282,18 +282,16 @@ export class HttpClient {
   }
 
   /**
-   * Streaming context: `downloadTimeoutMs` is an inactivity threshold, reset on every received
-   * chunk, so a slow-but-progressing multi-hour download is never killed by an absolute deadline.
+   * Streaming context: `downloadTimeoutMs` is an inactivity threshold, updated on every received
+   * chunk via a monotonic timestamp watchdog so high-throughput streams avoid per-chunk timer
+   * churn while slow-but-progressing multi-hour downloads are never killed by an absolute deadline.
    */
   private downloadContext(jobSignal: AbortSignal): RequestContext {
     const controller = new AbortController();
     let idleTimedOut = false;
+    let disposed = false;
     let timer: NodeJS.Timeout | undefined;
-    const onJobAbort = () => {
-      if (!controller.signal.aborted) controller.abort(jobSignal.reason ?? 'aborted');
-    };
-    if (jobSignal.aborted) onJobAbort();
-    else jobSignal.addEventListener('abort', onJobAbort, { once: true });
+    let lastActivityAt = performance.now();
 
     const clear = () => {
       if (timer !== undefined) {
@@ -301,23 +299,44 @@ export class HttpClient {
         timer = undefined;
       }
     };
-    const arm = () => {
+    const onJobAbort = () => {
       clear();
-      if (jobSignal.aborted || controller.signal.aborted) return;
-      timer = setTimeout(() => {
-        idleTimedOut = true;
-        controller.abort('idle timeout');
-      }, this.downloadTimeoutMs);
+      if (!controller.signal.aborted) controller.abort(jobSignal.reason ?? 'aborted');
+    };
+    if (jobSignal.aborted) onJobAbort();
+    else jobSignal.addEventListener('abort', onJobAbort, { once: true });
+
+    const schedule = (delayMs: number) => {
+      clear();
+      if (disposed || jobSignal.aborted || controller.signal.aborted) return;
+      timer = setTimeout(
+        () => {
+          timer = undefined;
+          if (disposed || jobSignal.aborted || controller.signal.aborted) return;
+          const elapsed = performance.now() - lastActivityAt;
+          const remaining = this.downloadTimeoutMs - elapsed;
+          if (remaining > 0) {
+            schedule(Math.ceil(remaining));
+            return;
+          }
+          idleTimedOut = true;
+          controller.abort('idle timeout');
+        },
+        Math.max(1, delayMs),
+      );
       timer.unref?.();
     };
     const touch = () => {
-      if (!idleTimedOut && !controller.signal.aborted) arm();
+      if (!disposed && !idleTimedOut && !controller.signal.aborted) {
+        lastActivityAt = performance.now();
+      }
     };
     const dispose = () => {
+      disposed = true;
       clear();
       jobSignal.removeEventListener('abort', onJobAbort);
     };
-    arm();
+    schedule(this.downloadTimeoutMs);
 
     return {
       signal: controller.signal,

@@ -3,7 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AbortedError, HttpClient, HttpError, parseContentRange, sleep } from '../src/http.ts';
 import type { DownloadOptions } from '@viddock/shared';
 
@@ -126,6 +126,24 @@ describe('packages/native-host: http.ts', () => {
           }
         }, 30);
         res.on('close', () => clearInterval(timer));
+      } else if (pathname === '/many-chunks') {
+        const chunks = 64;
+        const chunk = Buffer.alloc(16 * 1024, 0x4d);
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(chunks * chunk.length),
+        });
+        let sent = 0;
+        const pushNext = () => {
+          if (res.destroyed) return;
+          res.write(chunk);
+          if (++sent >= chunks) {
+            res.end();
+            return;
+          }
+          setImmediate(pushNext);
+        };
+        setImmediate(pushNext);
       } else if (pathname === '/stalled-file') {
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '1000' });
         res.write(Buffer.from('START'));
@@ -552,6 +570,33 @@ describe('packages/native-host: http.ts', () => {
     const download = client.downloadToFile({ url: `${serverUrl}/paced-file` }, dest, ac.signal);
     setTimeout(() => ac.abort('pause'), 70);
     await expect(download).rejects.toMatchObject({ reason: 'pause' });
+  });
+
+  it('keeps idle watchdog timer creation O(1) across multi-chunk downloads', async () => {
+    const downloadTimeoutMs = 15_000;
+    const client = new HttpClient({}, { ...defaultOptions }, { downloadTimeoutMs });
+    const dest = path.join(tmpDir, 'many-chunks.bin');
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    let chunkEvents = 0;
+    try {
+      const size = await client.downloadToFile(
+        { url: `${serverUrl}/many-chunks` },
+        dest,
+        new AbortController().signal,
+        {
+          onBytes: () => {
+            chunkEvents++;
+          },
+        },
+      );
+      expect(size).toBe(64 * 16 * 1024);
+      expect(chunkEvents).toBeGreaterThanOrEqual(4);
+      const watchdogCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === downloadTimeoutMs);
+      expect(watchdogCalls).toHaveLength(1);
+      expect(setTimeoutSpy.mock.calls.length).toBeLessThan(chunkEvents);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
   });
 
   it('parses Content-Range values and rejects malformed ones', () => {
