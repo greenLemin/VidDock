@@ -427,7 +427,9 @@ describe('apps/extension: video_detector.ts', () => {
         observe: vi.fn(),
         disconnect: vi.fn(),
       };
-      (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(() => mockObserver);
+      (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
+        return mockObserver;
+      });
 
       const doc = createMockElement('document');
       const mockWin = {
@@ -481,7 +483,9 @@ describe('apps/extension: video_detector.ts', () => {
           observe: vi.fn(),
           disconnect: vi.fn(),
         };
-        (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(() => mockObserver);
+        (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
+          return mockObserver;
+        });
 
         const doc = createMockElement('document');
         doc.baseURI = 'https://example.com/';
@@ -602,7 +606,9 @@ describe('apps/extension: video_detector.ts', () => {
         observe: vi.fn(),
         disconnect: vi.fn(),
       };
-      (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(() => mockObserver);
+      (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
+        return mockObserver;
+      });
 
       const doc = createMockElement('document');
       const mockWin = {
@@ -848,7 +854,9 @@ describe('apps/extension: video_detector.ts', () => {
           observe: vi.fn(),
           disconnect: vi.fn(),
         };
-        (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(() => mockObserver);
+        (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
+          return mockObserver;
+        });
 
         const idleCallbacks: Array<{
           id: number;

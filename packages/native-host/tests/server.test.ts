@@ -115,7 +115,9 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     expect(defaultOutputDir()).toBe('/custom/viddock/output');
     delete process.env.VIDDOCK_OUTPUT_DIR;
 
+    const rootDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
     expect(isInside(path.join(os.homedir(), 'Downloads'), os.homedir())).toBe(true);
+    expect(isInside(rootDir, os.homedir())).toBe(false);
     expect(isInside('C:\\Windows\\System32', os.homedir())).toBe(false);
     expect(isInside('relative/subpath', process.cwd())).toBe(false);
 
@@ -126,7 +128,6 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     expect(() => resolveOutputDir('/tmp/test\0bad')).toThrow(PathError);
 
     // Outside home directory check
-    const rootDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
     expect(() => resolveOutputDir(rootDir)).toThrow(PathError);
 
     // Valid dir inside home directory
@@ -338,6 +339,8 @@ describe('packages/native-host: server.ts & framing.ts', () => {
   it('allows Windows reveal when Explorer reports its normal non-zero select status', async () => {
     if (process.platform !== 'win32') return;
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-reveal-'));
+    const prevAllowedRoot = process.env.VIDDOCK_ALLOWED_ROOT;
+    process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
     const input = new PassThrough();
     const output = new PassThrough();
     const server = new HostServer(input, output, {
@@ -357,6 +360,8 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       await server.handle({ id: 'reveal', type: 'file.reveal', path: media });
       expect(replies[0]).toMatchObject({ id: 'reveal', ok: true });
     } finally {
+      if (prevAllowedRoot === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
+      else process.env.VIDDOCK_ALLOWED_ROOT = prevAllowedRoot;
       await server.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
