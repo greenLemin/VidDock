@@ -22,6 +22,7 @@ import {
   isTerminal,
   sanitizeFilename,
 } from '@viddock/shared';
+import { mapWithConcurrency, runWithConcurrency } from '../concurrency.ts';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
 import { mediaStore } from './media_store.ts';
 import { type NativeClient, nativeClient } from './native_client.ts';
@@ -30,6 +31,8 @@ const CHROME_POLL_INTERVAL_MS = 750;
 const MAX_BUFFERED_DELTAS_PER_ID = 64;
 /** Bound best-effort cleanup of a previous host run so retry cannot hang on a dead host. */
 const HOST_RUN_CLEANUP_TIMEOUT_MS = 1500;
+/** Bounded concurrency for multi-task provisioning and reconnect recovery. */
+const TASK_PROVISIONING_CONCURRENCY = 4;
 
 export class HostNotInstalledError extends Error {
   readonly code = 'HOST_NOT_INSTALLED';
@@ -522,9 +525,8 @@ export class TaskCoordinator {
 
       if (groupItems.length > 1) {
         if (layout === 'separate') {
-          let firstTaskId = '';
-          for (const feedItem of groupItems) {
-            const { taskId } = await this.startSingleStreamDownload(
+          const results = await mapWithConcurrency(groupItems, TASK_PROVISIONING_CONCURRENCY, (feedItem) =>
+            this.startSingleStreamDownload(
               feedItem,
               {
                 ...params,
@@ -533,10 +535,9 @@ export class TaskCoordinator {
                 layout: 'separate',
               },
               'separate',
-            );
-            if (!firstTaskId) firstTaskId = taskId;
-          }
-          return { taskId: firstTaskId };
+            ),
+          );
+          return { taskId: results[0]?.taskId ?? '' };
         } else {
           return this.startBundledMediasiteDownload(item, groupItems, params, layout);
         }
@@ -1538,54 +1539,54 @@ export class TaskCoordinator {
     if (!this.nativeConnected) return;
 
     let changed = false;
-    for (const task of this.tasks.values()) {
-      if (task.engine === 'native' && task.state === 'queued' && (task.interrupted || task.request)) {
-        if (!task.request) continue;
-        // A concurrent recovery pass (watchdog tick + reconnect) must not double-submit this task.
-        if (this.resumeInFlight.has(task.id)) continue;
-        // A start is still being provisioned (persisting, collecting cookies): let it settle.
-        if (this.provisioningTasks.has(task.id)) continue;
-        // A start was already submitted and not yet acknowledged by the host: let it settle.
-        if (this.nativeStartsPending.has(task.id)) continue;
+    const candidates = Array.from(this.tasks.values());
+    await runWithConcurrency(candidates, TASK_PROVISIONING_CONCURRENCY, async (task) => {
+      if (task.engine !== 'native' || task.state !== 'queued' || (!task.interrupted && !task.request)) return;
+      if (!task.request) return;
+      // A concurrent recovery pass (watchdog tick + reconnect) must not double-submit this task.
+      if (this.resumeInFlight.has(task.id)) return;
+      // A start is still being provisioned (persisting, collecting cookies): let it settle.
+      if (this.provisioningTasks.has(task.id)) return;
+      // A start was already submitted and not yet acknowledged by the host: let it settle.
+      if (this.nativeStartsPending.has(task.id)) return;
 
-        this.resumeInFlight.add(task.id);
-        try {
-          const generation = this.taskGeneration(task.id);
-          // A fresh host run: stale updates from a pre-restart run must not mutate this task.
-          const runId = createRunId();
-          task.runId = runId;
-          task.request.runId = runId;
+      this.resumeInFlight.add(task.id);
+      try {
+        const generation = this.taskGeneration(task.id);
+        // A fresh host run: stale updates from a pre-restart run must not mutate this task.
+        const runId = createRunId();
+        task.runId = runId;
+        task.request.runId = runId;
 
-          // Credentials are intentionally not persisted; collect them again for this attempt.
-          await this.attachCookies(task.request);
-          if (
-            this.tasks.get(task.id) !== task ||
-            task.state !== 'queued' ||
-            this.cancelledByUser.has(task.id) ||
-            this.generationChanged(task.id, generation)
-          ) {
-            continue;
-          }
-
-          task.interrupted = false;
-          task.updatedAt = Date.now();
-          changed = true;
-          this.broadcastTaskUpdate(task);
-
-          this.nativeStartsPending.add(task.id);
-          this.client
-            .sendRequest({
-              type: 'download.start',
-              request: task.request,
-            })
-            .catch((err: unknown) => {
-              this.handleNativeStartError(task, err, runId);
-            });
-        } finally {
-          this.resumeInFlight.delete(task.id);
+        // Credentials are intentionally not persisted; collect them again for this attempt.
+        await this.attachCookies(task.request);
+        if (
+          this.tasks.get(task.id) !== task ||
+          task.state !== 'queued' ||
+          this.cancelledByUser.has(task.id) ||
+          this.generationChanged(task.id, generation)
+        ) {
+          return;
         }
+
+        task.interrupted = false;
+        task.updatedAt = Date.now();
+        changed = true;
+        this.broadcastTaskUpdate(task);
+
+        this.nativeStartsPending.add(task.id);
+        this.client
+          .sendRequest({
+            type: 'download.start',
+            request: task.request,
+          })
+          .catch((err: unknown) => {
+            this.handleNativeStartError(task, err, runId);
+          });
+      } finally {
+        this.resumeInFlight.delete(task.id);
       }
-    }
+    });
     if (changed) {
       await this.persistTasks();
       this.syncActiveBadges();

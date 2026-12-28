@@ -11,7 +11,10 @@ import type {
   StartDownloadParams,
 } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
+import { runWithConcurrency } from '../concurrency.ts';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
+
+const DOWNLOAD_ALL_CONCURRENCY = 4;
 
 /**
  * Choose the best default quality for an item from the user's preferred
@@ -2006,17 +2009,21 @@ export class PopupController {
         }
       }
 
+      const downloadActions: Array<() => Promise<void>> = [];
+
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
         if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
-          await this.downloadMediasiteGroup(groupId, groupItems);
+          downloadActions.push(() => this.downloadMediasiteGroup(groupId, groupItems));
         }
       }
 
       for (const item of otherItems) {
         if (targetIds.includes(item.id) && !item.unsupportedReason) {
-          await this.downloadMediaItem(item);
+          downloadActions.push(() => this.downloadMediaItem(item));
         }
       }
+
+      await runWithConcurrency(downloadActions, DOWNLOAD_ALL_CONCURRENCY, (action) => action());
 
       if (btnDownloadAll) {
         btnDownloadAll.textContent = 'All Queued';
