@@ -162,6 +162,49 @@ async function fetchWithTimeout(
 export class MediaSniffer {
   /** In-flight requests are per tab so the same stream in two tabs is detected in both. */
   private processingUrls = new Set<string>();
+  /** Successfully fetched/parsed manifest & Mediasite options URLs per tab (exact URLs so rotated tokens still run). */
+  private seenUrls = new Map<number, Set<string>>();
+  /** Bumped on tab clear/reload/refresh so stale in-flight fetches never poison seenUrls for the next page. */
+  private tabGenerations = new Map<number, number>();
+
+  private getTabGeneration(tabId: number): number {
+    return this.tabGenerations.get(tabId) ?? 0;
+  }
+
+  private isUrlSeen(tabId: number, url: string): boolean {
+    return this.seenUrls.get(tabId)?.has(url) ?? false;
+  }
+
+  private markUrlSeen(tabId: number, url: string, generation: number): void {
+    if (tabId <= 0 || !url) return;
+    if (this.getTabGeneration(tabId) !== generation) return;
+    let tabSet = this.seenUrls.get(tabId);
+    if (!tabSet) {
+      tabSet = new Set<string>();
+      this.seenUrls.set(tabId, tabSet);
+    }
+    tabSet.add(url);
+  }
+
+  /** Clears per-tab seen-URL state (called on tab reload, tab removal, and manual refresh). */
+  clearTabState(tabId: number): void {
+    if (tabId <= 0) return;
+    this.tabGenerations.set(tabId, this.getTabGeneration(tabId) + 1);
+    this.seenUrls.delete(tabId);
+  }
+
+  private hasOnlyFallbackQualities(item: MediaItem): boolean {
+    if (item.qualities.length === 0) return true;
+    return item.qualities.every(
+      (q) =>
+        q.label === 'Default' ||
+        (item.kind !== 'direct' && q.label === 'Original' && !q.height && !q.width && !q.bandwidth),
+    );
+  }
+
+  private needsMetadataUpgrade(item: MediaItem): boolean {
+    return item.source === 'dom' || item.title === 'Unknown Video' || this.hasOnlyFallbackQualities(item);
+  }
 
   onTabUpdated = async (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, _tab: chrome.tabs.Tab): Promise<void> => {
     if (tabId <= 0) return;
@@ -170,6 +213,7 @@ export class MediaSniffer {
     // them would also discard a snapshot a caller deliberately seeded for diagnostics/verification.
     if (url.startsWith('chrome-extension://')) return;
     if (changeInfo.status === 'loading') {
+      this.clearTabState(tabId);
       await mediaStore.clearTabMedia(tabId);
     } else if (changeInfo.url) {
       await mediaStore.pruneStaleRouteMedia(tabId, changeInfo.url);
@@ -178,6 +222,7 @@ export class MediaSniffer {
 
   onTabRemoved = async (tabId: number): Promise<void> => {
     if (tabId <= 0) return;
+    this.clearTabState(tabId);
     await mediaStore.clearTabMedia(tabId);
   };
 
@@ -327,28 +372,47 @@ export class MediaSniffer {
     frameId?: number,
   ): Promise<void> {
     if (tabId <= 0) return;
+
+    let targetUrl = rawUrl;
+    let kind: MediaKind = 'direct';
+
+    if (IS_HLS.test(rawUrl)) {
+      kind = 'hls';
+    } else if (IS_DASH.test(rawUrl)) {
+      kind = 'dash';
+    } else if (IS_SMOOTH.test(rawUrl)) {
+      targetUrl = deriveHlsFromSmooth(rawUrl);
+      kind = 'hls';
+    } else if (mimeType) {
+      const k = kindFromMime(mimeType, rawUrl);
+      if (k === 'smooth') {
+        targetUrl = deriveHlsFromSmooth(rawUrl);
+        kind = 'hls';
+      } else if (k === 'hls' || k === 'dash' || k === 'direct') {
+        kind = k;
+      }
+    }
+
+    if (this.isUrlSeen(tabId, rawUrl) || (targetUrl !== rawUrl && this.isUrlSeen(tabId, targetUrl))) {
+      return;
+    }
+
     const processKey = `${tabId}:${rawUrl}`;
     if (this.processingUrls.has(processKey)) return;
     this.processingUrls.add(processKey);
+    const generation = this.getTabGeneration(tabId);
 
     try {
-      let targetUrl = rawUrl;
-      let kind: MediaKind = 'direct';
-
-      if (IS_HLS.test(rawUrl)) {
-        kind = 'hls';
-      } else if (IS_DASH.test(rawUrl)) {
-        kind = 'dash';
-      } else if (IS_SMOOTH.test(rawUrl)) {
-        targetUrl = deriveHlsFromSmooth(rawUrl);
-        kind = 'hls';
-      } else if (mimeType) {
-        const k = kindFromMime(mimeType, rawUrl);
-        if (k === 'smooth') {
-          targetUrl = deriveHlsFromSmooth(rawUrl);
-          kind = 'hls';
-        } else if (k === 'hls' || k === 'dash' || k === 'direct') {
-          kind = k;
+      const existingItems = await mediaStore.getTabMedia(tabId);
+      const existing = existingItems.find((item) => item.url === targetUrl);
+      if (existing && !this.needsMetadataUpgrade(existing)) {
+        if (kind === 'hls' || kind === 'dash') {
+          this.markUrlSeen(tabId, rawUrl, generation);
+          if (targetUrl !== rawUrl) this.markUrlSeen(tabId, targetUrl, generation);
+          return;
+        }
+        if ((!sizeBytes || existing.sizeBytes === sizeBytes) && (!mimeType || existing.mimeType === mimeType)) {
+          return;
         }
       }
 
@@ -370,6 +434,7 @@ export class MediaSniffer {
         hasAudio: true,
       };
       let isHlsMaster = false;
+      let manifestParsedOk = false;
 
       if (kind === 'hls' || kind === 'dash') {
         let response: Response | undefined;
@@ -407,14 +472,19 @@ export class MediaSniffer {
               const playlist = parseHls(text, targetUrl);
               isHlsMaster = playlist.type === 'master';
               described = describeHls(text, targetUrl);
+              manifestParsedOk = true;
 
               if (playlist.type === 'media') {
                 const targetKey = dedupeKey(targetUrl);
-                const existing = await mediaStore.getTabMedia(tabId);
-                const master = existing.find(
+                const existingTabItems = await mediaStore.getTabMedia(tabId);
+                const master = existingTabItems.find(
                   (item) => item.kind === 'hls' && dedupeKey(item.url) !== targetKey && this.isMasterHlsItem(item),
                 );
-                if (master) return;
+                if (master) {
+                  this.markUrlSeen(tabId, rawUrl, generation);
+                  if (targetUrl !== rawUrl) this.markUrlSeen(tabId, targetUrl, generation);
+                  return;
+                }
               }
             } catch {
               return;
@@ -422,6 +492,7 @@ export class MediaSniffer {
           } else {
             try {
               described = describeDash(text, targetUrl);
+              manifestParsedOk = true;
             } catch {
               return;
             }
@@ -464,6 +535,11 @@ export class MediaSniffer {
 
       await mediaStore.addMediaItem(mediaItem);
 
+      if (manifestParsedOk) {
+        this.markUrlSeen(tabId, rawUrl, generation);
+        if (targetUrl !== rawUrl) this.markUrlSeen(tabId, targetUrl, generation);
+      }
+
       if (kind === 'hls' && isHlsMaster) {
         const childUrls = [...described.qualities.map((q) => q.ref), ...described.audioTracks.map((a) => a.ref)].filter(
           (ref): ref is string => Boolean(ref) && ref !== targetUrl && ref !== rawUrl,
@@ -494,9 +570,11 @@ export class MediaSniffer {
     frameId?: number,
   ): Promise<void> {
     if (tabId <= 0) return;
+    if (this.isUrlSeen(tabId, optionsUrl)) return;
     const processKey = `${tabId}:${optionsUrl}:options`;
     if (this.processingUrls.has(processKey)) return;
     this.processingUrls.add(processKey);
+    const generation = this.getTabGeneration(tabId);
 
     try {
       const response = await fetchWithTimeout(
@@ -526,6 +604,7 @@ export class MediaSniffer {
         },
         frameId,
       );
+      this.markUrlSeen(tabId, optionsUrl, generation);
     } catch {
     } finally {
       this.processingUrls.delete(processKey);

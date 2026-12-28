@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as shared from '@viddock/shared';
+import type { MediaItem } from '@viddock/shared';
+import { handleRuntimeMessage } from '../src/background/index.ts';
 import { mediaStore } from '../src/background/media_store.ts';
 import {
   CHUNK_OR_IGNORABLE,
@@ -9,12 +12,60 @@ import {
   IS_MEDIASITE_OPTIONS,
   IS_SMOOTH,
   MediaSniffer,
+  sniffer as singletonSniffer,
 } from '../src/background/sniffer.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
+
+const SAMPLE_HLS_MASTER = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+1080p.m3u8`;
+
+const SAMPLE_DASH_MPD = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2M0S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1080" bandwidth="4500000" width="1920" height="1080">
+        <BaseURL>video_1080.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+const SAMPLE_MEDIASITE_OPTIONS = {
+  d: {
+    Presentation: {
+      Id: 'pres_dedup_1',
+      Title: 'Systems Engineering Lecture',
+      Duration: 3600000,
+      Streams: [
+        {
+          StreamType: 0,
+          VideoUrls: [
+            {
+              MimeType: 'application/x-mpegURL',
+              Location: 'https://mediasite.edu/streams/camera.m3u8',
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+function flushAsync(ms = 25): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 describe('MediaSniffer Network & URL Filter Tests', () => {
   beforeEach(() => {
     setupChromeMock();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('matches HLS master and media playlists with or without query strings', () => {
@@ -146,5 +197,273 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
 
     expect(IS_AAC_SEGMENT.test('https://example.com/STREAM_SEG-99.AAC?query=1')).toBe(true);
     expect(IS_AAC_SEGMENT.test('https://example.com/CHUNK-001.aac')).toBe(true);
+  });
+
+  it('deduplicates 50 repeated HLS, DASH, and Mediasite polls per tab to 1 fetch and 1 storage write per URL', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const hlsUrl = 'https://cdn.example.com/live/master.m3u8';
+    const dashUrl = 'https://cdn.example.com/live/manifest.mpd';
+    const mediasiteUrl = 'https://mediasite.edu/Mediasite/PlayerService.svc/json/GetPlayerOptions?id=1';
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === hlsUrl) return new Response(SAMPLE_HLS_MASTER, { status: 200 });
+      if (url === dashUrl) return new Response(SAMPLE_DASH_MPD, { status: 200 });
+      if (url === mediasiteUrl) {
+        return new Response(JSON.stringify(SAMPLE_MEDIASITE_OPTIONS), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const parseOptionsSpy = vi.spyOn(shared, 'parsePlayerOptions');
+    const sessionSetSpy = vi.spyOn(chrome.storage.session, 'set');
+    const tabsGetSpy = vi.spyOn(chrome.tabs, 'get');
+
+    for (let i = 0; i < 50; i++) {
+      sniffer.onBeforeRequest({
+        tabId: 1,
+        url: hlsUrl,
+        method: 'GET',
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+      await sniffer.onHeadersReceived({
+        tabId: 1,
+        url: hlsUrl,
+        responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+      } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+      sniffer.onBeforeRequest({
+        tabId: 1,
+        url: dashUrl,
+        method: 'GET',
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+      await sniffer.onHeadersReceived({
+        tabId: 1,
+        url: dashUrl,
+        responseHeaders: [{ name: 'Content-Type', value: 'application/dash+xml' }],
+      } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+      sniffer.onBeforeRequest({
+        tabId: 1,
+        url: mediasiteUrl,
+        method: 'GET',
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+
+      if (i === 0) {
+        // Let the first batch settle so subsequent 49 polls hit the per-tab seen-URL cache.
+        await flushAsync(40);
+      }
+    }
+    await flushAsync(40);
+
+    const hlsFetches = fetchMock.mock.calls.filter((call) => call[0] === hlsUrl);
+    const dashFetches = fetchMock.mock.calls.filter((call) => call[0] === dashUrl);
+    const mediasiteFetches = fetchMock.mock.calls.filter((call) => call[0] === mediasiteUrl);
+
+    expect(hlsFetches).toHaveLength(1);
+    expect(dashFetches).toHaveLength(1);
+    expect(mediasiteFetches).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(parseOptionsSpy).toHaveBeenCalledTimes(1);
+    // 1 storage write for HLS + 1 for DASH + 1 for Mediasite stream
+    expect(sessionSetSpy).toHaveBeenCalledTimes(3);
+    // 1 chrome.tabs.get for each unique manifest/options URL
+    expect(tabsGetSpy).toHaveBeenCalledTimes(3);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(3);
+  });
+
+  it('scopes processingUrls and seen-URL caches per tab so concurrent tabs do not block each other', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+    await mediaStore.clearTabMedia(2);
+
+    const sharedHlsUrl = 'https://cdn.example.com/shared/master.m3u8';
+    const fetchMock = vi.fn(async () => new Response(SAMPLE_HLS_MASTER, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Fire concurrently in tab 1 and tab 2
+    sniffer.onBeforeRequest({ tabId: 1, url: sharedHlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    sniffer.onBeforeRequest({ tabId: 2, url: sharedHlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(40);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await mediaStore.getTabMedia(1)).toHaveLength(1);
+    expect(await mediaStore.getTabMedia(2)).toHaveLength(1);
+  });
+
+  it('does not mark a URL as seen after a failed manifest fetch so retries succeed on recovery', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const hlsUrl = 'https://cdn.example.com/flaky/master.m3u8';
+    let attempt = 0;
+    const fetchMock = vi.fn(async () => {
+      attempt++;
+      if (attempt === 1) {
+        throw new Error('Network offline');
+      }
+      return new Response(SAMPLE_HLS_MASTER, { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const sessionSetSpy = vi.spyOn(chrome.storage.session, 'set');
+
+    // Attempt 1: network error -> stores fallback Default quality, does NOT mark seen
+    sniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(40);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const afterFailure = await mediaStore.getTabMedia(1);
+    expect(afterFailure).toHaveLength(1);
+    expect(afterFailure[0]?.qualities[0]?.label).toBe('Default');
+
+    // Attempt 2: network recovers -> retries fetch, upgrades qualities, marks seen
+    sniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(40);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const afterRecovery = await mediaStore.getTabMedia(1);
+    expect(afterRecovery[0]?.qualities).toHaveLength(2);
+    const writesAfterRecovery = sessionSetSpy.mock.calls.length;
+
+    // Attempt 3+: already seen -> no fetch and no storage write
+    sniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(40);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sessionSetSpy).toHaveBeenCalledTimes(writesAfterRecovery);
+  });
+
+  it('allows a single manifest fetch to upgrade DOM, Unknown Video, or fallback-only items then skips duplicates', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const hlsUrl = 'https://cdn.example.com/upgrade/master.m3u8';
+    const domItem: MediaItem = {
+      id: 'dom_upgrade_1',
+      tabId: 1,
+      kind: 'hls',
+      url: hlsUrl,
+      title: 'Unknown Video',
+      pageUrl: 'https://university.edu/course/1',
+      qualities: [{ id: 'q0', label: 'Default', ref: hlsUrl }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'dom',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 1000,
+    };
+    await mediaStore.addMediaItem(domItem);
+
+    const fetchMock = vi.fn(async () => new Response(SAMPLE_HLS_MASTER, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const sessionSetSpy = vi.spyOn(chrome.storage.session, 'set');
+    sessionSetSpy.mockClear();
+
+    // First network hit upgrades metadata and persists once
+    sniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(40);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sessionSetSpy).toHaveBeenCalledTimes(1);
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.title).toBe('CS101 Lecture 03');
+    expect(items[0]?.qualities).toHaveLength(2);
+
+    // Subsequent polls skip both fetch and storage writes
+    for (let i = 0; i < 10; i++) {
+      sniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    }
+    await flushAsync(40);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sessionSetSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not suppress distinct stream URLs or rotated query tokens on the same tab', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const tokenA = 'a'.repeat(32);
+    const tokenB = 'b'.repeat(32);
+    const urlA = `https://cdn.example.com/stream/master.m3u8?token=${tokenA}`;
+    const urlB = `https://cdn.example.com/stream/master.m3u8?token=${tokenB}`;
+    const distinctUrl = 'https://cdn.example.com/other/master.m3u8';
+
+    const fetchMock = vi.fn(async () => new Response(SAMPLE_HLS_MASTER, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    sniffer.onBeforeRequest({ tabId: 1, url: urlA } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    // Repeat exact urlA -> skipped
+    sniffer.onBeforeRequest({ tabId: 1, url: urlA } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Rotated query token -> must NOT be suppressed
+    sniffer.onBeforeRequest({ tabId: 1, url: urlB } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Distinct stream URL -> must NOT be suppressed
+    sniffer.onBeforeRequest({ tabId: 1, url: distinctUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    const items = await mediaStore.getTabMedia(1);
+    expect(items).toHaveLength(2);
+    expect(items.some((item) => item.url === urlB)).toBe(true);
+    expect(items.some((item) => item.url === distinctUrl)).toBe(true);
+  });
+
+  it('clears the per-tab seen-URL cache on tab loading navigation, tab removal, and refresh message', async () => {
+    await mediaStore.clearTabMedia(1);
+    singletonSniffer.clearTabState(1);
+
+    const hlsUrl = 'https://cdn.example.com/reload/master.m3u8';
+    const fetchMock = vi.fn(async () => new Response(SAMPLE_HLS_MASTER, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Initial detection
+    singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Duplicate before clear -> skipped
+    singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 1. Tab navigation (status: 'loading') clears seen cache
+    await singletonSniffer.onTabUpdated(1, { status: 'loading' }, {
+      url: 'https://university.edu/page2',
+    } as chrome.tabs.Tab);
+    singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 2. Tab removal clears seen cache
+    await singletonSniffer.onTabRemoved(1);
+    singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // 3. Background 'refresh' message clears seen cache
+    (chrome.runtime as unknown as { id: string }).id = 'viddock-test-id';
+    const trustedSender = {
+      id: 'viddock-test-id',
+      url: chrome.runtime.getURL('popup/index.html'),
+    } as chrome.runtime.MessageSender;
+    await new Promise<void>((resolve) => {
+      handleRuntimeMessage({ type: 'refresh', tabId: 1 }, trustedSender, () => resolve());
+    });
+
+    singletonSniffer.onBeforeRequest({ tabId: 1, url: hlsUrl } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    await flushAsync(30);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
