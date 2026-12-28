@@ -175,10 +175,16 @@ npm run build
 
 ### 3. Register the Native Companion Host
 
-macOS/Linux:
+macOS:
 
 ```bash
 bash scripts/install-macos.sh --extension-id <YOUR_EXTENSION_ID>
+```
+
+Linux (`~/.local/share/viddock/host` and `~/.config/.../NativeMessagingHosts`):
+
+```bash
+node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
 
 Windows (Registry + manifest, no shell launcher):
@@ -187,18 +193,23 @@ Windows (Registry + manifest, no shell launcher):
 node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>
 ```
 
-_Tip: add `--all-browsers` on macOS for Brave/Edge/Canary, or use `--dry-run` on Windows to validate
-Node, FFmpeg, and the live stdio handshake without writing anything._
+_Tip: add `--all-browsers` to register for Chromium, Brave, and Edge (plus Canary/Vivaldi/Arc on macOS), or use `--dry-run` to validate Node, FFmpeg, and the live stdio handshake without writing anything._
 
-### 4. Verify Your Setup
+### 4. Verify or Uninstall Your Setup
 
-Verify that all dependencies, manifests, and stdio communication channels are functioning:
+Verify that all dependencies, manifests, and stdio communication channels are functioning (Linux, macOS, and Windows):
 
 ```bash
-./scripts/verify-installation.sh
+node scripts/verify-installation.mjs
 ```
 
-A complete verification displays green checkmarks for Node.js, FFmpeg, ffprobe, native host manifest registration, and a live stdio handshake test.
+On macOS/Linux, `./scripts/verify-installation.sh` is also supported (it delegates to `verify-installation.mjs` on Linux). A complete verification confirms Node.js, FFmpeg, ffprobe, native host manifest registration, and a live stdio handshake test.
+
+To uninstall the native companion host without touching downloaded media files:
+
+```bash
+node scripts/uninstall-host.mjs
+```
 
 ---
 

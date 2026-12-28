@@ -25,13 +25,15 @@ export function normalizeHostPlatform(platform?: string): CompanionPlatform {
 }
 
 /**
- * Platform-appropriate companion installer command. Windows registers the host
- * through scripts/install-host.mjs (README §3); macOS/Linux use the shell
- * installer. Unknown defaults to the documented macOS/Linux command.
+ * Platform-appropriate companion installer command. Windows and Linux register
+ * the host through scripts/install-host.mjs; macOS (and unknown fallback) use
+ * the macOS shell installer.
  */
 export function companionInstallCommand(platform: CompanionPlatform, extensionId: string): string {
   const id = extensionId || '<YOUR_EXTENSION_ID>';
-  if (platform === 'windows') return `node scripts/install-host.mjs --extension-id ${id}`;
+  if (platform === 'windows' || platform === 'linux') {
+    return `node scripts/install-host.mjs --extension-id ${id}`;
+  }
   return `./scripts/install-macos.sh ${id}`;
 }
 

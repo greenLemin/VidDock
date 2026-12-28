@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
-import { SettingsController, parseBoundedNumber } from '../src/settings/index.ts';
+import { SettingsController, companionInstallCommand, parseBoundedNumber } from '../src/settings/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -635,5 +635,30 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('returns platform-appropriate companion install commands for linux, macos, windows, and unknown', () => {
+    const extId = 'abcdefghijklmnopabcdefghijklmnop';
+    expect(companionInstallCommand('linux', extId)).toBe(`node scripts/install-host.mjs --extension-id ${extId}`);
+    expect(companionInstallCommand('windows', extId)).toBe(`node scripts/install-host.mjs --extension-id ${extId}`);
+    expect(companionInstallCommand('macos', extId)).toBe(`./scripts/install-macos.sh ${extId}`);
+    expect(companionInstallCommand('unknown', extId)).toBe(`./scripts/install-macos.sh ${extId}`);
+    expect(companionInstallCommand('linux', '')).toBe(
+      'node scripts/install-host.mjs --extension-id <YOUR_EXTENSION_ID>',
+    );
+  });
+
+  it('renders the cross-platform Node install command when the host reports linux', () => {
+    const controller = new SettingsController();
+    controller.renderNativeStatus({
+      connected: false,
+      error: 'Host disconnected',
+      platform: 'linux',
+    });
+
+    expect(elements.get('companion-platform-text')!.textContent).toBe('Linux');
+    expect(elements.get('companion-install-cmd')!.textContent).toBe(
+      'node scripts/install-host.mjs --extension-id abcdefghijklmnopabcdefghijklmnop',
+    );
   });
 });
