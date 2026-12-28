@@ -15,8 +15,8 @@ Before installing VidDock, ensure your system meets the following requirements:
    - Brave Browser
    - Microsoft Edge
    - Chromium
-3. **Node.js Runtime (>= 20.0.0):**
-   VidDock's native messaging companion requires Node.js v20 or higher.
+3. **Node.js Runtime (>= 20.3.0):**
+   VidDock's native messaging companion requires Node.js v20.3.0 or higher.
    Verify your version:
    ```bash
    node -v
@@ -108,7 +108,7 @@ Run the diagnostic verification tool to ensure all components are properly confi
 If everything is configured correctly, you will see green checkmarks for:
 
 - Operating system architecture
-- Node.js runtime version (>= 20)
+- Node.js runtime version (>= 20.3.0)
 - FFmpeg and ffprobe binaries
 - Native messaging manifest path
 - Host launcher execution permissions

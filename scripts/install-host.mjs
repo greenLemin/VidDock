@@ -232,11 +232,12 @@ if (!targetExtensionId) {
 // 4. Verify system runtime dependencies
 console.log('[3/4] Verifying system runtime and dependencies...');
 const nodeVer = process.version;
-const nodeMajor = Number(nodeVer.slice(1).split('.')[0]);
-if (nodeMajor >= 20) {
+const [nodeMajor = 0, nodeMinor = 0] = nodeVer.slice(1).split('.').map(Number);
+if (nodeMajor > 20 || (nodeMajor === 20 && nodeMinor >= 3)) {
   console.log(`      [✓] Node.js: ${process.execPath} (${nodeVer})`);
 } else {
-  console.warn(`      [!] Warning: Node.js version is ${nodeVer} (< 20). VidDock requires Node.js >= 20.`);
+  console.error(`      [✗] Error: Node.js version is ${nodeVer} (< 20.3.0). VidDock requires Node.js >= 20.3.0.`);
+  process.exit(1);
 }
 
 // Check ffmpeg / ffprobe
