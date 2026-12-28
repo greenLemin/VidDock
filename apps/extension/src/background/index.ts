@@ -301,6 +301,7 @@ export function handleRuntimeMessage(
             sendResponse({ ok: false, error: 'Invalid tab ID' });
             break;
           }
+          sniffer.clearTabState(req.tabId);
           await mediaStore.clearTabMedia(req.tabId);
           try {
             if (typeof chrome !== 'undefined' && chrome.scripting?.executeScript) {

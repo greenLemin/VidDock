@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaItem } from '@viddock/shared';
 import { TabMediaStore } from '../src/background/media_store.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
@@ -10,6 +10,10 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
   beforeEach(() => {
     mockEnv = setupChromeMock();
     store = new TabMediaStore();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('adds new media items to a tab and updates badge', async () => {
@@ -171,5 +175,98 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
 
     const badge = mockEnv.mockChrome.action.getBadge(5);
     expect(badge?.text).toBe('');
+  });
+
+  it('skips chrome.storage.session.set across 50 identical duplicate addMediaItem calls', async () => {
+    const setSpy = vi.spyOn(mockEnv.sessionStorage, 'set');
+    const baseItem: MediaItem = {
+      id: 'm_dedup',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://cdn.example.com/live/master.m3u8',
+      title: 'Live Lecture',
+      pageUrl: 'https://university.edu/course/1',
+      durationSec: 1800,
+      qualities: [
+        { id: 'q1', label: '1080p', height: 1080, ref: 'https://cdn.example.com/live/1080.m3u8' },
+        { id: 'q2', label: '720p', height: 720, ref: 'https://cdn.example.com/live/720.m3u8' },
+      ],
+      audioTracks: [{ id: 'a0', label: 'English', language: 'en', ref: 'https://cdn.example.com/live/en.m3u8' }],
+      subtitles: [
+        { id: 's0', label: 'English', language: 'en', url: 'https://cdn.example.com/live/en.vtt', format: 'vtt' },
+      ],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 1000,
+    };
+
+    expect(await store.addMediaItem({ ...baseItem })).toBe(true);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    for (let i = 1; i < 50; i++) {
+      const added = await store.addMediaItem({
+        ...baseItem,
+        qualities: baseItem.qualities.map((q) => ({ ...q })),
+        audioTracks: baseItem.audioTracks.map((a) => ({ ...a })),
+        subtitles: baseItem.subtitles.map((s) => ({ ...s })),
+        detectedAt: 1000 + i * 1000,
+      });
+      expect(added).toBe(false);
+    }
+
+    // 50 calls -> only 1 session storage write when metadata does not change
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(await store.getTabMedia(1)).toHaveLength(1);
+  });
+
+  it('persists once when upgrading Unknown Video / fallback qualities and skips subsequent unchanged merges', async () => {
+    const setSpy = vi.spyOn(mockEnv.sessionStorage, 'set');
+    const initial: MediaItem = {
+      id: 'm_upgrade',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://cdn.example.com/upgrade.m3u8',
+      title: 'Unknown Video',
+      pageUrl: 'https://university.edu/course/1',
+      qualities: [{ id: 'q0', label: 'Default', ref: 'https://cdn.example.com/upgrade.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'dom',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 1000,
+    };
+
+    expect(await store.addMediaItem(initial)).toBe(true);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    const upgraded: MediaItem = {
+      ...initial,
+      title: 'Physics 101',
+      durationSec: 2400,
+      qualities: [
+        { id: 'q1', label: '1080p', height: 1080, ref: 'https://cdn.example.com/1080.m3u8' },
+        { id: 'q2', label: '720p', height: 720, ref: 'https://cdn.example.com/720.m3u8' },
+      ],
+      source: 'network',
+      detectedAt: 2000,
+    };
+
+    // Upgrade changes title, durationSec, qualities, and source -> persists once
+    expect(await store.addMediaItem(upgraded)).toBe(false);
+    expect(setSpy).toHaveBeenCalledTimes(2);
+
+    // Re-applying identical upgraded metadata -> 0 additional writes
+    for (let i = 0; i < 10; i++) {
+      expect(
+        await store.addMediaItem({
+          ...upgraded,
+          qualities: upgraded.qualities.map((q) => ({ ...q })),
+          detectedAt: 3000 + i * 500,
+        }),
+      ).toBe(false);
+    }
+    expect(setSpy).toHaveBeenCalledTimes(2);
   });
 });

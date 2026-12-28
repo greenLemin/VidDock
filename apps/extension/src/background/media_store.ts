@@ -159,6 +159,26 @@ function mergeSubtitles(existing: SubtitleTrack[], incoming: SubtitleTrack[]): S
   return merged;
 }
 
+function recordsEqual<T extends object>(a: T, b: T): boolean {
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  for (const key of Object.keys(aObj)) {
+    if (aObj[key] !== bObj[key]) return false;
+  }
+  for (const key of Object.keys(bObj)) {
+    if (bObj[key] !== aObj[key]) return false;
+  }
+  return true;
+}
+
+function arraysEqual<T extends object>(a: T[], b: T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!recordsEqual(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
 function isPhantomBlob(item: MediaItem): boolean {
   return item.url.startsWith('blob:') || Boolean(item.unsupportedReason?.toLowerCase().includes('blob'));
 }
@@ -264,9 +284,11 @@ export class TabMediaStore {
 
     const existing = tabItems.get(key);
     if (existing) {
-      this.mergeItem(existing, item);
-      await this.persistTab(tabId);
-      taskCoordinator.broadcastMediaUpdate(tabId, existing);
+      const changed = this.mergeItem(existing, item);
+      if (changed) {
+        await this.persistTab(tabId);
+        taskCoordinator.broadcastMediaUpdate(tabId, existing);
+      }
       return false;
     }
 
@@ -304,8 +326,12 @@ export class TabMediaStore {
     return true;
   }
 
-  /** Merges a fresh detection into an existing item, refreshing the signed URL and references. */
-  private mergeItem(existing: MediaItem, incoming: MediaItem): void {
+  /**
+   * Merges a fresh detection into an existing item, refreshing the signed URL and references.
+   * Returns true when at least one persisted metadata field changed.
+   */
+  private mergeItem(existing: MediaItem, incoming: MediaItem): boolean {
+    let changed = false;
     const oldUrl = existing.url;
     const incomingIsNewer = !Number.isFinite(incoming.detectedAt) || incoming.detectedAt >= existing.detectedAt;
     const chosenUrl = incoming.url && (incomingIsNewer || !oldUrl) ? incoming.url : oldUrl;
@@ -313,68 +339,137 @@ export class TabMediaStore {
     if (chosenUrl && chosenUrl !== oldUrl) {
       existing.url = chosenUrl;
       rewriteRefs(existing, oldUrl, chosenUrl);
+      changed = true;
     }
     // Point every incoming reference at the canonical (newest) URL before merging.
     if (incoming.url && incoming.url !== chosenUrl) rewriteRefs(incoming, incoming.url, chosenUrl);
     rewriteRefs(incoming, oldUrl, chosenUrl);
 
-    if (incoming.pageUrl && incomingIsNewer) existing.pageUrl = incoming.pageUrl;
+    if (incoming.pageUrl && incomingIsNewer && incoming.pageUrl !== existing.pageUrl) {
+      existing.pageUrl = incoming.pageUrl;
+      changed = true;
+    }
 
     const incomingFrameId = (incoming as StoredMediaItem).frameId;
-    if (incomingFrameId !== undefined) {
+    if (incomingFrameId !== undefined && incomingFrameId !== (existing as StoredMediaItem).frameId) {
       (existing as StoredMediaItem).frameId = incomingFrameId;
+      changed = true;
     }
 
     if (Number.isFinite(incoming.detectedAt) && incoming.detectedAt > existing.detectedAt) {
       existing.detectedAt = incoming.detectedAt;
     }
 
-    if (!isGenericTitle(incoming.title) && isGenericTitle(existing.title)) {
-      existing.title = incoming.title;
+    if (existing.source === 'dom' && incoming.source !== 'dom') {
+      existing.source = incoming.source;
+      changed = true;
     }
 
-    if (incoming.thumbnail && (!existing.thumbnail || incomingIsNewer)) existing.thumbnail = incoming.thumbnail;
-    if (incoming.durationSec && incoming.durationSec > 0 && (!existing.durationSec || incomingIsNewer)) {
+    if (!isGenericTitle(incoming.title) && isGenericTitle(existing.title) && incoming.title !== existing.title) {
+      existing.title = incoming.title;
+      changed = true;
+    }
+
+    if (incoming.thumbnail && (!existing.thumbnail || incomingIsNewer) && incoming.thumbnail !== existing.thumbnail) {
+      existing.thumbnail = incoming.thumbnail;
+      changed = true;
+    }
+    if (
+      incoming.durationSec &&
+      incoming.durationSec > 0 &&
+      (!existing.durationSec || incomingIsNewer) &&
+      incoming.durationSec !== existing.durationSec
+    ) {
       existing.durationSec = incoming.durationSec;
+      changed = true;
     }
-    if (incoming.sizeBytes && incoming.sizeBytes > 0 && (!existing.sizeBytes || incomingIsNewer)) {
+    if (
+      incoming.sizeBytes &&
+      incoming.sizeBytes > 0 &&
+      (!existing.sizeBytes || incomingIsNewer) &&
+      incoming.sizeBytes !== existing.sizeBytes
+    ) {
       existing.sizeBytes = incoming.sizeBytes;
+      changed = true;
     }
-    if (incoming.mimeType && (!existing.mimeType || incomingIsNewer)) existing.mimeType = incoming.mimeType;
+    if (incoming.mimeType && (!existing.mimeType || incomingIsNewer) && incoming.mimeType !== existing.mimeType) {
+      existing.mimeType = incoming.mimeType;
+      changed = true;
+    }
 
     if (incoming.kind !== 'direct' && existing.kind === 'direct') {
       existing.kind = incoming.kind;
+      changed = true;
     }
-    if (incoming.isLive) existing.isLive = true;
-    existing.hasVideo = existing.hasVideo || incoming.hasVideo;
-    existing.hasAudio = existing.hasAudio || incoming.hasAudio;
+    if (incoming.isLive && !existing.isLive) {
+      existing.isLive = true;
+      changed = true;
+    }
+    const nextHasVideo = existing.hasVideo || incoming.hasVideo;
+    if (nextHasVideo !== existing.hasVideo) {
+      existing.hasVideo = nextHasVideo;
+      changed = true;
+    }
+    const nextHasAudio = existing.hasAudio || incoming.hasAudio;
+    if (nextHasAudio !== existing.hasAudio) {
+      existing.hasAudio = nextHasAudio;
+      changed = true;
+    }
 
-    if (incoming.groupId && !existing.groupId) existing.groupId = incoming.groupId;
-    if (incoming.trackLabel && !existing.trackLabel) existing.trackLabel = incoming.trackLabel;
-    if (incoming.layout && !existing.layout) existing.layout = incoming.layout;
+    if (incoming.groupId && !existing.groupId) {
+      existing.groupId = incoming.groupId;
+      changed = true;
+    }
+    if (incoming.trackLabel && !existing.trackLabel) {
+      existing.trackLabel = incoming.trackLabel;
+      changed = true;
+    }
+    if (incoming.layout && !existing.layout) {
+      existing.layout = incoming.layout;
+      changed = true;
+    }
 
     // A richer manifest replaces the placeholder "Default" quality; otherwise merge refinements.
-    existing.qualities =
+    const nextQualities =
       incoming.qualities.length > existing.qualities.length
         ? incoming.qualities.map((quality) => ({ ...quality }))
         : mergeQualities(existing.qualities, incoming.qualities);
-    existing.audioTracks =
+    if (!arraysEqual(existing.qualities, nextQualities)) {
+      existing.qualities = nextQualities;
+      changed = true;
+    }
+
+    const nextAudioTracks =
       incoming.audioTracks.length > existing.audioTracks.length
         ? incoming.audioTracks.map((audio) => ({ ...audio }))
         : mergeAudioTracks(existing.audioTracks, incoming.audioTracks);
-    existing.subtitles = mergeSubtitles(existing.subtitles, incoming.subtitles);
+    if (!arraysEqual(existing.audioTracks, nextAudioTracks)) {
+      existing.audioTracks = nextAudioTracks;
+      changed = true;
+    }
+
+    const nextSubtitles = mergeSubtitles(existing.subtitles, incoming.subtitles);
+    if (!arraysEqual(existing.subtitles, nextSubtitles)) {
+      existing.subtitles = nextSubtitles;
+      changed = true;
+    }
 
     if (incoming.unsupportedReason) {
       if (!existing.unsupportedReason) {
         existing.unsupportedReason = incoming.unsupportedReason;
+        changed = true;
       } else if (
         existing.unsupportedReason.toLowerCase().includes('blob') &&
-        !incoming.unsupportedReason.toLowerCase().includes('blob')
+        !incoming.unsupportedReason.toLowerCase().includes('blob') &&
+        existing.unsupportedReason !== incoming.unsupportedReason
       ) {
         // Prefer a concrete manifest/DRM reason over the generic phantom-blob hint.
         existing.unsupportedReason = incoming.unsupportedReason;
+        changed = true;
       }
     }
+
+    return changed;
   }
 
   /**
