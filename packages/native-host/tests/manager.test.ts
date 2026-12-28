@@ -160,11 +160,17 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
 
   it('completes a real direct download end-to-end, emits progress updates, and cleans workDir', async () => {
     const updates: TaskInfo[] = [];
+    let workDirExistsOnCompleted: boolean | undefined;
     const manager = new TaskManager({
       workRoot,
       ffmpeg: '',
       ffprobe: '',
-      onUpdate: (info) => updates.push({ ...info, progress: { ...info.progress } }),
+      onUpdate: (info) => {
+        if (info.state === 'completed') {
+          workDirExistsOnCompleted = fs.existsSync(path.join(workRoot, 'real_direct_1'));
+        }
+        updates.push({ ...info, progress: { ...info.progress } });
+      },
     });
 
     const req = makeRequest('real_direct_1', '/direct-ok.mp4');
@@ -180,6 +186,7 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(finalJob?.info.outputPath).toBeDefined();
     expect(fs.existsSync(finalJob!.info.outputPath!)).toBe(true);
     expect(finalJob?.info.outputBytes).toBe(39);
+    expect(workDirExistsOnCompleted).toBe(false);
     expect(fs.existsSync(path.join(workRoot, 'real_direct_1'))).toBe(false);
 
     const statesSeen = updates.filter((u) => u.id === 'real_direct_1').map((u) => u.state);
