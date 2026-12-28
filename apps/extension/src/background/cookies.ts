@@ -1,6 +1,6 @@
 /** Per-origin cookie collection for native companion requests. */
 import type { NativeDownloadRequest } from '@viddock/shared';
-import { isHttpUrl, isSafeHeaderValue } from '@viddock/shared';
+import { isHttpUrl, isPrivateOrLocalHostname, isSafeHeaderValue } from '@viddock/shared';
 
 /** Keep in sync with packages/shared/src/protocol.ts (MAX_COOKIE_ORIGINS / MAX_COOKIE_HEADER). */
 const MAX_COOKIE_ORIGINS = 16;
@@ -23,10 +23,131 @@ interface ManifestByteBudget {
   remainingBytes: number;
 }
 
+interface FetchedManifest {
+  text: string;
+  finalUrl: string;
+}
+
+export interface CollectCookiesOptions {
+  /** Authoritative page URL whose site boundary is allowed for manifest-discovered resources. */
+  pageUrl?: string;
+  /** Additional seed URLs whose site boundaries are allowed for manifest-discovered resources. */
+  allowedSiteUrls?: string[];
+}
+
 interface CookieEntry {
   name: string;
   value: string;
   path: string;
+}
+
+/** Common multi-label public suffixes so registrable site boundaries do not collapse e.g. `.co.uk`. */
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'edu.au',
+  'com.au',
+  'net.au',
+  'org.au',
+  'gov.au',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'go.jp',
+  'com.br',
+  'org.br',
+  'gov.br',
+  'edu.br',
+  'co.nz',
+  'ac.nz',
+  'govt.nz',
+  'co.in',
+  'ac.in',
+  'edu.in',
+  'gov.in',
+  'com.cn',
+  'edu.cn',
+  'gov.cn',
+  'co.kr',
+  'ac.kr',
+  'go.kr',
+  'com.mx',
+  'edu.mx',
+  'gob.mx',
+  'co.za',
+  'ac.za',
+  'gov.za',
+  'com.sg',
+  'edu.sg',
+  'gov.sg',
+  'com.hk',
+  'edu.hk',
+  'gov.hk',
+  'com.tw',
+  'edu.tw',
+  'gov.tw',
+  'edu.ca',
+  'qc.ca',
+  'on.ca',
+  'bc.ca',
+]);
+
+/** Derives a registrable site key (eTLD+1 approximation) for origin-boundary checks. */
+export function siteKeyForHostname(rawHostname: string): string {
+  let host = (rawHostname ?? '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return '';
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return host;
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length <= 2) return labels.join('.');
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+    return `${labels[labels.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+function firstParsedHttpUrl(urls: Iterable<string | undefined>): URL | undefined {
+  for (const raw of urls) {
+    if (!raw) continue;
+    const parsed = parseHttpUrl(raw);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+function buildCookieBoundary(
+  seedUrls: string[],
+  options?: CollectCookiesOptions,
+): { allowPrivateHosts: boolean; allowedSites: Set<string> } {
+  const primarySeed = (options?.pageUrl ? parseHttpUrl(options.pageUrl) : undefined) ?? firstParsedHttpUrl(seedUrls);
+  const allowPrivateHosts = primarySeed ? isPrivateOrLocalHostname(primarySeed.hostname) : false;
+
+  const allowedSites = new Set<string>();
+  const addSite = (raw?: string) => {
+    if (!raw) return;
+    const parsed = parseHttpUrl(raw);
+    if (!parsed) return;
+    if (!allowPrivateHosts && isPrivateOrLocalHostname(parsed.hostname)) return;
+    const site = siteKeyForHostname(parsed.hostname);
+    if (site) allowedSites.add(site);
+  };
+
+  addSite(options?.pageUrl);
+  for (const raw of options?.allowedSiteUrls ?? []) addSite(raw);
+  for (const raw of seedUrls) addSite(raw);
+
+  return { allowPrivateHosts, allowedSites };
+}
+
+function isUrlWithinBoundary(url: URL, allowPrivateHosts: boolean, allowedSites: Set<string>): boolean {
+  if (!allowPrivateHosts && isPrivateOrLocalHostname(url.hostname)) return false;
+  if (allowedSites.size === 0) return false;
+  const site = siteKeyForHostname(url.hostname);
+  return Boolean(site && allowedSites.has(site));
 }
 
 function parseHttpUrl(raw: string): URL | undefined {
@@ -49,8 +170,8 @@ function resolveHttpUrl(raw: string, base: string): string | undefined {
   }
 }
 
-async function fetchManifestText(url: string, budget: ManifestByteBudget): Promise<string> {
-  if (budget.remainingBytes <= 0) return '';
+async function fetchManifestText(url: string, budget: ManifestByteBudget): Promise<FetchedManifest | undefined> {
+  if (budget.remainingBytes <= 0) return undefined;
 
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -61,14 +182,16 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
     }, HLS_MANIFEST_TIMEOUT_MS);
   });
 
-  const read = (async () => {
+  const read = (async (): Promise<FetchedManifest | undefined> => {
     const response = await fetch(url, { credentials: 'include', signal: controller.signal, redirect: 'follow' });
-    if (response.ok === false) return '';
+    if (response.ok === false) return undefined;
+
+    const finalUrl = response.url && isHttpUrl(response.url) ? response.url : url;
 
     const declaredLength = Number(response.headers?.get?.('content-length') ?? 0);
     const cap = Math.min(MAX_HLS_MANIFEST_BYTES, budget.remainingBytes);
-    if (cap <= 0) return '';
-    if (Number.isFinite(declaredLength) && declaredLength > cap) return '';
+    if (cap <= 0) return undefined;
+    if (Number.isFinite(declaredLength) && declaredLength > cap) return undefined;
 
     // Reserve from the shared byte budget before reading the body. Reservations are released
     // (minus the actual text length) once the body arrives, so small manifests do not starve
@@ -77,9 +200,9 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
     budget.remainingBytes -= reservedBytes;
 
     const text = await response.text();
-    if (!text || text.length > reservedBytes) return '';
+    if (!text || text.length > reservedBytes) return undefined;
     budget.remainingBytes += reservedBytes - text.length;
-    return text;
+    return { text, finalUrl };
   })();
 
   try {
@@ -95,14 +218,21 @@ async function fetchManifestText(url: string, budget: ManifestByteBudget): Promi
  *
  * The companion host cannot see the browser cookie jar, and key/init/rendition origins are not
  * known until the manifest is parsed. Fetch at most six manifests (2 MB / 8 s each, 6 MB total)
- * in bounded batches, return at most 64 absolute http(s) URLs, and never throw: failed manifests
- * simply contribute no URLs.
+ * in bounded batches, resolve relative URIs against the post-redirect `response.url`, keep only
+ * URLs within the allowed private-host and site boundary (at most 64 absolute http(s) URLs),
+ * and never throw: failed manifests simply contribute no URLs.
  */
-export async function collectHlsResourceUrls(manifestUrls: string[]): Promise<string[]> {
+export async function collectHlsResourceUrls(
+  manifestUrls: string[],
+  options?: CollectCookiesOptions,
+): Promise<string[]> {
+  const { allowPrivateHosts, allowedSites } = buildCookieBoundary(manifestUrls, options);
+
   const manifests: string[] = [];
   for (const raw of manifestUrls) {
     const parsed = parseHttpUrl(raw);
     if (!parsed) continue;
+    if (!isUrlWithinBoundary(parsed, allowPrivateHosts, allowedSites)) continue;
     const normalized = parsed.toString();
     if (!manifests.includes(normalized)) manifests.push(normalized);
     if (manifests.length >= MAX_HLS_MANIFESTS) break;
@@ -114,16 +244,23 @@ export async function collectHlsResourceUrls(manifestUrls: string[]): Promise<st
   const collectFromManifest = async (manifestUrl: string) => {
     if (resources.size >= MAX_HLS_RESOURCE_URIS) return;
     try {
-      const text = await fetchManifestText(manifestUrl, budget);
-      for (const rawLine of text.split(/\r?\n/)) {
+      const fetched = await fetchManifestText(manifestUrl, budget);
+      if (!fetched) return;
+      const parsedFinal = parseHttpUrl(fetched.finalUrl);
+      if (!parsedFinal || !isUrlWithinBoundary(parsedFinal, allowPrivateHosts, allowedSites)) return;
+
+      for (const rawLine of fetched.text.split(/\r?\n/)) {
         if (resources.size >= MAX_HLS_RESOURCE_URIS) break;
         const line = rawLine.trim();
         if (!HLS_URI_TAG.test(line)) continue;
         const match = URI_ATTRIBUTE.exec(line);
         const uri = match?.[1] ?? match?.[2] ?? match?.[3];
         if (!uri) continue;
-        const absolute = resolveHttpUrl(uri.trim(), manifestUrl);
-        if (absolute) resources.add(absolute);
+        const absolute = resolveHttpUrl(uri.trim(), fetched.finalUrl);
+        if (!absolute) continue;
+        const parsedResource = parseHttpUrl(absolute);
+        if (!parsedResource || !isUrlWithinBoundary(parsedResource, allowPrivateHosts, allowedSites)) continue;
+        resources.add(parsedResource.toString());
       }
     } catch {
       // Best-effort: a manifest that cannot be read contributes no origins.
@@ -190,7 +327,7 @@ export function buildCookieHeader(cookies: chrome.cookies.Cookie[], requestUrls:
   for (const cookie of cookies) {
     if (!cookie || typeof cookie.name !== 'string' || typeof cookie.value !== 'string') continue;
     if (!cookie.name || /[\s;,=]/.test(cookie.name) || /[;\r\n]/.test(cookie.value)) continue;
-    if (!urls.some((u) => cookieMatchesUrl(cookie, u))) continue;
+    if (!urls.every((u) => cookieMatchesUrl(cookie, u))) continue;
 
     const entry: CookieEntry = {
       name: cookie.name,
@@ -250,13 +387,33 @@ export function requestUrlsForDownload(
 export async function collectCookiesForRequest(
   urls: string[],
   hlsManifestUrls?: string[],
+  options?: CollectCookiesOptions,
 ): Promise<Record<string, string>> {
   if (typeof chrome === 'undefined' || !chrome.cookies?.getAll) return {};
 
-  const manifests =
-    hlsManifestUrls ?? urls.filter((url) => parseHttpUrl(url)?.pathname.toLowerCase().endsWith('.m3u8'));
-  const discovered = manifests.length > 0 ? await collectHlsResourceUrls(manifests) : [];
-  const requestUrls = discovered.length > 0 ? [...urls, ...discovered] : urls;
+  const { allowPrivateHosts, allowedSites } = buildCookieBoundary(urls, options);
+
+  const safeDirectUrls = urls.filter((raw) => {
+    const parsed = parseHttpUrl(raw);
+    if (!parsed) return false;
+    return isUrlWithinBoundary(parsed, allowPrivateHosts, allowedSites);
+  });
+
+  const manifests = (
+    hlsManifestUrls ?? safeDirectUrls.filter((url) => parseHttpUrl(url)?.pathname.toLowerCase().endsWith('.m3u8'))
+  ).filter((raw) => {
+    const parsed = parseHttpUrl(raw);
+    return Boolean(parsed && isUrlWithinBoundary(parsed, allowPrivateHosts, allowedSites));
+  });
+
+  const discovered =
+    manifests.length > 0
+      ? await collectHlsResourceUrls(manifests, {
+          pageUrl: options?.pageUrl,
+          allowedSiteUrls: [...safeDirectUrls, ...(options?.allowedSiteUrls ?? [])],
+        })
+      : [];
+  const requestUrls = discovered.length > 0 ? [...safeDirectUrls, ...discovered] : safeDirectUrls;
 
   const urlsByOrigin = new Map<string, Set<string>>();
   let totalUrls = 0;
@@ -264,6 +421,7 @@ export async function collectCookiesForRequest(
     if (totalUrls >= MAX_COOKIE_URLS_TOTAL) break;
     const url = parseHttpUrl(raw);
     if (!url) continue;
+    if (!isUrlWithinBoundary(url, allowPrivateHosts, allowedSites)) continue;
 
     let originUrls = urlsByOrigin.get(url.origin);
     if (!originUrls) {

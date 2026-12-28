@@ -329,7 +329,7 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
       await coordinator.init();
 
       await mediaStore.clearTabMedia(1);
-      await mediaStore.addMediaItem({
+      const directItem1: MediaItem = {
         id: 'direct_item_1',
         tabId: 1,
         kind: 'direct',
@@ -344,9 +344,10 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
         hasVideo: true,
         hasAudio: true,
         detectedAt: Date.now(),
-      });
+      };
+      await mediaStore.addMediaItem(directItem1);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'direct_item_1' });
+      const { taskId } = await coordinator.startDownload({ itemId: directItem1.id });
       const task = coordinator.getTask(taskId)!;
       expect(task.engine).toBe('chrome');
       expect(task.chromeDownloadId).toBe(101);
@@ -433,7 +434,7 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
       await coordinator.init();
 
       await mediaStore.clearTabMedia(1);
-      await mediaStore.addMediaItem({
+      const hlsItem1: MediaItem = {
         id: 'hls_item_1',
         tabId: 1,
         kind: 'hls',
@@ -449,9 +450,10 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
         hasVideo: true,
         hasAudio: true,
         detectedAt: Date.now(),
-      });
+      };
+      await mediaStore.addMediaItem(hlsItem1);
 
-      await mediaStore.addMediaItem({
+      const directItem2: MediaItem = {
         id: 'direct_item_2',
         tabId: 1,
         kind: 'direct',
@@ -465,11 +467,12 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
         hasVideo: true,
         hasAudio: true,
         detectedAt: Date.now(),
-      });
+      };
+      await mediaStore.addMediaItem(directItem2);
 
       // 1. HLS routes to native companion with per-origin cookies & referer
       const { taskId: nativeTaskId } = await coordinator.startDownload({
-        itemId: 'hls_item_1',
+        itemId: hlsItem1.id,
         qualityId: 'q1080',
         audioId: 'a_en',
       });
@@ -501,7 +504,7 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
       const chromeCancelSpy = vi.spyOn(mockEnv.mockChrome.downloads, 'cancel').mockResolvedValue();
       const chromeDownloadSpy = vi.spyOn(mockEnv.mockChrome.downloads, 'download').mockResolvedValue(202);
 
-      const { taskId: chromeTaskId } = await coordinator.startDownload({ itemId: 'direct_item_2' });
+      const { taskId: chromeTaskId } = await coordinator.startDownload({ itemId: directItem2.id });
       expect(coordinator.getTask(chromeTaskId)?.engine).toBe('chrome');
       expect(chromeDownloadSpy).toHaveBeenCalledTimes(1);
 
@@ -518,7 +521,7 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
 
       // 5. Direct media with directViaChrome = false routes to native host
       await coordinator.setSettings({ directViaChrome: false });
-      const { taskId: directNativeId } = await coordinator.startDownload({ itemId: 'direct_item_2' });
+      const { taskId: directNativeId } = await coordinator.startDownload({ itemId: directItem2.id });
       expect(coordinator.getTask(directNativeId)?.engine).toBe('native');
 
       client.disconnect();

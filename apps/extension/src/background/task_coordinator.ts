@@ -1040,6 +1040,7 @@ export class TaskCoordinator {
     const cookies = await collectCookiesForRequest(
       requestUrlsForDownload(request),
       hlsManifestUrlsForDownload(request),
+      { pageUrl: request.headers.referer },
     );
     delete request.headers.cookie;
     if (Object.keys(cookies).length > 0) {

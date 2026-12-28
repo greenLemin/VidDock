@@ -115,17 +115,16 @@ describe('Media detection hardening - TabMediaStore', () => {
         }),
     );
 
+    const afterItem = makeItem({ tabId: 2, url: 'https://cdn.example.com/after-clear.mp4', id: 'after-item' });
     const clearPromise = store.clearTabMedia(2);
-    const addPromise = store.addMediaItem(
-      makeItem({ tabId: 2, url: 'https://cdn.example.com/after-clear.mp4', id: 'after-item' }),
-    );
+    const addPromise = store.addMediaItem(afterItem);
     await waitForAsync(0);
     resolveRemove?.();
 
     await clearPromise;
     expect(await addPromise).toBe(true);
     const items = await store.getTabMedia(2);
-    expect(items.map((item) => item.id)).toEqual(['after-item']);
+    expect(items.map((item) => item.id)).toEqual([afterItem.id]);
   });
 
   it('refreshes URL, quality/audio refs, detectedAt and rich metadata on merge', async () => {
@@ -208,7 +207,7 @@ describe('Media detection hardening - TabMediaStore', () => {
 
     const items = await store.getTabMedia(4);
     expect(items).toHaveLength(1);
-    expect(items[0]!.id).toBe('master-item');
+    expect(items[0]!.id).toBe(manifest.id);
   });
 
   it('persists frameId from reports and prunes items with no pageUrl on navigation', async () => {
@@ -230,36 +229,33 @@ describe('Media detection hardening - TabMediaStore', () => {
     await store.addMediaItem(topItem);
 
     const beforePrune = await store.getTabMedia(5);
-    expect(beforePrune.map((item) => item.id).sort()).toEqual(['frame-item', 'top-item']);
-    expect((beforePrune.find((item) => item.id === 'frame-item') as StoredMediaItem).frameId).toBe(7);
+    expect(beforePrune.map((item) => item.id).sort()).toEqual([subframeItem.id, topItem.id].sort());
+    expect((beforePrune.find((item) => item.id === subframeItem.id) as StoredMediaItem).frameId).toBe(7);
 
-    await store.addMediaItem(
-      makeItem({ tabId: 6, url: 'https://cdn.example.com/framed.mp4', id: 'framed-item', frameId: 9 }),
-    );
-    const framed = await store.getItemById('framed-item');
+    const framedItem = makeItem({ tabId: 6, url: 'https://cdn.example.com/framed.mp4', id: 'framed-item', frameId: 9 });
+    await store.addMediaItem(framedItem);
+    const framed = await store.getItemById(framedItem.id);
     expect((framed as StoredMediaItem).frameId).toBe(9);
 
     await store.pruneStaleRouteMedia(5, 'https://site.example/watch');
-    expect((await store.getTabMedia(5)).map((item) => item.id)).toEqual(['top-item']);
+    expect((await store.getTabMedia(5)).map((item) => item.id)).toEqual([topItem.id]);
   });
 
   it('treats hash-only SPA mutations as the same route while query changes still prune', async () => {
-    await store.addMediaItem(
-      makeItem({
-        tabId: 8,
-        url: 'https://cdn.example.com/a.mp4',
-        id: 'route-a',
-        pageUrl: 'https://site.example/watch?id=1#chapter-1',
-      }),
-    );
-    await store.addMediaItem(
-      makeItem({
-        tabId: 8,
-        url: 'https://cdn.example.com/b.mp4',
-        id: 'route-b',
-        pageUrl: 'https://site.example/watch?id=1#chapter-2',
-      }),
-    );
+    const routeA = makeItem({
+      tabId: 8,
+      url: 'https://cdn.example.com/a.mp4',
+      id: 'route-a',
+      pageUrl: 'https://site.example/watch?id=1#chapter-1',
+    });
+    const routeB = makeItem({
+      tabId: 8,
+      url: 'https://cdn.example.com/b.mp4',
+      id: 'route-b',
+      pageUrl: 'https://site.example/watch?id=1#chapter-2',
+    });
+    await store.addMediaItem(routeA);
+    await store.addMediaItem(routeB);
 
     expect(normalizeRouteUrl('https://site.example/watch?id=1&utm_source=x#chapter-2')).toBe(
       normalizeRouteUrl('https://site.example/watch?utm_medium=y&id=1#chapter-2'),
@@ -267,7 +263,7 @@ describe('Media detection hardening - TabMediaStore', () => {
 
     // RECON-B-4: anchor navigation inside the same document is not a route change.
     await store.pruneStaleRouteMedia(8, 'https://site.example/watch?id=1#chapter-2');
-    expect((await store.getTabMedia(8)).map((item) => item.id)).toEqual(['route-a', 'route-b']);
+    expect((await store.getTabMedia(8)).map((item) => item.id)).toEqual([routeA.id, routeB.id]);
 
     // A real query change is still a route change and prunes the old items.
     await store.pruneStaleRouteMedia(8, 'https://site.example/watch?id=2#chapter-2');
@@ -275,15 +271,14 @@ describe('Media detection hardening - TabMediaStore', () => {
   });
 
   it('keeps same-path query-only SPA navigations while pruning old paths and cross-origin subframes', async () => {
-    await store.addMediaItem(
-      makeItem({
-        tabId: 9,
-        url: 'https://cdn.portal.edu/streams/new.m3u8',
-        id: 'spa-new-route',
-        kind: 'hls',
-        pageUrl: 'https://portal.edu/watch/video-new?t=10',
-      }),
-    );
+    const newRouteItem = makeItem({
+      tabId: 9,
+      url: 'https://cdn.portal.edu/streams/new.m3u8',
+      id: 'spa-new-route',
+      kind: 'hls',
+      pageUrl: 'https://portal.edu/watch/video-new?t=10',
+    });
+    await store.addMediaItem(newRouteItem);
     await store.addMediaItem(
       makeItem({
         tabId: 9,
@@ -306,7 +301,7 @@ describe('Media detection hardening - TabMediaStore', () => {
     await store.pruneStaleRouteMedia(9, 'https://portal.edu/watch/video-new?t=30');
 
     const remaining = await store.getTabMedia(9);
-    expect(remaining.map((item) => item.id)).toEqual(['spa-new-route']);
+    expect(remaining.map((item) => item.id)).toEqual([newRouteItem.id]);
   });
 
   it('migrates legacy deterministic ids without duplicating persisted items', async () => {
@@ -694,7 +689,7 @@ segment1.ts
     expect(second!.id).toBe(first!.id);
   });
 
-  it('preserves safe page-provided media ids', async () => {
+  it('overwrites even selector-safe page-provided media ids with deterministic tab-scoped ids', async () => {
     const report: MediaDetectedReport = {
       type: 'MEDIA_DETECTED',
       pageUrl: 'https://portal.example.edu/watch',
@@ -714,7 +709,8 @@ segment1.ts
     } as chrome.runtime.MessageSender);
 
     const [item] = await mediaStore.getTabMedia(1);
-    expect(item!.id).toBe('asset_42:main-1');
+    expect(item!.id).not.toBe('asset_42:main-1');
+    expect(item!.id).toMatch(/^dom_[0-9a-f]{12,}$/);
   });
 
   it('sanitizes page-controlled Mediasite presentation ids used as group ids', async () => {

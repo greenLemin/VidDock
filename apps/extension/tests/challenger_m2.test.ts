@@ -184,7 +184,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(mediaItem);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'item-stream-1' });
+      const { taskId } = await coordinator.startDownload({ itemId: mediaItem.id });
       const task = coordinator.getTask(taskId);
       expect(task).toBeDefined();
       expect(task!.state).toBe('queued');
@@ -1022,7 +1022,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'direct-chrome-item' });
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
       const task = coordinator.getTask(taskId);
 
       expect(task).toBeDefined();
@@ -1051,7 +1051,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'direct-native-item' });
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
       const task = coordinator.getTask(taskId);
 
       expect(task).toBeDefined();
@@ -1079,7 +1079,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'hls-item-1' });
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
       const task = coordinator.getTask(taskId);
 
       expect(task).toBeDefined();
@@ -1110,7 +1110,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(item);
 
-      const { taskId } = await coordinator.startDownload({ itemId: 'dash-item-1' });
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
       const task = coordinator.getTask(taskId);
 
       expect(task).toBeDefined();
@@ -1145,7 +1145,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
         });
         await mediaStore.addMediaItem(item);
 
-        const { taskId } = await coordinator.startDownload({ itemId: 'direct-fallback-item' });
+        const { taskId } = await coordinator.startDownload({ itemId: item.id });
         const task = coordinator.getTask(taskId);
 
         expect(task).toBeDefined();
@@ -1179,7 +1179,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
       });
       await mediaStore.addMediaItem(item);
 
-      await coordinator.startDownload({ itemId: 'direct-audio-mp3' });
+      await coordinator.startDownload({ itemId: item.id });
       expect(downloadSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           filename: expect.stringMatching(/\.mp3$/),
@@ -1204,7 +1204,7 @@ describe('CHALLENGER Milestone 2: Empirical Stress Harness', () => {
         title: 'Finished Task',
       });
       await mediaStore.addMediaItem(item);
-      const { taskId } = await coordinator.startDownload({ itemId: 'item-to-clear' });
+      const { taskId } = await coordinator.startDownload({ itemId: item.id });
 
       mockClient.simulateTaskUpdate({ id: taskId, state: 'downloading', progress: emptyProgress() });
       mockClient.simulateTaskUpdate({ id: taskId, state: 'completed', progress: emptyProgress() });

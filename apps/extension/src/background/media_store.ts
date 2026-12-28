@@ -255,11 +255,10 @@ export class TabMediaStore {
   private async addMediaItemLocked(tabId: number, tabItems: Map<string, MediaItem>, item: MediaItem): Promise<boolean> {
     const key = dedupeKey(item.url);
 
-    // Ensure deterministic, selector-safe, tab-scoped ID derived from dedupeKey.
+    // Always assign a deterministic, selector-safe, tab-scoped ID derived from dedupeKey,
+    // ignoring any caller-supplied value.
     const prefix = item.source === 'dom' ? 'dom' : item.source === 'mediasite' ? 'ms' : 'media';
-    if (!isSafeMediaId(item.id) || item.id.includes('undefined') || /^(media|dom)_\d+_/.test(item.id)) {
-      item.id = tabScopedMediaId(prefix, tabId, key);
-    }
+    item.id = tabScopedMediaId(prefix, tabId, key);
     sanitizeGroupId(item);
 
     const existing = tabItems.get(key);

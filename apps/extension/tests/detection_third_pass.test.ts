@@ -365,12 +365,16 @@ describe('RECON-B-7: numbered filenames with direct-media evidence', () => {
   });
 
   it('accepts a numbered URL reported by an explicit <video> element', async () => {
-    await snifferModule.sniffer.handleContentReport(5, {
-      type: 'domMedia',
-      pageTitle: 'Numeric lecture',
-      pageUrl: 'https://site.example/watch',
-      media: [{ url: 'https://cdn.example.com/lectures/12345678.mp4', kind: 'video', title: 'Numeric lecture' }],
-    });
+    await snifferModule.sniffer.handleContentReport(
+      5,
+      {
+        type: 'domMedia',
+        pageTitle: 'Numeric lecture',
+        pageUrl: 'https://site.example/watch',
+        media: [{ url: 'https://cdn.example.com/lectures/12345678.mp4', kind: 'video', title: 'Numeric lecture' }],
+      },
+      { frameId: 0, tab: { id: 5, url: 'https://site.example/watch' } as chrome.tabs.Tab },
+    );
     const items = await mediaStore.getTabMedia(5);
     expect(items.some((item) => item.url.includes('/lectures/12345678.mp4'))).toBe(true);
   });
@@ -462,37 +466,46 @@ describe('SEC-D1: hostile poster URLs never enter media items (first-party only)
   });
 
   it('sniffer boundary sanitizes reported thumbnails before storing them', async () => {
-    await snifferModule.sniffer.handleContentReport(5, {
-      type: 'domMedia',
-      pageTitle: 'Hostile poster page',
-      pageUrl: 'https://site.example/watch',
-      media: [
-        {
-          url: 'https://cdn.example.com/video.mp4',
-          kind: 'video',
-          title: 'Hostile poster page',
-          poster: 'https://tracker.example/pixel.png',
-        },
-      ],
-    });
+    const tabSender = { frameId: 0, tab: { id: 5, url: 'https://site.example/watch' } as chrome.tabs.Tab };
+    await snifferModule.sniffer.handleContentReport(
+      5,
+      {
+        type: 'domMedia',
+        pageTitle: 'Hostile poster page',
+        pageUrl: 'https://site.example/watch',
+        media: [
+          {
+            url: 'https://cdn.example.com/video.mp4',
+            kind: 'video',
+            title: 'Hostile poster page',
+            poster: 'https://tracker.example/pixel.png',
+          },
+        ],
+      },
+      tabSender,
+    );
     let items = await mediaStore.getTabMedia(5);
     expect(items).toHaveLength(1);
     expect(items[0]!.thumbnail).toBeUndefined();
 
     // A first-party poster (media host) is preserved.
-    await snifferModule.sniffer.handleContentReport(5, {
-      type: 'domMedia',
-      pageTitle: 'First-party poster page',
-      pageUrl: 'https://site.example/watch',
-      media: [
-        {
-          url: 'https://cdn.example.com/second.mp4',
-          kind: 'video',
-          title: 'First-party poster page',
-          poster: 'https://cdn.example.com/first-party.png',
-        },
-      ],
-    });
+    await snifferModule.sniffer.handleContentReport(
+      5,
+      {
+        type: 'domMedia',
+        pageTitle: 'First-party poster page',
+        pageUrl: 'https://site.example/watch',
+        media: [
+          {
+            url: 'https://cdn.example.com/second.mp4',
+            kind: 'video',
+            title: 'First-party poster page',
+            poster: 'https://cdn.example.com/first-party.png',
+          },
+        ],
+      },
+      tabSender,
+    );
     items = await mediaStore.getTabMedia(5);
     const firstParty = items.find((item) => item.url.includes('second.mp4'));
     expect(firstParty?.thumbnail).toBe('https://cdn.example.com/first-party.png');

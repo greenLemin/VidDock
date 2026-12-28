@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { MediaItem } from '@viddock/shared';
-import { TabMediaStore } from '../src/background/media_store.ts';
+import { dedupeKey } from '@viddock/shared';
+import { TabMediaStore, tabScopedMediaId } from '../src/background/media_store.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
@@ -34,7 +35,8 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
 
     const items = await store.getTabMedia(1);
     expect(items.length).toBe(1);
-    expect(items[0]?.id).toBe('m1');
+    expect(items[0]?.id).toBe(tabScopedMediaId('media', 1, dedupeKey(item1.url)));
+    expect(items[0]?.id).not.toBe('m1');
 
     const badge = mockEnv.mockChrome.action.getBadge(1);
     expect(badge?.text).toBe('1');
@@ -127,11 +129,11 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
     await store.addMediaItem(itemA);
     await store.addMediaItem(itemB);
 
-    const found1 = await store.getItemById('item_tab_1');
+    const found1 = await store.getItemById(itemA.id);
     expect(found1).toBeDefined();
     expect(found1?.url).toBe('https://cdn.example.com/vid1.mp4');
 
-    const found2 = await store.getItemById('item_tab_2');
+    const found2 = await store.getItemById(itemB.id);
     expect(found2).toBeDefined();
     expect(found2?.url).toBe('https://cdn.example.com/dash.mpd');
 

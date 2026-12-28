@@ -407,6 +407,7 @@ describe('Multiframe Deduplication & TabMediaStore', () => {
         tab: {
           id: 200,
           title: 'Conference Keynote 2026',
+          url: 'https://conference.example.edu/keynote',
         },
       } as chrome.runtime.MessageSender;
 
@@ -551,7 +552,7 @@ describe('Multiframe Deduplication & TabMediaStore', () => {
 
       await store.addMediaItem(item);
 
-      const found = await store.getItemById('target-item-uuid');
+      const found = await store.getItemById(item.id);
       expect(found).toBeDefined();
       expect(found?.title).toBe('Found Video');
 

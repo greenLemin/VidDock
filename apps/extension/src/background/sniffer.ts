@@ -15,9 +15,12 @@ import {
   describeHls,
   deriveHlsFromSmooth,
   isAudioUrlOrMime,
+  isHttpUrl,
+  isPrivateOrLocalHostname,
   kindFromMime,
   parseHls,
   parsePlayerOptions,
+  parseUrl,
   sanitizeFilename,
   sanitizeThumbnailUrl,
 } from '@viddock/shared';
@@ -157,6 +160,24 @@ async function fetchWithTimeout(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** True when a URL targets a literal loopback, link-local, or private-network host. */
+function isPrivateUrl(rawUrl: string): boolean {
+  const parsed = parseUrl(rawUrl);
+  if (!parsed) return false;
+  return isPrivateOrLocalHostname(parsed.hostname);
+}
+
+/**
+ * Validates a page-reported media, stream, or caption URL:
+ * - Must be http(s).
+ * - Public tabs may never introduce private/loopback targets.
+ */
+function isAllowedReportedUrl(rawUrl: string, tabIsPrivate: boolean): boolean {
+  if (!isHttpUrl(rawUrl)) return false;
+  if (!tabIsPrivate && isPrivateUrl(rawUrl)) return false;
+  return true;
 }
 
 export class MediaSniffer {
@@ -313,10 +334,33 @@ export class MediaSniffer {
     if (report.type === 'domMedia') {
       await this.handleDomReport(tabId, report, sender);
     } else if (report.type === 'mediasiteOptions') {
-      await this.handleMediasiteReport(tabId, report, sender?.frameId);
+      await this.handleMediasiteReport(tabId, report, sender);
     } else if (report.type === 'MEDIA_DETECTED') {
       await this.handleMediaDetectedReport(tabId, report, sender);
     }
+  }
+
+  /**
+   * Derives the authoritative tab pageUrl from `sender.tab.url` (or `chrome.tabs.get(tabId)`
+   * when absent). Rejects reports whose resolved pageUrl is missing or not http(s).
+   */
+  private async resolveAuthoritativePageUrl(
+    tabId: number,
+    sender?: chrome.runtime.MessageSender,
+  ): Promise<string | undefined> {
+    let candidate = sender?.tab?.url;
+    if (!candidate) {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
+          const tab = await chrome.tabs.get(tabId);
+          candidate = tab?.url;
+        }
+      } catch {
+        candidate = undefined;
+      }
+    }
+    if (!candidate || !isHttpUrl(candidate)) return undefined;
+    return candidate;
   }
 
   private async processMediaUrl(
@@ -509,11 +553,11 @@ export class MediaSniffer {
         return;
       }
       const json = await readManifestJson(response);
-      let pageUrl = optionsUrl;
+      let sender: chrome.runtime.MessageSender = { frameId };
       try {
         if (typeof chrome !== 'undefined' && chrome.tabs) {
           const tab = await chrome.tabs.get(tabId);
-          if (tab?.url) pageUrl = tab.url;
+          if (tab) sender = { frameId, tab };
         }
       } catch {}
 
@@ -521,10 +565,10 @@ export class MediaSniffer {
         tabId,
         {
           type: 'mediasiteOptions',
-          pageUrl,
+          pageUrl: sender.tab?.url || optionsUrl,
           payload: json,
         },
-        frameId,
+        sender,
       );
     } catch {
     } finally {
@@ -538,6 +582,10 @@ export class MediaSniffer {
     sender?: chrome.runtime.MessageSender,
   ): Promise<void> {
     if (tabId <= 0) return;
+    const pageUrl = await this.resolveAuthoritativePageUrl(tabId, sender);
+    if (!pageUrl) return;
+    const tabIsPrivate = isPrivateUrl(pageUrl);
+
     const rawMedia = report.media as unknown;
     const mediaItems: DetectedMediaItem[] = Array.isArray(rawMedia)
       ? rawMedia
@@ -547,6 +595,7 @@ export class MediaSniffer {
 
     for (const media of mediaItems) {
       if (!media || !media.url) continue;
+      if (!isAllowedReportedUrl(media.url, tabIsPrivate)) continue;
       // A content-script report came from a real <video>/<audio> element: numbered filenames are
       // legitimate titles, not playlist fragments.
       if (
@@ -583,24 +632,26 @@ export class MediaSniffer {
         media.unsupportedReason ||
         (media.drmDetected ? 'DRM-protected stream (EME / Widevine / PlayReady)' : undefined);
       const audioOnly = kind === 'direct' && isAudioUrlOrMime(undefined, media.url);
+      const source = media.source === 'network_sniff' ? 'network' : media.source === 'mediasite' ? 'mediasite' : 'dom';
+      const idPrefix = source === 'dom' ? 'dom' : source === 'mediasite' ? 'ms' : 'media';
 
       const item: MediaItem = {
-        id: isSafeMediaId(media.id) ? media.id : deriveMediaId('dom', dedupeKey(media.url)),
+        id: tabScopedMediaId(idPrefix, tabId, dedupeKey(media.url)),
         tabId,
         kind,
         url: media.url,
         title: sanitizeFilename(pageTitle),
-        pageUrl: report.pageUrl || sender?.tab?.url || media.url,
+        pageUrl,
         durationSec: media.duration,
         // SEC-D1: first-party https-only thumbs; never an extension-origin GET to a page-chosen host.
         thumbnail: sanitizeThumbnailUrl(media.posterUrl, {
-          pageUrl: report.pageUrl || sender?.tab?.url,
+          pageUrl,
           mediaUrl: media.url,
         }),
         qualities: [qualityItem],
         audioTracks: [],
         subtitles: [],
-        source: media.source === 'network_sniff' ? 'network' : media.source === 'mediasite' ? 'mediasite' : 'dom',
+        source,
         hasVideo: !audioOnly,
         hasAudio: true,
         unsupportedReason,
@@ -618,8 +669,11 @@ export class MediaSniffer {
     sender?: chrome.runtime.MessageSender,
   ): Promise<void> {
     if (tabId <= 0) return;
+    const pageUrl = await this.resolveAuthoritativePageUrl(tabId, sender);
+    if (!pageUrl) return;
+    const tabIsPrivate = isPrivateUrl(pageUrl);
+
     let pageTitle = report.ogTitle || report.pageTitle;
-    let pageUrl = report.pageUrl || sender?.tab?.url || '';
     const isGenericTitle = !pageTitle || pageTitle === 'Web Video' || pageTitle === 'Player' || pageTitle === 'player';
 
     if ((sender?.frameId && sender.frameId !== 0) || isGenericTitle) {
@@ -630,7 +684,6 @@ export class MediaSniffer {
           if (typeof chrome !== 'undefined' && chrome.tabs) {
             const tab = await chrome.tabs.get(tabId);
             if (tab?.title) pageTitle = tab.title;
-            if (!pageUrl && tab?.url) pageUrl = tab.url;
           }
         } catch {}
       }
@@ -638,6 +691,9 @@ export class MediaSniffer {
     pageTitle = pageTitle || 'Web Video';
 
     for (const media of report.media) {
+      if (!media || !media.url) continue;
+      const isBlobUrl = /^blob:/i.test(media.url);
+      if (!isBlobUrl && !isAllowedReportedUrl(media.url, tabIsPrivate)) continue;
       // Reports originate from explicit <video>/<audio> elements: numbered filenames are legitimate.
       if (
         CHUNK_OR_IGNORABLE.test(media.url) ||
@@ -668,7 +724,7 @@ export class MediaSniffer {
         media.unsupportedReason ||
         (media.drmDetected
           ? 'DRM-protected stream (EME / Widevine / PlayReady)'
-          : media.blob
+          : media.blob || isBlobUrl
             ? 'In-memory blob stream (intercepted manifests preferred)'
             : undefined);
 
@@ -682,7 +738,7 @@ export class MediaSniffer {
         durationSec: media.duration,
         // SEC-D1: first-party https-only thumbs; never an extension-origin GET to a page-chosen host.
         thumbnail: sanitizeThumbnailUrl(media.poster, {
-          pageUrl: report.pageUrl || pageUrl,
+          pageUrl,
           mediaUrl: media.url,
         }),
         qualities,
@@ -700,18 +756,28 @@ export class MediaSniffer {
     }
   }
 
-  private async handleMediasiteReport(tabId: number, report: MediasiteReport, frameId?: number): Promise<void> {
+  private async handleMediasiteReport(
+    tabId: number,
+    report: MediasiteReport,
+    sender?: chrome.runtime.MessageSender,
+  ): Promise<void> {
     if (tabId <= 0) return;
-    const pres = parsePlayerOptions(report.payload, report.pageUrl);
+    const pageUrl = await this.resolveAuthoritativePageUrl(tabId, sender);
+    if (!pageUrl) return;
+    const tabIsPrivate = isPrivateUrl(pageUrl);
+
+    const pres = parsePlayerOptions(report.payload, pageUrl);
     if (!pres || pres.streams.length === 0) return;
 
     const groupId = isSafeMediaId(pres.presentationId)
       ? pres.presentationId
-      : deriveMediaId('pres', pres.presentationId || report.pageUrl || pres.title || 'presentation');
+      : deriveMediaId('pres', pres.presentationId || pageUrl || pres.title || 'presentation');
     let defaultLayout: MediaItem['layout'] = 'side-by-side';
     try {
       defaultLayout = (await taskCoordinator.getSettings()).dualStreamLayout || 'side-by-side';
     } catch {}
+
+    const validCaptions = pres.captions.filter((c) => isAllowedReportedUrl(c.url, tabIsPrivate));
 
     for (const s of pres.streams) {
       if (s.slidesOnly || s.urls.length === 0) continue;
@@ -720,6 +786,7 @@ export class MediaSniffer {
 
       const usesDerivedHls = Boolean(primaryUrl.derivedHls);
       const streamUrl = primaryUrl.derivedHls || primaryUrl.url;
+      if (!isAllowedReportedUrl(streamUrl, tabIsPrivate)) continue;
       const streamKind = primaryUrl.kind === 'smooth' ? 'hls' : primaryUrl.kind;
       const isAudio = s.streamType === 2 || isAudioUrlOrMime(primaryUrl.mimeType, streamUrl);
 
@@ -731,19 +798,17 @@ export class MediaSniffer {
         unsupportedReason = 'Derived HLS URL could not be verified (Smooth Streaming)';
       }
 
-      // Tab-scoped so the same Mediasite presentation open in two tabs cannot collide.
-      const rawItemId = `ms_${tabId}_${groupId}_${s.index}`;
       const item: MediaItem = {
-        id: isSafeMediaId(rawItemId) ? rawItemId : deriveMediaId('ms', rawItemId),
+        id: tabScopedMediaId('ms', tabId, dedupeKey(streamUrl)),
         tabId,
         kind: streamKind as MediaKind,
         url: streamUrl,
         title: `${sanitizeFilename(pres.title)} - ${s.label}`,
-        pageUrl: report.pageUrl,
+        pageUrl,
         durationSec: pres.durationSec,
         qualities: [{ id: 'best', label: 'Best Quality', ref: streamUrl }],
         audioTracks: [],
-        subtitles: pres.captions.map((c, i) => ({
+        subtitles: validCaptions.map((c, i) => ({
           id: `c_${i}`,
           label: c.label,
           language: c.language,
@@ -759,7 +824,7 @@ export class MediaSniffer {
         unsupportedReason,
         detectedAt: Date.now(),
       };
-      if (frameId !== undefined) (item as StoredMediaItem).frameId = frameId;
+      if (sender?.frameId !== undefined) (item as StoredMediaItem).frameId = sender.frameId;
 
       await mediaStore.addMediaItem(item);
     }
