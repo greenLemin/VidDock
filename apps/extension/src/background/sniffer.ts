@@ -753,6 +753,7 @@ export class MediaSniffer {
         source: 'mediasite',
         groupId,
         trackLabel: s.label,
+        streamRole: s.role,
         layout: defaultLayout,
         hasVideo: !isAudio,
         hasAudio: true,

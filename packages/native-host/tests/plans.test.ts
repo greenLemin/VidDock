@@ -582,4 +582,44 @@ video_1080p.m3u8`;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('propagates optional role from NativeTrack onto planned StreamPlan', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-plan-role-'));
+    const hlsMedia = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+seg0.ts
+#EXT-X-ENDLIST`;
+    const mockClient = {
+      getText: async (url: string) => ({ text: hlsMedia, finalUrl: url }),
+    } as unknown as HttpClient;
+    const ctx: PlanContext = {
+      client: mockClient,
+      workDir: tmpDir,
+      signal: new AbortController().signal,
+      trackIndex: 0,
+    };
+
+    try {
+      const hlsPlan = await planTrack(
+        { type: 'hls', url: 'https://example.com/slides.m3u8', label: 'Slides (stream 1, type 1)', role: 'slides' },
+        ctx,
+      );
+      expect(hlsPlan.streams[0]?.role).toBe('slides');
+
+      const directPlan = await planTrack(
+        {
+          type: 'direct',
+          url: 'https://example.com/cam.mp4',
+          label: 'Primary video (stream 1, type 0)',
+          role: 'camera',
+        },
+        ctx,
+      );
+      expect(directPlan.streams[0]?.role).toBe('camera');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

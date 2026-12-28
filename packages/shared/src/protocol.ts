@@ -8,6 +8,7 @@ import type {
   NativeSubtitle,
   NativeTrack,
   RequestHeaders,
+  StreamRole,
   TaskInfo,
 } from './types.ts';
 import { isHttpUrl, isSafeHeaderValue } from './url.ts';
@@ -139,10 +140,21 @@ function bool(v: unknown, name: string): boolean | undefined {
   return v;
 }
 
+const VALID_STREAM_ROLES = new Set<StreamRole>(['camera', 'slides', 'audio', 'unknown']);
+
+function streamRole(v: unknown, name: string): StreamRole | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string' || !VALID_STREAM_ROLES.has(v as StreamRole)) {
+    fail(`${name} unsupported`);
+  }
+  return v as StreamRole;
+}
+
 function validateTrack(t: unknown, i: number): NativeTrack {
   if (!t || typeof t !== 'object') fail(`tracks[${i}] invalid`);
   const o = t as Record<string, unknown>;
   const label = o.label === undefined ? undefined : str(o.label, 'label', 200);
+  const role = streamRole(o.role, `tracks[${i}].role`);
   switch (o.type) {
     case 'hls':
       return {
@@ -151,6 +163,7 @@ function validateTrack(t: unknown, i: number): NativeTrack {
         variantUrl: o.variantUrl === undefined ? undefined : url(o.variantUrl, 'track.variantUrl'),
         audioUrl: o.audioUrl === undefined ? undefined : url(o.audioUrl, 'track.audioUrl'),
         label,
+        role,
         audioOnly: bool(o.audioOnly, 'track.audioOnly'),
       };
     case 'dash':
@@ -160,10 +173,17 @@ function validateTrack(t: unknown, i: number): NativeTrack {
         videoRepId: o.videoRepId === undefined ? undefined : str(o.videoRepId, 'videoRepId', 200),
         audioRepId: o.audioRepId === undefined ? undefined : str(o.audioRepId, 'audioRepId', 200),
         label,
+        role,
         audioOnly: bool(o.audioOnly, 'track.audioOnly'),
       };
     case 'direct':
-      return { type: 'direct', url: url(o.url, 'track.url'), label, audioOnly: bool(o.audioOnly, 'track.audioOnly') };
+      return {
+        type: 'direct',
+        url: url(o.url, 'track.url'),
+        label,
+        role,
+        audioOnly: bool(o.audioOnly, 'track.audioOnly'),
+      };
     default:
       return fail(`tracks[${i}].type unsupported`);
   }
