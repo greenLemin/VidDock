@@ -26,15 +26,17 @@ Before installing VidDock, ensure your system meets the following requirements:
    brew install node
    ```
 4. **FFmpeg & ffprobe:**
-   Required for probing media streams and lossless remuxing:
+   Required for probing media streams and lossless remuxing. In accordance with VidDock's local-first, zero-network privacy guarantee, the installer never downloads third-party FFmpeg binaries automatically. Install FFmpeg manually via Homebrew:
    ```bash
    brew install ffmpeg
    ```
+   Alternatively, place verified `ffmpeg` and `ffprobe` binaries in `~/Library/Application Support/VidDock/bin`.
    Verify both binaries are available on your system path:
    ```bash
    ffmpeg -version
    ffprobe -version
    ```
+   If FFmpeg or ffprobe is missing during installation, the installer prints manual installation instructions and still completes native host registration (writing `null` for missing binaries in `host.json`).
 
 ---
 
@@ -85,11 +87,16 @@ cd VidDock-installer
 ./scripts/install-macos.sh
 ```
 
-If the installer does not automatically detect your Extension ID, specify it explicitly:
+When run without `--extension-id` in an interactive terminal, the installer parses Chromium `Preferences` and `Secure Preferences` as JSON to locate the genuine VidDock extension (`VidDock - Video Stream & Lecture Downloader` with the `nativeMessaging` permission), displays the detected Extension ID, browser name, and extension path, and asks for explicit `y/N` confirmation before writing `com.viddock.host.json`. If multiple matching IDs are found across browser profiles, the installer lists each candidate and requires you to choose one or pass `--extension-id`.
+
+For automated/non-interactive runs, or to specify your Extension ID explicitly:
 
 ```bash
 ./scripts/install-macos.sh --extension-id <YOUR_32_CHAR_EXTENSION_ID>
 ```
+
+> [!NOTE]
+> Non-interactive runs without `--extension-id` refuse to accept an unconfirmed auto-detected ID and exit with a non-zero status (unless `--dry-run` is active).
 
 To install the companion for all detected Chromium browsers (Chrome, Canary, Chromium, Brave, Edge):
 

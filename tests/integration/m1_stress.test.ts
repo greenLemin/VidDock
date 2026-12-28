@@ -673,6 +673,271 @@ describe('M1 Stress Tests: install-macos.sh boundary handling', () => {
       fs.rmSync(fakeHome, { recursive: true, force: true });
     }
   });
+
+  it('contains no curl, evermeet.cx, or automatic brew install execution in install-macos.sh', () => {
+    const source = fs.readFileSync(rawScriptPath, 'utf8');
+    expect(source).not.toContain('evermeet.cx');
+    expect(source).not.toMatch(/\bcurl\b/);
+    const executableLines = source
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#') && !line.startsWith('echo '));
+    for (const line of executableLines) {
+      expect(line).not.toMatch(/\bbrew\s+install\b/);
+    }
+  });
+
+  it('completes registration without network access when ffmpeg/ffprobe are missing and writes null in host.json', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-no-ffmpeg-'));
+    try {
+      const validId = 'pknljchblnkgfmfcfdfkddedjofmjbkj';
+      const chromeHostDir = path.join(fakeHome, 'Library/Application Support/Google/Chrome/NativeMessagingHosts');
+      fs.mkdirSync(chromeHostDir, { recursive: true });
+
+      const env = {
+        ...process.env,
+        HOME: fakeHome.replace(/\\/g, '/'),
+        VIDDOCK_MOCK_NO_FFMPEG: '1',
+      };
+
+      const dryRes = await execFileP(bashBin, [scriptPath, '--dry-run', '--extension-id', validId], { env });
+      expect(dryRes.stdout).toContain('FFmpeg status: missing');
+      expect(dryRes.stdout).toContain('brew install ffmpeg');
+      expect(dryRes.stdout).not.toContain('would auto-install');
+      expect(dryRes.stdout).not.toContain('static build');
+
+      const res = await execFileP(bashBin, [scriptPath, '--extension-id', validId], { env });
+      expect(res.stdout).toContain('brew install ffmpeg');
+      expect(res.stdout).toContain('~/Library/Application Support/VidDock/bin');
+
+      const hostJsonPath = path.join(fakeHome, 'Library/Application Support/VidDock/host/host.json');
+      expect(fs.existsSync(hostJsonPath)).toBe(true);
+      const hostConfig = JSON.parse(fs.readFileSync(hostJsonPath, 'utf8'));
+      expect(hostConfig.ffmpeg).toBeNull();
+      expect(hostConfig.ffprobe).toBeNull();
+
+      const manifestPath = path.join(chromeHostDir, 'com.viddock.host.json');
+      expect(fs.existsSync(manifestPath)).toBe(true);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('M1 Stress Tests: JSON extension ID verification across installers', () => {
+  const bashBin = (() => {
+    if (process.platform === 'win32') {
+      const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
+      if (fs.existsSync(gitBash)) return gitBash;
+      const gitBashX86 = 'C:\\Program Files (x86)\\Git\\bin\\bash.exe';
+      if (fs.existsSync(gitBashX86)) return gitBashX86;
+      const localGitBash = path.join(process.env.LOCALAPPDATA || '', 'Programs\\Git\\bin\\bash.exe');
+      if (fs.existsSync(localGitBash)) return localGitBash;
+    }
+    return 'bash';
+  })();
+  const macInstallerPath = path.resolve(import.meta.dirname, '../../scripts/install-macos.sh').replace(/\\/g, '/');
+  const nodeInstallerPath = path.resolve(import.meta.dirname, '../../scripts/install-host.mjs');
+  const GENUINE_NAME = 'VidDock - Video Stream & Lecture Downloader';
+
+  function writeProfilePreferences(
+    fakeHome: string,
+    profileName: string,
+    fileName: 'Preferences' | 'Secure Preferences',
+    settings: Record<string, unknown>,
+  ) {
+    const payload = JSON.stringify({ extensions: { settings } }, null, 2);
+    // Write to macOS path (used by install-macos.sh on all platforms and install-host.mjs on darwin)
+    const macDir = path.join(fakeHome, 'Library/Application Support/Google/Chrome', profileName);
+    fs.mkdirSync(macDir, { recursive: true });
+    fs.writeFileSync(path.join(macDir, fileName), payload, 'utf8');
+
+    // Write to Linux path (used by install-host.mjs on linux)
+    const linuxDir = path.join(fakeHome, '.config/google-chrome', profileName);
+    fs.mkdirSync(linuxDir, { recursive: true });
+    fs.writeFileSync(path.join(linuxDir, fileName), payload, 'utf8');
+
+    // Write to Windows path (used by install-host.mjs on win32)
+    const winDir = path.join(fakeHome, 'AppData/Local/Google/Chrome/User Data', profileName);
+    fs.mkdirSync(winDir, { recursive: true });
+    fs.writeFileSync(path.join(winDir, fileName), payload, 'utf8');
+  }
+
+  function makeFakeEnv(fakeHome: string) {
+    return {
+      ...process.env,
+      HOME: fakeHome.replace(/\\/g, '/'),
+      USERPROFILE: fakeHome,
+      LOCALAPPDATA: path.join(fakeHome, 'AppData/Local'),
+    };
+  }
+
+  it('rejects spoofed "VidDock" extension and entries missing nativeMessaging in both installers', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-spoof-'));
+    try {
+      const spoofedId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const missingPermId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      writeProfilePreferences(fakeHome, 'Default', 'Preferences', {
+        [spoofedId]: {
+          path: '/tmp/spoof-ext',
+          manifest: { name: 'VidDock', permissions: ['nativeMessaging'] },
+        },
+        [missingPermId]: {
+          path: '/tmp/no-perm-ext',
+          manifest: { name: GENUINE_NAME, permissions: ['storage'] },
+        },
+      });
+
+      const env = makeFakeEnv(fakeHome);
+
+      // install-macos.sh non-interactive fails and does not pick spoofed ID
+      try {
+        await execFileP(bashBin, [macInstallerPath], { env });
+        expect.unreachable('install-macos.sh should not accept spoofed extension');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout ?? '').not.toContain(spoofedId);
+        expect(e.stdout ?? '').not.toContain(missingPermId);
+        expect(e.stderr).toContain('--extension-id');
+      }
+
+      // install-host.mjs non-interactive fails and does not pick spoofed ID
+      try {
+        await execFileP(process.execPath, [nodeInstallerPath], { env });
+        expect.unreachable('install-host.mjs should not accept spoofed extension');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout ?? '').not.toContain(spoofedId);
+        expect(e.stdout ?? '').not.toContain(missingPermId);
+        expect(e.stderr).toContain('--extension-id');
+      }
+
+      // Neither installer selects spoofed ID even in --dry-run
+      const macDry = await execFileP(bashBin, [macInstallerPath, '--dry-run'], { env });
+      expect(macDry.stdout).not.toContain(spoofedId);
+      expect(macDry.stdout).not.toContain(missingPermId);
+
+      const nodeDry = await execFileP(process.execPath, [nodeInstallerPath, '--dry-run'], { env });
+      expect(nodeDry.stdout).not.toContain(spoofedId);
+      expect(nodeDry.stdout).not.toContain(missingPermId);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('detects genuine VidDock extension from Preferences and Secure Preferences and requires confirmation in non-interactive mode', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-genuine-'));
+    try {
+      const genuineId = 'cccccccccccccccccccccccccccccccc';
+      // Duplicate the same ID in both Preferences and Secure Preferences to verify deduplication
+      const genuineSettings = {
+        [genuineId]: {
+          path: '/Users/tester/VidDock-chrome',
+          manifest: { name: GENUINE_NAME, permissions: ['storage', 'nativeMessaging'] },
+        },
+      };
+      writeProfilePreferences(fakeHome, 'Default', 'Preferences', genuineSettings);
+      writeProfilePreferences(fakeHome, 'Default', 'Secure Preferences', genuineSettings);
+
+      const env = makeFakeEnv(fakeHome);
+
+      // install-macos.sh detects exact ID, refuses silent non-interactive registration, writes zero manifests
+      try {
+        await execFileP(bashBin, [macInstallerPath], { env });
+        expect.unreachable('install-macos.sh should require confirmation in non-interactive mode');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout).toContain(genuineId);
+        expect(e.stdout).toContain('Google Chrome');
+        expect(e.stdout).toContain('/Users/tester/VidDock-chrome');
+        expect(e.stderr).toContain(`--extension-id ${genuineId}`);
+      }
+      expect(
+        fs.existsSync(
+          path.join(fakeHome, 'Library/Application Support/Google/Chrome/NativeMessagingHosts/com.viddock.host.json'),
+        ),
+      ).toBe(false);
+
+      // install-host.mjs detects exact ID, refuses silent non-interactive registration, writes zero manifests
+      try {
+        await execFileP(process.execPath, [nodeInstallerPath], { env });
+        expect.unreachable('install-host.mjs should require confirmation in non-interactive mode');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout).toContain(genuineId);
+        expect(e.stdout).toContain('Google Chrome');
+        expect(e.stdout).toContain('/Users/tester/VidDock-chrome');
+        expect(e.stderr).toContain(`--extension-id ${genuineId}`);
+      }
+      expect(
+        fs.existsSync(path.join(fakeHome, '.config/google-chrome/NativeMessagingHosts/com.viddock.host.json')),
+      ).toBe(false);
+
+      // --dry-run reports detected ID and confirmation requirement without writing files
+      const macDry = await execFileP(bashBin, [macInstallerPath, '--dry-run'], { env });
+      expect(macDry.stdout).toContain(genuineId);
+      expect(macDry.stdout).toContain('[DRY-RUN]');
+
+      const nodeDry = await execFileP(process.execPath, [nodeInstallerPath, '--dry-run'], { env });
+      expect(nodeDry.stdout).toContain(genuineId);
+      expect(nodeDry.stdout).toContain('[DRY-RUN]');
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses silent selection when multiple distinct matching VidDock IDs exist across profiles', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-multi-'));
+    try {
+      const firstId = 'dddddddddddddddddddddddddddddddd';
+      const secondId = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+      writeProfilePreferences(fakeHome, 'Default', 'Preferences', {
+        [firstId]: {
+          path: '/Users/tester/VidDock-profile-default',
+          manifest: { name: GENUINE_NAME, permissions: ['nativeMessaging'] },
+        },
+      });
+      writeProfilePreferences(fakeHome, 'Profile 1', 'Secure Preferences', {
+        [secondId]: {
+          path: '/Users/tester/VidDock-profile-1',
+          manifest: { name: GENUINE_NAME, permissions: ['nativeMessaging'] },
+        },
+      });
+
+      const env = makeFakeEnv(fakeHome);
+
+      // install-macos.sh lists both IDs and refuses silent selection
+      try {
+        await execFileP(bashBin, [macInstallerPath], { env });
+        expect.unreachable('install-macos.sh should refuse silent selection for multiple IDs');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout).toContain(firstId);
+        expect(e.stdout).toContain(secondId);
+        expect(e.stderr).toContain('--extension-id');
+      }
+
+      // install-host.mjs lists both IDs and refuses silent selection
+      try {
+        await execFileP(process.execPath, [nodeInstallerPath], { env });
+        expect.unreachable('install-host.mjs should refuse silent selection for multiple IDs');
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string };
+        expect(e.code).toBe(1);
+        expect(e.stdout).toContain(firstId);
+        expect(e.stdout).toContain(secondId);
+        expect(e.stderr).toContain('--extension-id');
+      }
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('M1 Stress Tests: Multi-stream edge cases in single input', () => {
