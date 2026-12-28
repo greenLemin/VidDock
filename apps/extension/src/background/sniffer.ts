@@ -14,6 +14,7 @@ import {
   describeDash,
   describeHls,
   deriveHlsFromSmooth,
+  IS_REPLAYABLE_MEDIASITE_OPTIONS,
   isAudioUrlOrMime,
   kindFromMime,
   parseHls,
@@ -105,8 +106,6 @@ export const IS_SMOOTH = /\.ism\/manifest/i;
 export const IS_DIRECT = /\.(mp4|m4v|webm|mov|mkv|mp3|m4a|aac)(\?|#|$)/i;
 export const IS_MEDIASITE_OPTIONS =
   /(PlayerService\.svc\/json\/GetPlayerOptions|\/api\/v1\/player\/options|playeroptions)/i;
-const IS_REPLAYABLE_MEDIASITE_OPTIONS =
-  /(?:\/PlayerService\.svc\/json\/GetPlayerOptions|\/api\/v1\/player\/options)(?:[/?#]|$)/i;
 
 const IS_SEGMENT_EXTENSION = /\.(?:m4s|m4i|m4f|cmfv|cmfa|ts)(\?|#|$)/i;
 const IS_INIT_FILE = /\/(?:init|initialization)[^/]*\.(?:mp4|m4s|m4v|cmfv|cmfa)(\?|#|$)/i;

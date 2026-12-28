@@ -1,5 +1,14 @@
 import type { MediasiteReport } from '@viddock/shared';
 import { isMediasiteUrl } from '@viddock/shared';
+import {
+  getSafeOrigin,
+  hasPresentationObject,
+  isWithinPayloadByteLimit,
+  MAX_MEDIASITE_OPTIONS_BYTES,
+  MEDIASITE_OPTIONS_BRIDGE_TYPE,
+  MEDIASITE_OPTIONS_CLEAR_TYPE,
+  MEDIASITE_OPTIONS_REPLAY_TYPE,
+} from './mediasite_bridge.ts';
 
 export function extractBalancedJson(text: string, startIndex: number): string | null {
   if (!text || startIndex < 0 || startIndex >= text.length || text[startIndex] !== '{') {
@@ -52,9 +61,11 @@ export class MediasiteDetector {
   private rescanAttempts = 0;
   private routeListenersAttached = false;
   private observing = false;
+  private lastCapturedOptions: { pageUrl: string; payload: unknown } | null = null;
 
   private boundRouteListener = () => this.handleRouteChange();
   private boundLoadListener = () => this.scan();
+  private boundMessageListener = (event: MessageEvent) => this.handleWindowMessage(event);
 
   constructor(
     private readonly onReport?: (report: MediasiteReport) => void,
@@ -85,6 +96,7 @@ export class MediasiteDetector {
     this.win.addEventListener('popstate', this.boundRouteListener);
     this.win.addEventListener('hashchange', this.boundRouteListener);
     this.win.addEventListener('load', this.boundLoadListener, { once: true });
+    this.win.addEventListener('message', this.boundMessageListener);
     this.routeListenersAttached = true;
   }
 
@@ -94,8 +106,49 @@ export class MediasiteDetector {
       this.win.removeEventListener('popstate', this.boundRouteListener);
       this.win.removeEventListener('hashchange', this.boundRouteListener);
       this.win.removeEventListener('load', this.boundLoadListener);
+      this.win.removeEventListener('message', this.boundMessageListener);
     }
     this.routeListenersAttached = false;
+  }
+
+  private postBridgeSignal(type: typeof MEDIASITE_OPTIONS_REPLAY_TYPE | typeof MEDIASITE_OPTIONS_CLEAR_TYPE): void {
+    try {
+      const origin = getSafeOrigin(this.win);
+      if (!origin || typeof this.win?.postMessage !== 'function') return;
+      this.win.postMessage({ type }, origin);
+    } catch {}
+  }
+
+  private handleWindowMessage(event: MessageEvent): void {
+    try {
+      if (event.source !== this.win) return;
+      const expectedOrigin = getSafeOrigin(this.win);
+      if (!expectedOrigin || event.origin !== expectedOrigin) return;
+
+      const data = event.data as { type?: unknown; pageUrl?: unknown; payload?: unknown } | null;
+      if (!data || typeof data !== 'object' || data.type !== MEDIASITE_OPTIONS_BRIDGE_TYPE) return;
+
+      const currentHref = this.win?.location?.href || '';
+      if (typeof data.pageUrl === 'string' && data.pageUrl && currentHref && data.pageUrl !== currentHref) {
+        return;
+      }
+
+      if (!hasPresentationObject(data.payload)) return;
+      if (!isWithinPayloadByteLimit(data.payload, MAX_MEDIASITE_OPTIONS_BYTES)) return;
+
+      if (currentHref && currentHref !== this.lastUrl) {
+        this.lastUrl = currentHref;
+        this.reported = false;
+        this.lastProvisionalKey = '';
+        this.lastCapturedOptions = null;
+        this.rescanAttempts = 0;
+      }
+
+      this.lastCapturedOptions = { pageUrl: currentHref, payload: data.payload };
+      if (!this.reported) {
+        this.dispatchReport(data.payload);
+      }
+    } catch {}
   }
 
   /** Re-create the MutationObserver and bounded rescan interval (idempotent). */
@@ -151,6 +204,16 @@ export class MediasiteDetector {
     if (this.active) return;
     this.active = true;
     this.attachRouteListeners();
+
+    const currentHref = this.win?.location?.href || '';
+    if (this.lastCapturedOptions && this.lastCapturedOptions.pageUrl === currentHref) {
+      this.dispatchReport(this.lastCapturedOptions.payload);
+      return;
+    }
+
+    // Ask the MAIN-world hook to re-emit any GetPlayerOptions response captured before document_idle
+    // or prior to a popup Refresh.
+    this.postBridgeSignal(MEDIASITE_OPTIONS_REPLAY_TYPE);
 
     if (this.doc?.readyState === 'loading') {
       this.doc.addEventListener?.('DOMContentLoaded', () => this.scheduleScan(), { once: true });
@@ -324,7 +387,9 @@ export class MediasiteDetector {
     this.lastUrl = href;
     this.reported = false;
     this.lastProvisionalKey = '';
+    this.lastCapturedOptions = null;
     this.rescanAttempts = 0;
+    this.postBridgeSignal(MEDIASITE_OPTIONS_CLEAR_TYPE);
     if (this.active) {
       this.startObservation();
       this.scheduleScan();

@@ -466,9 +466,13 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       expect(manifest.host_permissions).toContain('<all_urls>');
 
       // Content scripts
-      expect(manifest.content_scripts.length).toBe(2);
+      expect(manifest.content_scripts.length).toBe(3);
       expect(manifest.content_scripts[0]?.js).toContain('content_video.js');
       expect(manifest.content_scripts[1]?.js).toContain('content_mediasite.js');
+      expect(manifest.content_scripts[2]?.js).toContain('content_mediasite_main.js');
+      expect(manifest.content_scripts[2]?.world).toBe('MAIN');
+      expect(manifest.content_scripts[2]?.run_at).toBe('document_start');
+      expect(manifest.content_scripts[2]?.all_frames).toBe(true);
     });
 
     it('verifies that all files referenced in manifest.json actually exist in dist', () => {

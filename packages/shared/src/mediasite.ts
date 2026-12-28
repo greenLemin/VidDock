@@ -42,6 +42,10 @@ export function mediasitePresentationId(url: string): string | undefined {
 
 export const AUDIO_EXT = /\.(m4a|aac|mp3|ogg|oga|wav|flac|opus|weba)(\?|$)/i;
 
+/** URL pattern for Mediasite PlayerOptions endpoints (WCF and REST v1). */
+export const IS_REPLAYABLE_MEDIASITE_OPTIONS =
+  /(?:\/PlayerService\.svc\/json\/GetPlayerOptions|\/api\/v1\/player\/options)(?:[/?#]|$)/i;
+
 export function isAudioUrlOrMime(mime?: string, url?: string): boolean {
   if (mime && mime.toLowerCase().startsWith('audio/')) return true;
   if (url && AUDIO_EXT.test(url)) return true;

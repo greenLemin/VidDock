@@ -92,6 +92,12 @@ function getBuildConfigs() {
       outfile: path.join(extDist, 'content_mediasite.js'),
       format: 'iife',
     },
+    {
+      ...common,
+      entryPoints: [path.join(extSrc, 'src', 'content', 'mediasite_main_hook.ts')],
+      outfile: path.join(extDist, 'content_mediasite_main.js'),
+      format: 'iife',
+    },
     // Popup (JS & CSS)
     {
       ...common,
