@@ -154,12 +154,9 @@ jobs:
       - name: Install FFmpeg
         shell: pwsh
         run: |
-          choco install ffmpeg --no-progress -y
+          choco install ffmpeg -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $chocoBin = Join-Path ($env:ChocolateyInstall ?? "C:\ProgramData\chocolatey") "bin"
-          if (Test-Path $chocoBin) {
-            Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
-          }
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify FFmpeg
         run: |
