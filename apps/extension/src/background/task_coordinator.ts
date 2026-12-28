@@ -2091,10 +2091,17 @@ export class TaskCoordinator {
       this.updateNativeKeepalive();
       let changed = false;
       for (const task of this.tasks.values()) {
-        if (task.engine !== 'native' || isTerminal(task.state)) continue;
+        if (task.engine !== 'native' || isTerminal(task.state) || this.cancelledByUser.has(task.id)) continue;
         // Abort any in-flight start that was provisioning while the host went away.
         this.bumpTaskGeneration(task.id);
-        if (!isActive(task.state)) continue;
+        if (!isActive(task.state) && task.state !== 'queued') continue;
+        if (
+          task.state === 'queued' &&
+          task.interrupted === true &&
+          (!task.progress || (task.progress.bytesPerSec === 0 && task.progress.etaMs === undefined))
+        ) {
+          continue;
+        }
         task.state = 'queued';
         task.interrupted = true;
         if (task.progress) {

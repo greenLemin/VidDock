@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DomMediaReport, MediaDetectedReport, MediaItem, NativeDownloadRequest } from '@viddock/shared';
+import type {
+  DomMediaReport,
+  DownloadTask,
+  MediaDetectedReport,
+  MediaItem,
+  NativeDownloadRequest,
+} from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
-import { lifecycle } from '../src/background/lifecycle.ts';
+import { WATCHDOG_ALARM, lifecycle } from '../src/background/lifecycle.ts';
 import { mediaStore } from '../src/background/media_store.ts';
 import { NativeClient, nativeClient } from '../src/background/native_client.ts';
 import { MediaSniffer } from '../src/background/sniffer.ts';
-import { TaskCoordinator, taskCoordinator } from '../src/background/task_coordinator.ts';
+import { TaskCoordinator, isWatchdogRelevantTask, taskCoordinator } from '../src/background/task_coordinator.ts';
 import { createMockPort, setupChromeMock } from './mocks/chrome.ts';
 
 describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
@@ -522,6 +528,174 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
       expect(coordinator.getTask(directNativeId)?.engine).toBe('native');
 
       client.disconnect();
+    });
+
+    it('marks queued native tasks interrupted on host disconnect and keeps WATCHDOG_ALARM armed', async () => {
+      const now = Date.now() - 5000;
+      const queuedTask: DownloadTask = {
+        id: 'task_queued_disconnect',
+        engine: 'native',
+        kind: 'hls',
+        title: 'Queued Lecture',
+        sourceUrl: 'https://cdn.example.com/queued.m3u8',
+        pageUrl: 'https://university.edu/lecture',
+        state: 'queued',
+        progress: {
+          bytesDownloaded: 0,
+          bytesPerSec: 1024,
+          etaMs: 12_000,
+          segmentsDone: 0,
+          segmentsTotal: 10,
+          percent: 0,
+          elapsedMs: 0,
+        },
+        createdAt: now,
+        updatedAt: now,
+      };
+      await chrome.storage.local.set({ tasks: { [queuedTask.id]: queuedTask } });
+
+      const client = new NativeClient();
+      const coordinator = new TaskCoordinator(client);
+      await coordinator.init();
+
+      const uiPort = createMockPort('viddock-ui');
+      coordinator.registerUiPort(uiPort as unknown as chrome.runtime.Port);
+
+      vi.spyOn(taskCoordinator, 'getTasks').mockImplementation(() => coordinator.getTasks());
+      const alarmCreateSpy = vi.spyOn(chrome.alarms, 'create');
+      const alarmClearSpy = vi.spyOn(chrome.alarms, 'clear');
+      coordinator.onWorkStateChange(() => {
+        void lifecycle.updateWatchdogAlarm();
+      });
+
+      const beforeTask = coordinator.getTask(queuedTask.id)!;
+      expect(beforeTask.state).toBe('queued');
+      expect(beforeTask.interrupted).toBeUndefined();
+      expect(isWatchdogRelevantTask(beforeTask)).toBe(false);
+
+      // Simulate native companion disconnect before the queued task starts.
+      client.disconnect();
+      await coordinator.flushPersistence();
+
+      const afterTask = coordinator.getTask(queuedTask.id)!;
+      expect(afterTask.state).toBe('queued');
+      expect(afterTask.interrupted).toBe(true);
+      expect(afterTask.progress.bytesPerSec).toBe(0);
+      expect(afterTask.progress.etaMs).toBeUndefined();
+      expect(afterTask.updatedAt).toBeGreaterThanOrEqual(now);
+      expect(isWatchdogRelevantTask(afterTask)).toBe(true);
+      expect(alarmCreateSpy).toHaveBeenCalledWith(WATCHDOG_ALARM, { periodInMinutes: 1 });
+      expect(alarmClearSpy).not.toHaveBeenCalled();
+
+      const sent = uiPort.messagesSent as unknown as { type: string; task?: DownloadTask }[];
+      expect(sent.some((m) => m.type === 'task.update' && m.task?.id === queuedTask.id && m.task.interrupted)).toBe(
+        true,
+      );
+
+      const persisted = (await chrome.storage.local.get('tasks')).tasks as Record<string, DownloadTask>;
+      expect(persisted[queuedTask.id]?.interrupted).toBe(true);
+    });
+
+    it('restores interrupted queued native tasks after service worker restart and reconnects on watchdog alarm', async () => {
+      const queuedTask: DownloadTask = {
+        id: 'task_queued_sw_restart',
+        engine: 'native',
+        kind: 'hls',
+        title: 'Restart Recovery Lecture',
+        sourceUrl: 'https://cdn.example.com/restart.m3u8',
+        pageUrl: 'https://university.edu/restart',
+        state: 'queued',
+        progress: {
+          bytesDownloaded: 0,
+          bytesPerSec: 0,
+          segmentsDone: 0,
+          segmentsTotal: 0,
+          percent: 0,
+          elapsedMs: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      await chrome.storage.local.set({ tasks: { [queuedTask.id]: queuedTask } });
+
+      // First SW lifetime: host disconnects while task is queued, persisting interrupted = true.
+      const firstClient = new NativeClient();
+      const firstCoordinator = new TaskCoordinator(firstClient);
+      await firstCoordinator.init();
+      firstClient.disconnect();
+      await firstCoordinator.flushPersistence();
+
+      // Second SW lifetime: hydrate a fresh coordinator from chrome.storage.local.
+      const restartedClient = new NativeClient();
+      const restartedCoordinator = new TaskCoordinator(restartedClient);
+      await restartedCoordinator.init();
+
+      const restored = restartedCoordinator.getTask(queuedTask.id)!;
+      expect(restored.state).toBe('queued');
+      expect(restored.interrupted).toBe(true);
+      expect(isWatchdogRelevantTask(restored)).toBe(true);
+
+      vi.spyOn(taskCoordinator, 'init').mockImplementation(() => restartedCoordinator.init());
+      vi.spyOn(taskCoordinator, 'getTasks').mockImplementation(() => restartedCoordinator.getTasks());
+      vi.spyOn(nativeClient, 'getStatus').mockReturnValue({ connected: false });
+      const reconnectSpy = vi.spyOn(nativeClient, 'reconnectNow').mockImplementation(() => {});
+      const alarmCreateSpy = vi.spyOn(chrome.alarms, 'create');
+      const alarmClearSpy = vi.spyOn(chrome.alarms, 'clear');
+
+      await lifecycle.updateWatchdogAlarm();
+      expect(alarmCreateSpy).toHaveBeenCalledWith(WATCHDOG_ALARM, { periodInMinutes: 1 });
+      expect(alarmClearSpy).not.toHaveBeenCalled();
+
+      await lifecycle.onAlarm({ name: WATCHDOG_ALARM, scheduledTime: Date.now() });
+      expect(reconnectSpy).toHaveBeenCalledTimes(1);
+      expect(alarmCreateSpy).toHaveBeenCalledWith(WATCHDOG_ALARM, { periodInMinutes: 1 });
+      expect(alarmClearSpy).not.toHaveBeenCalled();
+
+      restartedClient.disconnect();
+    });
+
+    it('leaves user-paused native tasks untouched on host disconnect and clears WATCHDOG_ALARM', async () => {
+      const pausedTask: DownloadTask = {
+        id: 'task_paused_disconnect',
+        engine: 'native',
+        kind: 'hls',
+        title: 'Paused Lecture',
+        sourceUrl: 'https://cdn.example.com/paused.m3u8',
+        pageUrl: 'https://university.edu/paused',
+        state: 'paused',
+        progress: {
+          bytesDownloaded: 2048,
+          bytesPerSec: 0,
+          segmentsDone: 2,
+          segmentsTotal: 10,
+          percent: 20,
+          elapsedMs: 4000,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      await chrome.storage.local.set({ tasks: { [pausedTask.id]: pausedTask } });
+
+      const client = new NativeClient();
+      const coordinator = new TaskCoordinator(client);
+      await coordinator.init();
+
+      vi.spyOn(taskCoordinator, 'getTasks').mockImplementation(() => coordinator.getTasks());
+      const alarmCreateSpy = vi.spyOn(chrome.alarms, 'create');
+      const alarmClearSpy = vi.spyOn(chrome.alarms, 'clear');
+      coordinator.onWorkStateChange(() => {
+        void lifecycle.updateWatchdogAlarm();
+      });
+
+      client.disconnect();
+      await coordinator.flushPersistence();
+
+      const afterTask = coordinator.getTask(pausedTask.id)!;
+      expect(afterTask.state).toBe('paused');
+      expect(afterTask.interrupted).toBeFalsy();
+      expect(isWatchdogRelevantTask(afterTask)).toBe(false);
+      expect(alarmClearSpy).toHaveBeenCalledWith(WATCHDOG_ALARM);
+      expect(alarmCreateSpy).not.toHaveBeenCalled();
     });
   });
 });
