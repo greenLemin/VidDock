@@ -1313,6 +1313,7 @@ export class TaskCoordinator {
 
     // The new attempt is ready: stop suppressing host updates, then send without further awaits.
     this.cancelledByUser.delete(task.id);
+    this.nativeStartsPending.add(task.id);
     this.client
       .sendRequest({
         type: 'download.start',
@@ -1539,8 +1540,7 @@ export class TaskCoordinator {
 
     let changed = false;
     for (const task of this.tasks.values()) {
-      if (task.engine === 'native' && task.state === 'queued' && (task.interrupted || task.request)) {
-        if (!task.request) continue;
+      if (task.engine === 'native' && task.state === 'queued' && task.interrupted === true && task.request) {
         // A concurrent recovery pass (watchdog tick + reconnect) must not double-submit this task.
         if (this.resumeInFlight.has(task.id)) continue;
         // A start is still being provisioned (persisting, collecting cookies): let it settle.
@@ -1551,21 +1551,26 @@ export class TaskCoordinator {
         this.resumeInFlight.add(task.id);
         try {
           const generation = this.taskGeneration(task.id);
-          // A fresh host run: stale updates from a pre-restart run must not mutate this task.
-          const runId = createRunId();
-          task.runId = runId;
-          task.request.runId = runId;
 
           // Credentials are intentionally not persisted; collect them again for this attempt.
+          // Preserve task.runId until attachCookies() resolves so host updates (e.g. promotion
+          // to downloading) for the existing run are not dropped during the await.
           await this.attachCookies(task.request);
           if (
             this.tasks.get(task.id) !== task ||
             task.state !== 'queued' ||
+            task.interrupted !== true ||
+            !task.request ||
             this.cancelledByUser.has(task.id) ||
             this.generationChanged(task.id, generation)
           ) {
             continue;
           }
+
+          // A fresh host run: stale updates from a pre-restart run must not mutate this task.
+          const runId = createRunId();
+          task.runId = runId;
+          task.request.runId = runId;
 
           task.interrupted = false;
           task.updatedAt = Date.now();
