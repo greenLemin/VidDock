@@ -497,6 +497,91 @@ input:checked + .slider:before {
   flex-shrink: 0;
 }
 
+/* Sanitized Diagnostic Report Panel */
+.diagnostic-report-box {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
+}
+
+.diagnostic-report-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diagnostic-report-title {
+  margin: 0 0 4px 0;
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.diagnostic-report-desc {
+  margin: 0;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+  max-width: 460px;
+}
+
+.diagnostic-report-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diagnostic-report-status {
+  margin-top: 10px;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+
+.diagnostic-preview-panel {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.25));
+  background: var(--bg-elevated, rgba(128, 128, 128, 0.06));
+}
+
+.diagnostic-privacy-notice {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.1));
+}
+
+.diagnostic-preview-pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-input, rgba(0, 0, 0, 0.05));
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diagnostic-preview-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
 /* Narrow windows: stack setting rows and diagnostics without clipping. */
 @media (max-width: 640px) {
   .settings-header,

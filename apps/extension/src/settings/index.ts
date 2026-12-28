@@ -1,5 +1,6 @@
-import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
-import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import type { BgResponse, DiagnosticReport, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
+import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes, formatDiagnosticReportJson } from '@viddock/shared';
+import { copyDiagnosticText, downloadDiagnosticJson, fetchDiagnosticReport } from '../ui/diagnostics.ts';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -97,6 +98,7 @@ export class SettingsController {
   private hostPlatform: CompanionPlatform = 'unknown';
   private templateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTemplateValue: string | null = null;
+  private lastDiagnosticJson: string | null = null;
 
   async init(): Promise<void> {
     this.bindEvents();
@@ -472,6 +474,110 @@ export class SettingsController {
         }
       }
     });
+
+    // Copy Sanitized Diagnostic Report Button
+    document.getElementById('btn-copy-diagnostics')?.addEventListener('click', () => {
+      void this.generateAndHandleDiagnostics('copy');
+    });
+
+    // Export Sanitized Diagnostic Report as Local JSON Button
+    document.getElementById('btn-export-diagnostics')?.addEventListener('click', () => {
+      void this.generateAndHandleDiagnostics('download');
+    });
+
+    // Preview panel secondary Copy / Download / Hide buttons
+    document.getElementById('btn-preview-copy-diagnostics')?.addEventListener('click', async () => {
+      if (!this.lastDiagnosticJson) {
+        await this.generateAndHandleDiagnostics('copy');
+        return;
+      }
+      try {
+        await copyDiagnosticText(this.lastDiagnosticJson);
+        this.setDiagnosticReportStatus('Copied sanitized diagnostic report to clipboard.');
+      } catch {
+        this.setDiagnosticReportStatus(
+          'Preview is ready above — select and copy manually if clipboard access was blocked.',
+        );
+      }
+    });
+
+    document.getElementById('btn-preview-download-diagnostics')?.addEventListener('click', async () => {
+      if (!this.lastDiagnosticJson) {
+        await this.generateAndHandleDiagnostics('download');
+        return;
+      }
+      const filename = downloadDiagnosticJson(this.lastDiagnosticJson);
+      this.setDiagnosticReportStatus(`Saved sanitized diagnostic report as ${filename}.`);
+    });
+
+    document.getElementById('btn-close-diagnostic-preview')?.addEventListener('click', () => {
+      document.getElementById('diagnostic-preview-panel')?.classList.add('hidden');
+    });
+  }
+
+  private setDiagnosticReportStatus(message: string | null): void {
+    const statusEl = document.getElementById('diagnostic-report-status');
+    if (!statusEl) return;
+    if (!message) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+      return;
+    }
+    statusEl.textContent = message;
+    statusEl.classList.remove('hidden');
+  }
+
+  async generateAndHandleDiagnostics(action: 'copy' | 'download'): Promise<DiagnosticReport | null> {
+    const copyBtn = document.getElementById('btn-copy-diagnostics') as HTMLButtonElement | null;
+    const exportBtn = document.getElementById('btn-export-diagnostics') as HTMLButtonElement | null;
+    if (copyBtn) copyBtn.disabled = true;
+    if (exportBtn) exportBtn.disabled = true;
+    this.setDiagnosticReportStatus('Generating sanitized diagnostic report…');
+
+    try {
+      const report = await fetchDiagnosticReport();
+      const json = formatDiagnosticReportJson(report);
+      this.lastDiagnosticJson = json;
+
+      const previewCode = document.getElementById('diagnostic-preview-code');
+      const previewPanel = document.getElementById('diagnostic-preview-panel');
+      if (previewCode) previewCode.textContent = json;
+      if (previewPanel) previewPanel.classList.remove('hidden');
+
+      const offlineNote = report.companion.connected
+        ? ''
+        : ' (Native companion is offline; partial report exported with connection error.)';
+
+      if (action === 'copy') {
+        let copied = false;
+        try {
+          copied = await copyDiagnosticText(json);
+        } catch {
+          copied = false;
+        }
+        if (copied) {
+          this.setDiagnosticReportStatus(`Copied sanitized diagnostic report to clipboard.${offlineNote}`);
+          if (copyBtn) {
+            copyBtn.textContent = 'Copied!';
+            setTimeout(() => {
+              if (copyBtn) copyBtn.textContent = 'Copy Diagnostic Report';
+            }, 1500);
+          }
+        } else {
+          this.setDiagnosticReportStatus(`Sanitized preview is ready below.${offlineNote}`);
+        }
+      } else {
+        const filename = downloadDiagnosticJson(json);
+        this.setDiagnosticReportStatus(`Saved sanitized diagnostic report as ${filename}.${offlineNote}`);
+      }
+      return report;
+    } catch (error) {
+      this.setDiagnosticReportStatus(`Could not generate diagnostic report: ${describeUiError(error)}`);
+      return null;
+    } finally {
+      if (copyBtn) copyBtn.disabled = false;
+      if (exportBtn) exportBtn.disabled = false;
+    }
   }
 
   private bindNumericSetting(id: string, options: NumericSettingOptions): void {

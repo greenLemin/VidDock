@@ -225,6 +225,49 @@
       </main>
     </div>
 
+    <!-- Sanitized Diagnostic Preview Modal -->
+    <div
+      id="diagnostic-modal"
+      class="diagnostic-modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="diagnostic-modal-title"
+    >
+      <div id="diagnostic-modal-backdrop" class="diagnostic-modal-backdrop"></div>
+      <div class="diagnostic-modal-dialog glass-panel">
+        <div class="diagnostic-modal-header">
+          <h2 id="diagnostic-modal-title" class="diagnostic-modal-title">Sanitized Diagnostic Report</h2>
+          <button
+            type="button"
+            id="btn-close-diagnostic-modal"
+            class="icon-button"
+            title="Close"
+            aria-label="Close diagnostic preview"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="diagnostic-privacy-notice" role="note">
+          <strong>Privacy check:</strong> Cookies, authorization headers, signed query parameters, page/media URLs,
+          lecture titles, and local usernames are stripped. Nothing is uploaded automatically — review before sharing.
+        </div>
+        <div
+          id="dashboard-diagnostic-status"
+          class="diagnostic-modal-status hidden"
+          role="status"
+          aria-live="polite"
+        ></div>
+        <pre class="diagnostic-preview-pre"><code id="dashboard-diagnostic-preview"></code></pre>
+        <div class="diagnostic-modal-actions">
+          <button type="button" id="btn-dashboard-copy-diagnostics" class="btn-primary btn-sm">Copy Report</button>
+          <button type="button" id="btn-dashboard-download-diagnostics" class="btn-secondary btn-sm">
+            Download JSON
+          </button>
+          <button type="button" id="btn-dashboard-dismiss-diagnostics" class="btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="index.js"></script>
   </body>
 </html>

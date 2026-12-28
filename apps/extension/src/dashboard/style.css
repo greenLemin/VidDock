@@ -466,6 +466,104 @@ body {
   padding: 3px 8px;
 }
 
+.btn-copy-diagnostics {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+/* Sanitized Diagnostic Preview Modal */
+.diagnostic-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.diagnostic-modal.hidden {
+  display: none;
+}
+
+.diagnostic-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(4px);
+}
+
+.diagnostic-modal-dialog {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 680px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: var(--radius-lg, 14px);
+  background: var(--bg-surface, var(--bg-elevated, #ffffff));
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.25));
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+}
+
+.diagnostic-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.diagnostic-modal-title {
+  margin: 0;
+  font-size: var(--text-md, 16px);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.diagnostic-privacy-notice {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.12));
+}
+
+.diagnostic-modal-status {
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+
+.diagnostic-preview-pre {
+  margin: 0;
+  flex: 1 1 auto;
+  min-height: 140px;
+  max-height: 46vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-input, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diagnostic-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Secondary text-only actions (e.g. "Clear failed & cancelled") must meet the
    24x24px minimum target size while staying visually lightweight. */
 .btn-text-action {

@@ -1,5 +1,6 @@
-import type { BgResponse, DownloadTask, NativeStatus, PopupState } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import type { BgResponse, DiagnosticReport, DownloadTask, NativeStatus, PopupState } from '@viddock/shared';
+import { formatDiagnosticReportJson, isActive } from '@viddock/shared';
+import { copyDiagnosticText, downloadDiagnosticJson, fetchDiagnosticReport } from '../ui/diagnostics.ts';
 import {
   computeReconnectDelay,
   formatBytes,
@@ -273,6 +274,7 @@ export class DashboardController {
   /** Last rendered snapshot signature; identical snapshots skip DOM work entirely. */
   private lastSnapshotSignature = '';
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeDiagnosticJson: string | null = null;
   private nativeStatus: NativeStatus | null = null;
   private lastCompanionAnnouncement = '';
 
@@ -329,6 +331,47 @@ export class DashboardController {
   }
 
   private bindEvents(): void {
+    // Diagnostic preview modal controls
+    document.getElementById('btn-close-diagnostic-modal')?.addEventListener('click', () => {
+      this.closeDiagnosticModal();
+    });
+    document.getElementById('btn-dashboard-dismiss-diagnostics')?.addEventListener('click', () => {
+      this.closeDiagnosticModal();
+    });
+    document.getElementById('diagnostic-modal-backdrop')?.addEventListener('click', () => {
+      this.closeDiagnosticModal();
+    });
+    document.getElementById('btn-dashboard-copy-diagnostics')?.addEventListener('click', async () => {
+      if (!this.activeDiagnosticJson) return;
+      const copyBtn = document.getElementById('btn-dashboard-copy-diagnostics');
+      try {
+        await copyDiagnosticText(this.activeDiagnosticJson);
+        this.setDashboardDiagnosticStatus('Copied sanitized diagnostic report to clipboard.');
+        if (copyBtn) {
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => {
+            if (copyBtn) copyBtn.textContent = 'Copy Report';
+          }, 1500);
+        }
+      } catch {
+        this.setDashboardDiagnosticStatus('Copy failed — select and copy the preview text above.');
+      }
+    });
+    document.getElementById('btn-dashboard-download-diagnostics')?.addEventListener('click', () => {
+      if (!this.activeDiagnosticJson) return;
+      const filename = downloadDiagnosticJson(this.activeDiagnosticJson);
+      this.setDashboardDiagnosticStatus(`Saved sanitized diagnostic report as ${filename}.`);
+    });
+    document.addEventListener('keydown', (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === 'Escape') {
+        const modal = document.getElementById('diagnostic-modal');
+        if (modal && !modal.classList.contains('hidden')) {
+          this.closeDiagnosticModal();
+        }
+      }
+    });
+
     // Filter Tabs (ARIA tabs with roving tabindex)
     const filterButtons = this.getFilterTabs();
     filterButtons.forEach((btn) => {
@@ -1162,6 +1205,16 @@ export class DashboardController {
         errBanner.appendChild(btnClean);
       }
 
+      const btnCopyDiag = document.createElement('button');
+      btnCopyDiag.className = 'btn-secondary btn-sm btn-copy-diagnostics';
+      btnCopyDiag.textContent = 'Copy Diagnostics';
+      btnCopyDiag.setAttribute('data-action', 'copy-diagnostics');
+      btnCopyDiag.setAttribute('aria-label', `Copy sanitized diagnostics for ${task.title}`);
+      btnCopyDiag.addEventListener('click', () => {
+        void this.openDiagnosticPreview(task.id);
+      });
+      errBanner.appendChild(btnCopyDiag);
+
       card.appendChild(errBanner);
     }
 
@@ -1197,6 +1250,56 @@ export class DashboardController {
     img.src = safeUrl;
     container.appendChild(img);
     return container;
+  }
+
+  private setDashboardDiagnosticStatus(message: string | null): void {
+    const statusEl = document.getElementById('dashboard-diagnostic-status');
+    if (!statusEl) return;
+    if (!message) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+      return;
+    }
+    statusEl.textContent = message;
+    statusEl.classList.remove('hidden');
+  }
+
+  closeDiagnosticModal(): void {
+    document.getElementById('diagnostic-modal')?.classList.add('hidden');
+  }
+
+  async openDiagnosticPreview(taskId?: string): Promise<DiagnosticReport | null> {
+    const modal = document.getElementById('diagnostic-modal');
+    const previewEl = document.getElementById('dashboard-diagnostic-preview');
+    if (modal) modal.classList.remove('hidden');
+    if (previewEl) previewEl.textContent = 'Generating sanitized diagnostic report…';
+    this.setDashboardDiagnosticStatus(null);
+    this.activeDiagnosticJson = null;
+
+    try {
+      const report = await fetchDiagnosticReport(taskId);
+      const json = formatDiagnosticReportJson(report);
+      this.activeDiagnosticJson = json;
+      if (previewEl) previewEl.textContent = json;
+
+      if (!modal) {
+        try {
+          await copyDiagnosticText(json);
+        } catch {}
+      }
+
+      if (!report.companion.connected) {
+        this.setDashboardDiagnosticStatus(
+          'Native companion is offline — partial sanitized report generated with the connection error.',
+        );
+      }
+      return report;
+    } catch (error) {
+      const msg = describeUiError(error);
+      if (previewEl) previewEl.textContent = `Could not generate diagnostic report: ${msg}`;
+      this.setDashboardDiagnosticStatus(`Error: ${msg}`);
+      return null;
+    }
   }
 
   private createThumbnailFallback(): HTMLElement {

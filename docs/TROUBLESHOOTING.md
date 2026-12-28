@@ -6,7 +6,18 @@ This guide addresses common issues, diagnostic procedures, and troubleshooting s
 
 ## 1. Quick Diagnostic Checklist
 
-Whenever you encounter an issue, run VidDock's diagnostic verification tool in your Terminal:
+### Option A: Export a Sanitized Diagnostic Report in VidDock (Recommended)
+
+You can inspect, copy, or save a local sanitized diagnostic JSON bundle directly from VidDock without opening Terminal:
+
+- **From Settings:** Open VidDock Settings → **Native Companion Diagnostics**, then click **Copy Diagnostic Report** or **Export JSON**.
+- **From Dashboard:** On any failed download card, click **Copy Diagnostics** in the error banner to open the sanitized report preview, review it, and click **Copy Report** or **Download JSON**.
+
+The report includes extension version, browser platform, storage health, non-identifying recent failure metadata, and recent native companion log events (or the connection error if the companion is offline). Cookies, authorization headers, signed query strings, page/media URLs, lecture titles, and local home directory usernames are automatically stripped, and nothing is ever uploaded automatically.
+
+### Option B: Run the Terminal Verification Script
+
+If you prefer checking the installation from Terminal, run VidDock's diagnostic verification tool:
 
 ```bash
 cd /path/to/VidDock

@@ -449,6 +449,48 @@
               </div>
             </div>
 
+            <div class="diagnostic-report-box">
+              <div class="diagnostic-report-header">
+                <div>
+                  <h3 class="diagnostic-report-title">Sanitized Diagnostic Report</h3>
+                  <p class="diagnostic-report-desc">
+                    Export extension state, recent failure metadata, and companion logs for troubleshooting. Nothing is
+                    uploaded automatically.
+                  </p>
+                </div>
+                <div class="diagnostic-report-actions">
+                  <button type="button" id="btn-copy-diagnostics" class="btn-secondary btn-sm">
+                    Copy Diagnostic Report
+                  </button>
+                  <button type="button" id="btn-export-diagnostics" class="btn-primary btn-sm">Export JSON</button>
+                </div>
+              </div>
+
+              <div
+                id="diagnostic-report-status"
+                class="diagnostic-report-status hidden"
+                role="status"
+                aria-live="polite"
+              ></div>
+
+              <div id="diagnostic-preview-panel" class="diagnostic-preview-panel hidden">
+                <div class="diagnostic-privacy-notice" role="note">
+                  <strong>Privacy check:</strong> Cookies, authorization headers, signed query parameters, page/media
+                  URLs, lecture titles, and local usernames are stripped. Review before sharing.
+                </div>
+                <pre class="diagnostic-preview-pre"><code id="diagnostic-preview-code"></code></pre>
+                <div class="diagnostic-preview-footer">
+                  <button type="button" id="btn-preview-copy-diagnostics" class="btn-secondary btn-sm">Copy</button>
+                  <button type="button" id="btn-preview-download-diagnostics" class="btn-secondary btn-sm">
+                    Download JSON
+                  </button>
+                  <button type="button" id="btn-close-diagnostic-preview" class="btn-secondary btn-sm">
+                    Hide Preview
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div id="companion-help-box" class="companion-help-box hidden">
               <h3>Native Companion Setup</h3>
               <p>
