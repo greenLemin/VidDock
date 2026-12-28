@@ -345,4 +345,35 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
   });
+
+  it('propagates HasAudio metadata from stream entries', () => {
+    const json = {
+      Presentation: {
+        Title: 'Dual Stream Audio Metadata',
+        Streams: [
+          {
+            StreamType: 0,
+            HasAudio: true,
+            VideoUrls: [{ Location: 'https://example.com/cam.m3u8', MimeType: 'application/vnd.apple.mpegurl' }],
+          },
+          {
+            StreamType: 1,
+            HasAudio: false,
+            VideoUrls: [{ Location: 'https://example.com/slides.m3u8', MimeType: 'application/vnd.apple.mpegurl' }],
+          },
+          {
+            StreamType: 0,
+            VideoUrls: [{ Location: 'https://example.com/legacy.mp4', MimeType: 'video/mp4' }],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.streams).toHaveLength(3);
+    expect(res?.streams[0]?.hasAudio).toBe(true);
+    expect(res?.streams[1]?.hasAudio).toBe(false);
+    expect(res?.streams[2]?.hasAudio).toBeUndefined();
+  });
 });

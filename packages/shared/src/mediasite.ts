@@ -177,6 +177,8 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
       streamType = 2;
     }
 
+    const hasAudio = typeof s?.HasAudio === 'boolean' ? s.HasAudio : undefined;
+
     streams.push({
       index: i,
       streamType,
@@ -184,6 +186,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
       urls,
       slidesOnly,
       slides: streamSlides,
+      ...(hasAudio !== undefined ? { hasAudio } : {}),
     });
   });
 
@@ -213,6 +216,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
         label: 'Audio',
         urls: presAudioUrls,
         slidesOnly: false,
+        hasAudio: true,
       });
     }
   }
