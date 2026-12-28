@@ -175,7 +175,7 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
   const taskId = str(r.taskId, 'taskId', 64);
   if (!TASK_ID.test(taskId)) fail('taskId has illegal characters');
   const container = r.container as Container;
-  if (!['auto', 'mp4', 'mkv', 'webm'].includes(container)) fail('container unsupported');
+  if (!['auto', 'mp4', 'mkv', 'webm', 'm4a', 'mp3'].includes(container)) fail('container unsupported');
   if (!Array.isArray(r.tracks) || r.tracks.length < 1 || r.tracks.length > 8) fail('tracks must have 1..8 entries');
   const subs: unknown[] = Array.isArray(r.subtitles) ? r.subtitles : [];
   if (subs.length > 32) fail('too many subtitles');
@@ -239,6 +239,8 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
     runId = str(r.runId, 'runId', 64);
     if (!TASK_ID.test(runId)) fail('runId has illegal characters');
   }
+  const extractAudio = bool(r.extractAudio, 'extractAudio');
+  const transcode = bool(r.transcode, 'transcode');
   return {
     taskId,
     runId,
@@ -253,6 +255,8 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
     options,
     expectedDurationSec,
     layout,
+    ...(extractAudio !== undefined ? { extractAudio } : {}),
+    ...(transcode !== undefined ? { transcode } : {}),
   };
 }
 

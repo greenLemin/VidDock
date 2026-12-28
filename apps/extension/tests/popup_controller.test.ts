@@ -779,9 +779,9 @@ describe('Popup Controller & Host Warning Tests', () => {
     });
   });
 
-  it('does not offer Audio Only for a video-only direct file without separate audio tracks', () => {
+  it('offers Audio Only for muxed direct video and omits it for muted video-only direct files', () => {
     const controller = new PopupController();
-    const videoItem: MediaItem = {
+    const muxedItem: MediaItem = {
       id: 'video-stream',
       url: 'https://example.com/video.mp4',
       pageUrl: 'https://example.com',
@@ -800,17 +800,103 @@ describe('Popup Controller & Host Warning Tests', () => {
       detectedAt: Date.now(),
     };
 
+    const muxedCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](muxedItem);
+    const muxedSelect = muxedCard.querySelector('select.select-apple');
+    expect(muxedSelect).not.toBeNull();
+    expect(muxedSelect!.querySelectorAll('option').find((opt) => opt.value === 'audio-only')).toBeDefined();
+
+    const mutedCard = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ]({ ...muxedItem, id: 'muted-video', hasAudio: false });
+    const mutedSelect = mutedCard.querySelector('select.select-apple');
+    expect(mutedSelect!.querySelectorAll('option').find((opt) => opt.value === 'audio-only')).toBeUndefined();
+  });
+
+  it('renders a per-item format picker defaulting to global container and persisting per-card overrides', async () => {
+    const controller = new PopupController();
+    const item: MediaItem = {
+      id: 'format-picker-item',
+      url: 'https://example.com/video.webm',
+      pageUrl: 'https://example.com',
+      tabId: 1,
+      title: 'Format Picker Video',
+      kind: 'direct',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://example.com/1080.webm', height: 1080 }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+    (controller as unknown as { state: Partial<PopupState> }).state = {
+      items: [item],
+      tasks: [],
+      settings: {
+        preferredQuality: 'best',
+        container: 'mkv',
+        subtitleMode: 'separate',
+        dualStreamLayout: 'side-by-side',
+      } as PopupState['settings'],
+    };
+
     const card = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })['createMediaCard'](
-      videoItem,
+      item,
     );
+    const formatSelect = card.querySelector('select.format-select')!;
+    expect(formatSelect).not.toBeNull();
+    const optionValues = formatSelect.querySelectorAll('option').map((o) => o.value);
+    expect(optionValues).toEqual(['auto', 'mp4', 'mp4-compat', 'mkv', 'webm', 'm4a', 'mp3']);
+    // Defaults to global settings.container ('mkv')
+    const selectedOpt = formatSelect
+      .querySelectorAll('option')
+      .find((o) => (o as unknown as { selected?: boolean }).selected);
+    expect(selectedOpt?.value).toBe('mkv');
 
-    const select = card.querySelector('select.select-apple');
-    expect(select).not.toBeNull();
+    // Change to MP4 (Compatible) and verify persistence across re-render + download payload
+    formatSelect.value = 'mp4-compat';
+    formatSelect.dispatchEvent({ type: 'change' });
 
-    const options = select!.querySelectorAll('option');
-    const audioOnlyOpt = options.find((opt) => opt.value === 'audio-only');
+    const rerendered = (controller as unknown as { createMediaCard: (item: MediaItem) => MockElement })[
+      'createMediaCard'
+    ](item);
+    const persistedOpt = rerendered
+      .querySelector('select.format-select')!
+      .querySelectorAll('option')
+      .find((o) => (o as unknown as { selected?: boolean }).selected);
+    expect(persistedOpt?.value).toBe('mp4-compat');
 
-    expect(audioOnlyOpt).toBeUndefined();
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+    rerendered.querySelector('button.btn-primary')!.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'startDownload',
+        params: expect.objectContaining({
+          itemId: 'format-picker-item',
+          container: 'mp4',
+          transcode: true,
+        }),
+      });
+    });
+
+    // Change to Audio (MP3) and verify extractAudio + container: 'mp3'
+    const formatSelect2 = rerendered.querySelector('select.format-select')!;
+    formatSelect2.value = 'mp3';
+    formatSelect2.dispatchEvent({ type: 'change' });
+    rerendered.querySelector('button.btn-primary')!.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        type: 'startDownload',
+        params: expect.objectContaining({
+          itemId: 'format-picker-item',
+          container: 'mp3',
+          extractAudio: true,
+          audioOnly: true,
+        }),
+      });
+    });
   });
 
   it('offers Audio Only when a video item exposes separate audio tracks', () => {

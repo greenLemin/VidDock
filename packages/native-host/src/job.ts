@@ -326,14 +326,24 @@ export class DownloadJob {
     // ---- Plan ----
     this.tracker.stage = 'Reading manifests';
     this.emit(true);
+    const extractAudio = req.extractAudio === true || req.container === 'mp3' || req.container === 'm4a';
+    const transcode = req.transcode === true && !extractAudio;
     const plans: TrackPlan[] = [];
     for (let i = 0; i < req.tracks.length; i++) {
-      plans.push(await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
+      plans.push(
+        await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i, extractAudio }),
+      );
     }
     const streams = plans.flatMap((p) => p.streams.map((s) => ({ ...s, label: s.label || p.label })));
     const needsFfmpeg =
-      !(plans.length === 1 && plans[0]?.originalExt && req.container === 'auto' && req.subtitleMode !== 'embed') ||
-      streams.some((s) => !s.direct);
+      !(
+        plans.length === 1 &&
+        plans[0]?.originalExt &&
+        req.container === 'auto' &&
+        req.subtitleMode !== 'embed' &&
+        !extractAudio &&
+        !transcode
+      ) || streams.some((s) => !s.direct);
     if (needsFfmpeg && (!ffmpeg || !ffprobe)) {
       throw new UserFacingError(
         'FFmpeg was not found. Install it (macOS: "brew install ffmpeg") and run the VidDock installer again.',
@@ -449,7 +459,9 @@ export class DownloadJob {
       single?.originalExt &&
       singleStream &&
       req.container === 'auto' &&
-      req.subtitleMode !== 'embed'
+      req.subtitleMode !== 'embed' &&
+      !extractAudio &&
+      !transcode
     );
     let inputs: MuxInput[] = [];
     if (keepOriginal && single && singleStream) {
@@ -457,8 +469,11 @@ export class DownloadJob {
       ext = single.originalExt as string;
     } else {
       inputs = await this.probeInputs(streams, ffprobe as string, procSignal);
-      const embed = req.subtitleMode === 'embed' ? subs : [];
-      const choice = chooseContainer(req.container, inputs, req.layout);
+      if (extractAudio && !inputs.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'))) {
+        throw new UserFacingError('This stream has no audio track to extract.', 'NO_AUDIO_STREAM');
+      }
+      const embed = !extractAudio && req.subtitleMode === 'embed' ? subs : [];
+      const choice = chooseContainer(req.container, inputs, req.layout, { extractAudio, transcode });
       if (choice.note) warnings.push(choice.note);
       ext = choice.ext;
       finalTmp = path.join(this.workDir, `output.${ext}`);
@@ -469,9 +484,15 @@ export class DownloadJob {
         output: finalTmp,
         title: req.title,
         layout: req.layout,
+        extractAudio,
+        transcode,
       });
       const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal);
       if (r.code !== 0) {
+        const missingEncoder = detectMissingEncoder(r.stderr);
+        if (missingEncoder) {
+          throw new UserFacingError(missingEncoder, 'MISSING_ENCODER');
+        }
         throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${lastLine(r.stderr)}`, 'FFMPEG_FAILED');
       }
     }
@@ -481,8 +502,8 @@ export class DownloadJob {
     this.setState('verifying');
     if (ffmpeg && ffprobe) {
       const p = inputs.length > 0 ? inputs : await this.probeInputs(streams, ffprobe, procSignal);
-      const expectVideo = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'video'));
-      const expectAudio = p.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'));
+      const expectVideo = !extractAudio && p.some((i) => i.probe.streams.some((s) => s.codec_type === 'video'));
+      const expectAudio = extractAudio || p.some((i) => i.probe.streams.some((s) => s.codec_type === 'audio'));
       const v = await verifyOutput(
         { ffmpeg, ffprobe },
         finalTmp,
@@ -1073,6 +1094,16 @@ export class DownloadJob {
     if (signal.aborted) throw new AbortedError(String(signal.reason));
     return { skippedParts };
   }
+}
+
+function detectMissingEncoder(stderr: string): string | undefined {
+  const m = /(?:unknown encoder|encoder)\s*['"]?(libmp3lame|libx264)['"]?(?:\s*not found)?/i.exec(stderr);
+  if (!m) return undefined;
+  const encoder = m[1]!.toLowerCase();
+  if (encoder === 'libmp3lame') {
+    return 'Your local FFmpeg build does not include the libmp3lame MP3 encoder. Install a full FFmpeg build (macOS: "brew install ffmpeg") or choose Audio (M4A) instead.';
+  }
+  return 'Your local FFmpeg build does not include the libx264 H.264 encoder. Install a full FFmpeg build (macOS: "brew install ffmpeg") or choose Auto or MKV instead.';
 }
 
 function lastLine(s: string): string {

@@ -639,13 +639,13 @@ async function verifyPopupDefaults(page) {
   const subtitles = await hlsCard.locator('select.subtitle-select').inputValue();
   record('popup: subtitleMode separate defaults to All Subtitles', subtitles === 'all', `selected=${subtitles}`);
 
-  const directQualityOptions = await page
-    .locator('.media-card[data-item-id="item-direct-demo"] select.select-apple option')
+  const directFormatOptions = await page
+    .locator('.media-card[data-item-id="item-direct-demo"] select.format-select option')
     .evaluateAll((options) => options.map((option) => option.value));
   record(
-    'popup: video-only direct file does not offer Audio Only',
-    !directQualityOptions.includes('audio-only'),
-    directQualityOptions.join(', '),
+    'popup: per-item format picker offers MP4 (Compatible) and audio extraction for muxed direct video',
+    ['auto', 'mp4', 'mp4-compat', 'mkv', 'webm', 'm4a', 'mp3'].every((v) => directFormatOptions.includes(v)),
+    directFormatOptions.join(', '),
   );
 
   const hostPill = page.locator('#host-status-pill');

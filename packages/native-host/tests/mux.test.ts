@@ -827,3 +827,181 @@ describe('dual-stream live remuxing integration', () => {
     }
   }, 60_000);
 });
+
+describe('audio extraction and opt-in MP4 transcoding', () => {
+  it('chooses mp3 and encodes with libmp3lame when extracting MP3 from muxed h264+aac', () => {
+    const inputs = [makeMockInput({ file: 'muxed.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] })];
+    const choice = chooseContainer('mp3', inputs, undefined, { extractAudio: true });
+    expect(choice.ext).toBe('mp3');
+    expect(choice.format).toBe('mp3');
+
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'out.mp3',
+      title: 'MP3 Extract',
+      extractAudio: true,
+    });
+    expect(args).toContain('-vn');
+    expect(args).toContain('0:a?');
+    expect(args).not.toContain('0:v?');
+    expect(args).toContain('-c:a');
+    expect(args).toContain('libmp3lame');
+  });
+
+  it('stream-copies audio when extracting MP3 from an already-mp3 stream', () => {
+    const inputs = [makeMockInput({ file: 'podcast.mp3', kind: 'audio', audioCodecs: ['mp3'] })];
+    const choice = chooseContainer('mp3', inputs, undefined, { extractAudio: true });
+    expect(choice.ext).toBe('mp3');
+
+    const args = buildMuxArgs({
+      inputs,
+      subtitles: [],
+      choice,
+      output: 'out.mp3',
+      title: 'MP3 Copy',
+      extractAudio: true,
+    });
+    expect(args).toContain('-vn');
+    expect(args).toContain('-c:a');
+    expect(args).toContain('copy');
+    expect(args).not.toContain('libmp3lame');
+  });
+
+  it('stream-copies AAC for M4A extraction and encodes Opus to AAC for M4A extraction', () => {
+    const aacInputs = [makeMockInput({ file: 'muxed.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] })];
+    const aacChoice = chooseContainer('m4a', aacInputs, undefined, { extractAudio: true });
+    expect(aacChoice.ext).toBe('m4a');
+    const aacArgs = buildMuxArgs({
+      inputs: aacInputs,
+      subtitles: [],
+      choice: aacChoice,
+      output: 'out.m4a',
+      title: 'M4A Copy',
+      extractAudio: true,
+    });
+    expect(aacArgs).toContain('-vn');
+    expect(aacArgs).toContain('-c:a');
+    expect(aacArgs).toContain('copy');
+    expect(aacArgs).toContain('+faststart');
+
+    const opusInputs = [makeMockInput({ file: 'muxed.webm', videoCodecs: ['vp9'], audioCodecs: ['opus'] })];
+    const opusChoice = chooseContainer('m4a', opusInputs, undefined, { extractAudio: true });
+    expect(opusChoice.ext).toBe('m4a');
+    const opusArgs = buildMuxArgs({
+      inputs: opusInputs,
+      subtitles: [],
+      choice: opusChoice,
+      output: 'out_opus.m4a',
+      title: 'M4A Encode',
+      extractAudio: true,
+    });
+    expect(opusArgs).toContain('-vn');
+    expect(opusArgs).toContain('-c:a');
+    expect(opusArgs).toContain('aac');
+    expect(opusArgs).toContain('+faststart');
+  });
+
+  it('transcodes incompatible VP9+Opus to H.264+AAC MP4 only when transcode is true', () => {
+    const webmInputs = [makeMockInput({ file: 'video.webm', videoCodecs: ['vp9'], audioCodecs: ['opus'] })];
+
+    // Without transcode: mp4 preference with vp9+opus is compatible with MP4_VIDEO/MP4_AUDIO,
+    // while vp8+vorbis must fall back to MKV without transcoding.
+    const vp8Inputs = [makeMockInput({ file: 'old.webm', videoCodecs: ['vp8'], audioCodecs: ['vorbis'] })];
+    const losslessChoice = chooseContainer('mp4', vp8Inputs, undefined, { transcode: false });
+    expect(losslessChoice.ext).toBe('mkv');
+
+    const transcodeChoice = chooseContainer('mp4', webmInputs, undefined, { transcode: true });
+    expect(transcodeChoice.ext).toBe('mp4');
+    const transcodeArgs = buildMuxArgs({
+      inputs: webmInputs,
+      subtitles: [],
+      choice: transcodeChoice,
+      output: 'compat.mp4',
+      title: 'Compatible MP4',
+      transcode: true,
+    });
+    expect(transcodeArgs).toContain('-c:v');
+    expect(transcodeArgs).toContain('libx264');
+    expect(transcodeArgs).toContain('-c:a');
+    expect(transcodeArgs).toContain('aac');
+    expect(transcodeArgs).toContain('+faststart');
+
+    // Already H.264 + AAC stream-copies even when transcode is true.
+    const h264Inputs = [makeMockInput({ file: 'already.mp4', videoCodecs: ['h264'], audioCodecs: ['aac'] })];
+    const copyArgs = buildMuxArgs({
+      inputs: h264Inputs,
+      subtitles: [],
+      choice: chooseContainer('mp4', h264Inputs, undefined, { transcode: true }),
+      output: 'already_compat.mp4',
+      title: 'Already Compatible',
+      transcode: true,
+    });
+    expect(copyArgs).toContain('-c:v');
+    expect(copyArgs).toContain('-c:a');
+    expect(copyArgs).not.toContain('libx264');
+  });
+
+  it('empirically transcodes a VP9+Opus WebM stream to a verified H.264+AAC MP4', async () => {
+    const ffmpeg = findBinary('ffmpeg');
+    const ffprobe = findBinary('ffprobe');
+    if (!ffmpeg || !ffprobe) return;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-transcode-mp4-'));
+    try {
+      const webmPath = path.join(tmpDir, 'source.webm');
+      const gen = await runFfmpeg(
+        ffmpeg,
+        [
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc=duration=2:size=320x180:rate=25',
+          '-f',
+          'lavfi',
+          '-i',
+          'sine=frequency=440:duration=2:sample_rate=48000',
+          '-c:v',
+          'libvpx-vp9',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '8',
+          '-c:a',
+          'libopus',
+          '-b:a',
+          '64k',
+          webmPath,
+        ],
+        new AbortController().signal,
+      );
+      expect(gen.code).toBe(0);
+
+      const webmProbe = await probe(ffprobe, webmPath);
+      const inputs: MuxInput[] = [{ file: webmPath, kind: 'muxed', probe: webmProbe }];
+      const choice = chooseContainer('mp4', inputs, undefined, { transcode: true });
+      expect(choice.ext).toBe('mp4');
+
+      const outPath = path.join(tmpDir, 'compat.mp4');
+      const args = buildMuxArgs({
+        inputs,
+        subtitles: [],
+        choice,
+        output: outPath,
+        title: 'Transcoded MP4',
+        transcode: true,
+      });
+      const res = await runFfmpeg(ffmpeg, args, new AbortController().signal);
+      expect(res.code).toBe(0);
+
+      const outProbe = await probe(ffprobe, outPath);
+      expect(analyzeProbe(outProbe, { video: true, audio: true, durationSec: 2 }).errors).toEqual([]);
+      expect(outProbe.streams.find((s) => s.codec_type === 'video')?.codec_name).toBe('h264');
+      expect(outProbe.streams.find((s) => s.codec_type === 'audio')?.codec_name).toBe('aac');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

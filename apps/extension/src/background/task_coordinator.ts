@@ -745,8 +745,16 @@ export class TaskCoordinator {
     layout?: DualStreamLayout,
   ): Promise<{ taskId: string }> {
     const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const requestedContainer = params.container || this.settings.container;
     const isAudioOnly =
-      (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
+      params.extractAudio === true ||
+      (params as { audioOnly?: boolean }).audioOnly === true ||
+      (params as { selectedQuality?: string }).selectedQuality === 'audio-only' ||
+      params.qualityId === 'audio-only' ||
+      requestedContainer === 'm4a' ||
+      requestedContainer === 'mp3';
+    const extractAudio = isAudioOnly;
+    const transcode = params.transcode === true && !extractAudio && !item.isLive;
     const selectedQuality = item.qualities.find((q) => q.id === params.qualityId) ?? item.qualities[0];
     const qualityLabel = isAudioOnly ? 'Audio' : selectedQuality?.label || 'Default';
     const safeBaseName = applyFilenameTemplate(this.settings.filenameTemplate, {
@@ -756,9 +764,12 @@ export class TaskCoordinator {
       site: siteFromPageUrl(item.pageUrl),
     });
 
-    // Determine engine
+    // Determine engine: route direct downloads to native companion whenever format override,
+    // audio extraction, or MP4 transcoding is requested, even if directViaChrome is enabled.
     const isDirect = item.kind === 'direct';
-    const engine: 'chrome' | 'native' = !isAudioOnly && isDirect && this.settings.directViaChrome ? 'chrome' : 'native';
+    const hasFormatOverride = params.container !== undefined && params.container !== 'auto';
+    const needsNative = isAudioOnly || transcode || hasFormatOverride;
+    const engine: 'chrome' | 'native' = !needsNative && isDirect && this.settings.directViaChrome ? 'chrome' : 'native';
 
     if (engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
       const fileName = this.chromeFileName(
@@ -835,6 +846,9 @@ export class TaskCoordinator {
     const tracks: NativeTrack[] = [];
 
     if (isAudioOnly) {
+      if (item.isLive) {
+        throw new Error('Audio extraction is not supported for live streams');
+      }
       const primaryAudio = selectedAudioTrack(item, params.audioId);
 
       if (item.kind === 'hls') {
@@ -843,22 +857,44 @@ export class TaskCoordinator {
           type: 'hls',
           url: audioUrl ?? item.url,
           ...(audioUrl && audioUrl !== item.url ? { audioUrl } : {}),
+          ...(!audioUrl && params.qualityId !== 'audio-only' && selectedQuality?.ref
+            ? { variantUrl: hlsVariantUrl(item, selectedQuality.ref) }
+            : {}),
           label: 'Audio',
           audioOnly: true,
         });
       } else if (item.kind === 'dash') {
-        if (item.hasVideo && !primaryAudio) {
+        if (primaryAudio) {
+          tracks.push({
+            type: 'dash',
+            url: item.url,
+            audioRepId: dashAudioRepId(item, primaryAudio.ref),
+            label: 'Audio',
+            audioOnly: true,
+          });
+        } else if (!item.hasVideo) {
+          // An audio-only DASH manifest has no renditions: the manifest itself is the audio source.
+          tracks.push({
+            type: 'dash',
+            url: item.url,
+            audioRepId: dashAudioRepId(item, selectedQuality?.ref),
+            label: 'Audio',
+            audioOnly: true,
+          });
+        } else if (item.hasAudio) {
+          // Muxed DASH stream: fall back to extracting audio from the muxed representation.
+          tracks.push({
+            type: 'dash',
+            url: item.url,
+            ...(params.qualityId !== 'audio-only' && selectedQuality?.ref
+              ? { videoRepId: dashVideoRepId(item, selectedQuality.ref) }
+              : {}),
+            label: 'Audio',
+            audioOnly: true,
+          });
+        } else {
           throw new Error('This stream has no separate audio track');
         }
-        // An audio-only DASH manifest has no renditions: the manifest itself is the audio source.
-        const audioRef = item.hasVideo ? primaryAudio?.ref : (selectedQuality?.ref ?? primaryAudio?.ref);
-        tracks.push({
-          type: 'dash',
-          url: item.url,
-          audioRepId: dashAudioRepId(item, audioRef),
-          label: 'Audio',
-          audioOnly: true,
-        });
       } else {
         const directAudioUrl = absoluteAudioUrl(item, primaryAudio?.ref);
         if (directAudioUrl) {
@@ -868,7 +904,7 @@ export class TaskCoordinator {
             label: 'Audio',
             audioOnly: true,
           });
-        } else if (!item.hasVideo) {
+        } else if (!item.hasVideo || item.hasAudio) {
           tracks.push({
             type: 'direct',
             url: item.url,
@@ -935,6 +971,8 @@ export class TaskCoordinator {
       },
       expectedDurationSec: item.durationSec,
       layout: layout || params.layout || item.layout || 'multi-track',
+      ...(extractAudio ? { extractAudio: true } : {}),
+      ...(transcode ? { transcode: true } : {}),
     };
 
     const task: DownloadTask = {

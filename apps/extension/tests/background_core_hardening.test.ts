@@ -880,7 +880,7 @@ describe('Background core hardening', () => {
       expect(client.startRequests()[0]?.headers.referer).toBe('not a valid url');
     });
 
-    it('uses audioOnly track intent for HLS and DASH and rejects direct video without a separate audio track', async () => {
+    it('uses audioOnly track intent for HLS and DASH, extracts audio from muxed direct video, and rejects video-only streams without audio', async () => {
       const client = new MockNativeClient();
       const coordinator = new TaskCoordinator(client as unknown as NativeClient);
       await coordinator.init();
@@ -903,7 +903,7 @@ describe('Background core hardening', () => {
       );
       await mediaStore.addMediaItem(
         makeMediaItem({
-          id: 'direct_video_no_audio',
+          id: 'direct_muxed_video',
           kind: 'direct',
           url: 'https://media.example.com/video.mp4',
           audioTracks: [],
@@ -911,11 +911,26 @@ describe('Background core hardening', () => {
           hasAudio: true,
         }),
       );
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'direct_video_no_audio',
+          kind: 'direct',
+          url: 'https://media.example.com/muted.mp4',
+          audioTracks: [],
+          hasVideo: true,
+          hasAudio: false,
+        }),
+      );
 
       await coordinator.startDownload({ itemId: 'hls_audio_only', qualityId: 'audio-only', audioId: 'audio_en' });
       await coordinator.startDownload({ itemId: 'dash_audio_only', qualityId: 'audio-only', audioId: 'audio_en' });
+      await coordinator.startDownload({
+        itemId: 'direct_muxed_video',
+        container: 'mp3',
+        extractAudio: true,
+      });
 
-      const [hlsRequest, dashRequest] = client.startRequests();
+      const [hlsRequest, dashRequest, directMp3Request] = client.startRequests();
       const hlsTrack = hlsRequest?.tracks[0];
       const dashTrack = dashRequest?.tracks[0];
 
@@ -936,9 +951,45 @@ describe('Background core hardening', () => {
       });
       expect(dashTrack && 'kind' in dashTrack).toBe(false);
 
+      expect(directMp3Request?.container).toBe('mp3');
+      expect(directMp3Request?.extractAudio).toBe(true);
+      expect(directMp3Request?.tracks[0]).toEqual({
+        type: 'direct',
+        url: 'https://media.example.com/video.mp4',
+        label: 'Audio',
+        audioOnly: true,
+      });
+
       await expect(
         coordinator.startDownload({ itemId: 'direct_video_no_audio', qualityId: 'audio-only' }),
       ).rejects.toThrow('This stream has no separate audio track');
+    });
+
+    it('routes direct downloads to native companion on format override or MP4 transcoding even when directViaChrome is true', async () => {
+      await chrome.storage.local.set({ settings: { ...DEFAULT_SETTINGS, directViaChrome: true, container: 'auto' } });
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'direct_webm',
+          kind: 'direct',
+          url: 'https://media.example.com/clip.webm',
+          audioTracks: [],
+          hasVideo: true,
+          hasAudio: true,
+        }),
+      );
+
+      await coordinator.startDownload({ itemId: 'direct_webm', container: 'mkv' });
+      await coordinator.startDownload({ itemId: 'direct_webm', container: 'mp4', transcode: true });
+
+      const [mkvReq, transcodeReq] = client.startRequests();
+      expect(mkvReq?.container).toBe('mkv');
+      expect(mkvReq?.transcode).toBeUndefined();
+      expect(transcodeReq?.container).toBe('mp4');
+      expect(transcodeReq?.transcode).toBe(true);
     });
   });
 
