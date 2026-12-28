@@ -54,14 +54,14 @@
           <h2 class="section-heading">Appearance</h2>
           <div class="setting-row">
             <div class="setting-info">
-              <label class="setting-label">Theme Mode</label>
+              <span id="label-theme-mode" class="setting-label">Theme Mode</span>
               <p class="setting-description">Follow your system appearance or select a persistent theme.</p>
             </div>
             <div
               id="theme-segmented"
               class="segmented-control"
               role="radiogroup"
-              aria-label="Theme"
+              aria-labelledby="label-theme-mode"
               style="width: 240px"
             >
               <button class="segment-btn active" data-theme="system" role="radio" aria-checked="true">System</button>
@@ -314,7 +314,7 @@
           <h2 class="section-heading">Mediasite Lecture Options</h2>
           <div class="setting-row">
             <div class="setting-info">
-              <label class="setting-label">Default Dual-Stream Layout</label>
+              <span id="label-mediasite-layout" class="setting-label">Default Dual-Stream Layout</span>
               <p class="setting-description">
                 Composition strategy for presentations featuring slides and camera feeds.
               </p>
@@ -323,7 +323,7 @@
               id="mediasite-layout-segmented"
               class="segmented-control mediasite-segmented"
               role="radiogroup"
-              aria-label="Default Multi-Stream Layout"
+              aria-labelledby="label-mediasite-layout"
             >
               <button class="segment-btn active" data-layout="side-by-side" role="radio" aria-checked="true">
                 Side-by-Side

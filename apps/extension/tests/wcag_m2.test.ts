@@ -363,6 +363,43 @@ describe('Milestone 2: WCAG 2.2 AA Accessibility & Visual Polish', () => {
       expect(htmlContent).toContain('aria-label="Insert title token"');
     });
 
+    it('links settings radiogroups to visible labels with aria-labelledby without aria-label overrides', () => {
+      const htmlPath = path.resolve(__dirname, '../src/settings/index.html');
+      const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+
+      expect(htmlContent).toMatch(
+        /<span[^>]*\bid="label-theme-mode"[^>]*class="setting-label"[^>]*>\s*Theme Mode\s*<\/span>/,
+      );
+      const themeRadiogroupMatch = htmlContent.match(/<div[^>]*\bid="theme-segmented"[^>]*>/);
+      expect(themeRadiogroupMatch).not.toBeNull();
+      expect(themeRadiogroupMatch![0]).toContain('role="radiogroup"');
+      expect(themeRadiogroupMatch![0]).toContain('aria-labelledby="label-theme-mode"');
+      expect(themeRadiogroupMatch![0]).not.toMatch(/\baria-label=/);
+
+      expect(htmlContent).toMatch(
+        /<span[^>]*\bid="label-mediasite-layout"[^>]*class="setting-label"[^>]*>\s*Default Dual-Stream Layout\s*<\/span>/,
+      );
+      const layoutRadiogroupMatch = htmlContent.match(/<div[^>]*\bid="mediasite-layout-segmented"[^>]*>/);
+      expect(layoutRadiogroupMatch).not.toBeNull();
+      expect(layoutRadiogroupMatch![0]).toContain('role="radiogroup"');
+      expect(layoutRadiogroupMatch![0]).toContain('aria-labelledby="label-mediasite-layout"');
+      expect(layoutRadiogroupMatch![0]).not.toMatch(/\baria-label=/);
+    });
+
+    it('verifies every label element in settings/index.html is associated with a form control', () => {
+      const htmlPath = path.resolve(__dirname, '../src/settings/index.html');
+      const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+
+      const labelMatches = [...htmlContent.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/gi)];
+      expect(labelMatches.length).toBeGreaterThan(0);
+
+      for (const [, attrs = '', innerHtml = ''] of labelMatches) {
+        const hasForAttr = /\bfor="[^"]+"/i.test(attrs);
+        const hasNestedControl = /<(input|select|textarea|button|meter|output|progress)\b/i.test(innerHtml);
+        expect(hasForAttr || hasNestedControl).toBe(true);
+      }
+    });
+
     it('verifies user-select is enabled on popup body and media text elements', () => {
       const popupCssPath = path.resolve(__dirname, '../src/popup/style.css');
       const popupCss = fs.readFileSync(popupCssPath, 'utf8');
