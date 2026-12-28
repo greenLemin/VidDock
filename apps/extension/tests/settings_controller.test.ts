@@ -32,6 +32,7 @@ interface MockElement {
   hasAttribute: (name: string) => boolean;
   addEventListener: (event: string, fn: (e?: unknown) => void) => void;
   dispatchEvent: (event: { type: string }) => void;
+  scrollIntoView?: ReturnType<typeof vi.fn>;
 }
 
 function createMockElement(id = '', tagName = 'div'): MockElement {
@@ -90,6 +91,7 @@ function createMockElement(id = '', tagName = 'div'): MockElement {
       const list = listeners.get(event.type) || [];
       for (const fn of list) fn(event);
     },
+    scrollIntoView: vi.fn(),
   };
 
   return el;
@@ -119,6 +121,9 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'diag-output-dir',
       'diag-ffmpeg',
       'diag-ffprobe',
+      'companion',
+      'companion-cache',
+      'companion-ffmpeg-setup',
       'companion-help-box',
       'companion-platform-text',
       'ffmpeg-warning-banner',
@@ -223,12 +228,14 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const badge = elements.get('companion-badge')!;
     const statusText = elements.get('companion-status-text')!;
     const ffmpegWarning = elements.get('ffmpeg-warning-banner')!;
+    const helpBox = elements.get('companion-help-box')!;
     const ffmpegDiag = elements.get('diag-ffmpeg')!;
     const ffprobeDiag = elements.get('diag-ffprobe')!;
 
     expect(badge.classList.contains('status-warning')).toBe(true);
     expect(statusText.textContent).toBe('FFmpeg Missing - Remuxing Disabled');
     expect(ffmpegWarning.classList.contains('hidden')).toBe(false);
+    expect(helpBox.classList.contains('hidden')).toBe(false);
     expect(ffmpegDiag.textContent).toBe('Not found');
     expect(ffprobeDiag.textContent).toBe('Not found');
   });
@@ -635,5 +642,68 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('includes valid recovery anchors #companion, #companion-ffmpeg-setup, #companion-cache, and #pref-output-dir in settings HTML', () => {
+    const htmlPath = path.resolve(__dirname, '../src/settings/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+    expect(htmlContent).toContain('id="companion"');
+    expect(htmlContent).toContain('id="companion-ffmpeg-setup"');
+    expect(htmlContent).toContain('id="companion-cache"');
+    expect(htmlContent).toContain('id="pref-output-dir"');
+  });
+
+  it('keeps #companion-help-box visible when connected without ffprobe and hides it when both tools are present', () => {
+    const controller = new SettingsController();
+    const helpBox = elements.get('companion-help-box')!;
+    helpBox.classList.add('hidden');
+
+    controller.renderNativeStatus({
+      connected: true,
+      version: '1.1.0',
+      platform: 'darwin',
+      ffmpeg: '/opt/homebrew/bin/ffmpeg',
+      ffprobe: undefined,
+    });
+    expect(helpBox.classList.contains('hidden')).toBe(false);
+
+    controller.renderNativeStatus({
+      connected: true,
+      version: '1.1.0',
+      platform: 'darwin',
+      ffmpeg: '/opt/homebrew/bin/ffmpeg',
+      ffprobe: '/opt/homebrew/bin/ffprobe',
+    });
+    expect(helpBox.classList.contains('hidden')).toBe(true);
+  });
+
+  it('scrolls to and highlights the requested hash anchor after async init completes', async () => {
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = {
+      location: { hash: '#companion-cache' },
+      addEventListener: vi.fn(),
+      matchMedia: () => ({ matches: false }),
+    };
+
+    try {
+      vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+        const type = (msg as { type?: string }).type;
+        if (type === 'getSettings') return { ok: true, data: { ...DEFAULT_SETTINGS } };
+        if (type === 'nativeStatus') {
+          return { ok: true, data: { connected: true, ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' } };
+        }
+        if (type === 'cacheInfo') return { ok: true, data: { bytes: 1024 } };
+        return { ok: true };
+      });
+
+      const controller = new SettingsController();
+      await controller.init();
+
+      const cacheAnchor = elements.get('companion-cache')!;
+      expect(cacheAnchor.classList.contains('anchor-highlight')).toBe(true);
+      expect(cacheAnchor.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
   });
 });
