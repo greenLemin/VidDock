@@ -378,6 +378,7 @@ export class HttpClient {
         const cause = (e as { cause?: { code?: string } }).cause;
         throw new HttpError(`Network error: ${cause?.code ?? (e as Error).message}`, undefined, 'NETWORK', true);
       }
+      ctx.touch();
       if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
         const next = new URL(res.headers.get('location') as string, url).toString();
         if (!/^https?:/i.test(next))
@@ -678,6 +679,7 @@ export class HttpClient {
             etag: responseEtag,
             lastModified: responseLastModified,
           });
+          ctx.touch();
 
           const counter = new Transform({
             transform(chunk: Buffer, _enc, cb) {

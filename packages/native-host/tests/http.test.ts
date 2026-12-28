@@ -130,6 +130,32 @@ describe('packages/native-host: http.ts', () => {
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '1000' });
         res.write(Buffer.from('START'));
         // Never finish: the client must abort on inactivity, not on an absolute deadline.
+      } else if (pathname === '/slow-headers-file') {
+        let closed = false;
+        const timers: NodeJS.Timeout[] = [];
+        res.on('close', () => {
+          closed = true;
+          for (const t of timers) clearTimeout(t);
+        });
+        timers.push(
+          setTimeout(() => {
+            if (closed || res.destroyed) return;
+            res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '64' });
+            res.flushHeaders();
+            timers.push(
+              setTimeout(() => {
+                if (closed || res.destroyed) return;
+                res.write(Buffer.from('A'.repeat(32)));
+                timers.push(
+                  setTimeout(() => {
+                    if (closed || res.destroyed) return;
+                    res.end(Buffer.from('B'.repeat(32)));
+                  }, 30),
+                );
+              }, 100),
+            );
+          }, 100),
+        );
       } else if (pathname === '/etag-change') {
         serveRanged(req, res, { etag: '"new"' });
       } else if (pathname === '/etag-stable') {
@@ -533,6 +559,20 @@ describe('packages/native-host: http.ts', () => {
     expect(size).toBe(8 * 32);
     expect(fs.readFileSync(dest)).toEqual(Buffer.from('P'.repeat(32 * 8)));
     expect(Date.now() - started).toBeGreaterThan(150);
+  });
+
+  it('resets the idle timer when response headers arrive before the first chunk', async () => {
+    // Headers arrive after 100ms, first body chunk arrives 100ms later (200ms > 150ms combined),
+    // but neither gap exceeds the 150ms idle threshold.
+    const client = new HttpClient({}, { ...defaultOptions }, { downloadTimeoutMs: 150 });
+    const dest = path.join(tmpDir, 'slow-headers-download.bin');
+    const size = await client.downloadToFile(
+      { url: `${serverUrl}/slow-headers-file` },
+      dest,
+      new AbortController().signal,
+    );
+    expect(size).toBe(64);
+    expect(fs.readFileSync(dest)).toEqual(Buffer.from(`${'A'.repeat(32)}${'B'.repeat(32)}`));
   });
 
   it('aborts a stalled stream after the inactivity threshold', async () => {
