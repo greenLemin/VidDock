@@ -1254,4 +1254,160 @@ seg_init_0.ts
     },
     30_000,
   );
+
+  it('ProgressTracker allocates weighted stages (0-85% download, 85-95% processing, 95-99% verifying, 100% completed)', () => {
+    const tracker = new ProgressTracker();
+    tracker.weightedStages = true;
+    tracker.segTotal = 10;
+    tracker.segDone = 5;
+    expect(tracker.snapshot(false, Date.now(), 'downloading').percent).toBe(42.5);
+
+    tracker.segDone = 10;
+    expect(tracker.snapshot(false, Date.now(), 'downloading').percent).toBe(85);
+    expect(tracker.snapshot(true, Date.now(), 'downloading').percent).toBe(85);
+
+    tracker.processFraction = 0;
+    expect(tracker.snapshot(true, Date.now(), 'processing').percent).toBe(85);
+    tracker.processFraction = 0.5;
+    expect(tracker.snapshot(true, Date.now(), 'processing').percent).toBe(90);
+    tracker.processFraction = 1;
+    expect(tracker.snapshot(true, Date.now(), 'processing').percent).toBe(95);
+
+    tracker.verifyFraction = 0;
+    expect(tracker.snapshot(true, Date.now(), 'verifying').percent).toBe(95);
+    tracker.verifyFraction = 1;
+    expect(tracker.snapshot(true, Date.now(), 'verifying').percent).toBe(99);
+
+    expect(tracker.snapshot(true, Date.now(), 'completed').percent).toBe(100);
+  });
+
+  it('ProgressTracker emits percent 0 during processing/verifying when duration is unknown', () => {
+    const tracker = new ProgressTracker();
+    tracker.weightedStages = true;
+    tracker.postProcessIndeterminate = true;
+    tracker.totalBytes = 10_000;
+    tracker.bytes = 5_000;
+    expect(tracker.snapshot(false, Date.now(), 'downloading').percent).toBe(42.5);
+    expect(tracker.snapshot(true, Date.now(), 'processing').percent).toBe(0);
+    expect(tracker.snapshot(true, Date.now(), 'verifying').percent).toBe(0);
+    expect(tracker.snapshot(true, Date.now(), 'completed').percent).toBe(100);
+  });
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'DownloadJob passes -progress pipe:1 and advances percent monotonically from 85% to 95% during processing and 100% on completed',
+    async () => {
+      const root = await ensureFixtures();
+      const mediaServer = new TestServer(root);
+      await mediaServer.start();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-ffmpeg-prog-'));
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+
+      const updates: TaskInfo[] = [];
+      let capturedArgs: string[] = [];
+
+      const req: NativeDownloadRequest = {
+        taskId: 'job_ffmpeg_progress_1',
+        title: 'Progress Test',
+        fileName: 'progress_test',
+        container: 'mp4',
+        subtitles: [],
+        subtitleMode: 'none',
+        headers: {},
+        outputDir: outDir,
+        tracks: [{ type: 'hls', url: `${mediaServer.url}/hls/v120/index.m3u8` }],
+        options: { maxRetries: 1, retryBaseMs: 10, segmentConcurrency: 2 },
+      };
+
+      const job = new DownloadJob(req, {
+        workRoot: tmpDir,
+        ffmpeg: ffmpegBin,
+        ffprobe: ffprobeBin,
+        runFfmpeg: async (bin, args, signal, onProgress) => {
+          capturedArgs = args;
+          // Simulate monotonic FFmpeg progress output over the 6s fixture.
+          onProgress?.(1.5);
+          onProgress?.(3.0);
+          onProgress?.(4.5);
+          onProgress?.(6.0);
+          const { runFfmpeg: realRun } = await import('../src/ffmpeg.ts');
+          return realRun(bin, args, signal);
+        },
+        onUpdate: (info) => updates.push(structuredClone(info)),
+      });
+
+      try {
+        await job.run();
+        expect(job.state).toBe('completed');
+        expect(capturedArgs.slice(0, 2)).toEqual(['-progress', 'pipe:1']);
+
+        const processingPercents = updates.filter((u) => u.state === 'processing').map((u) => u.progress.percent);
+        expect(processingPercents.length).toBeGreaterThanOrEqual(3);
+        expect(processingPercents[0]).toBe(85);
+        expect(processingPercents[processingPercents.length - 1]).toBe(95);
+        for (let i = 1; i < processingPercents.length; i++) {
+          expect(processingPercents[i]).toBeGreaterThanOrEqual(processingPercents[i - 1]!);
+        }
+
+        const verifyingPercents = updates.filter((u) => u.state === 'verifying').map((u) => u.progress.percent);
+        expect(verifyingPercents.length).toBeGreaterThanOrEqual(1);
+        expect(verifyingPercents.every((p) => p >= 95 && p <= 99)).toBe(true);
+
+        const nonCompleted100 = updates.filter((u) => u.state !== 'completed' && u.progress.percent >= 100);
+        expect(nonCompleted100).toEqual([]);
+        expect(job.info.progress.percent).toBe(100);
+      } finally {
+        await mediaServer.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
+    'DownloadJob merges subtitle download warnings with container/verification warnings instead of overwriting them',
+    async () => {
+      const root = await ensureFixtures();
+      const mediaServer = new TestServer(root);
+      await mediaServer.start();
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-job-warnings-merge-'));
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      process.env.VIDDOCK_ALLOWED_ROOT = tmpDir;
+
+      const req: NativeDownloadRequest = {
+        taskId: 'job_warnings_merge_1',
+        title: 'Warnings Merge Test',
+        fileName: 'warnings_merge',
+        // Requesting webm for h264/aac forces a container fallback warning ("Saved as MKV: ...").
+        container: 'webm',
+        subtitles: [{ label: 'English', language: 'en', url: `${serverUrl}/missing-subtitle.vtt` }],
+        subtitleMode: 'separate',
+        headers: {},
+        outputDir: outDir,
+        tracks: [{ type: 'hls', url: `${mediaServer.url}/hls/v120/index.m3u8` }],
+        options: { maxRetries: 0, retryBaseMs: 10, segmentConcurrency: 2 },
+      };
+
+      const job = new DownloadJob(req, {
+        workRoot: tmpDir,
+        ffmpeg: ffmpegBin,
+        ffprobe: ffprobeBin,
+        onUpdate: () => {},
+      });
+
+      try {
+        await job.run();
+        expect(job.state).toBe('completed');
+        const warnings = job.info.warnings ?? [];
+        expect(warnings.some((w) => w.includes('Subtitle "English" could not be downloaded'))).toBe(true);
+        expect(warnings.some((w) => w.includes('Saved as MKV'))).toBe(true);
+      } finally {
+        await mediaServer.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });

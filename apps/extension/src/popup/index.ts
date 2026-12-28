@@ -543,6 +543,7 @@ export class PopupController {
           taskId?: string;
           tabId?: number;
           item?: MediaItem;
+          native?: NativeStatus;
         }) => {
           // Ignore late messages from a port that already disconnected.
           if (this.uiPort !== port) return;
@@ -553,7 +554,20 @@ export class PopupController {
 
           if (msg.type === 'snapshot' && Array.isArray(msg.tasks) && this.state) {
             this.state.tasks = msg.tasks;
+            if (msg.native) {
+              this.state.native = msg.native;
+              this.renderHostStatus(msg.native);
+              this.renderMediaList();
+            }
             this.renderTasksDock();
+          } else if (msg.type === 'native.status' && msg.native) {
+            if (this.state) {
+              this.state.native = msg.native;
+            }
+            this.renderHostStatus(msg.native);
+            if (this.state) {
+              this.renderMediaList();
+            }
           } else if (msg.type === 'task.update' && msg.task && this.state) {
             const idx = this.state.tasks.findIndex((t) => t.id === msg.task!.id);
             if (idx >= 0) {
@@ -636,6 +650,7 @@ export class PopupController {
       if (res && res.ok && res.data) {
         if (this.state) this.state.native = res.data;
         this.renderHostStatus(res.data);
+        if (this.state) this.renderMediaList();
       }
     } catch {
       // Keep the last known status; the next interval retries.
@@ -856,17 +871,27 @@ export class PopupController {
     this.updateBatchSelectionUI();
   }
 
+  itemNeedsCompanion(item: MediaItem): boolean {
+    if (this.state?.native === undefined || this.state.native.connected) {
+      return false;
+    }
+    if (item.source === 'mediasite') {
+      return true;
+    }
+    return item.kind !== 'direct' || !this.state.settings?.directViaChrome || Boolean(item.isLive);
+  }
+
   getDownloadableIds(): string[] {
     if (!this.state?.items) return [];
     const { mediasiteGroups, otherItems } = groupMediaItems(this.state.items);
     const ids: string[] = [];
     for (const item of otherItems) {
-      if (!item.unsupportedReason) {
+      if (!item.unsupportedReason && !this.itemNeedsCompanion(item)) {
         ids.push(item.id);
       }
     }
     for (const [groupId, gItems] of mediasiteGroups.entries()) {
-      if (!gItems.some((i) => i.unsupportedReason)) {
+      if (!gItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
         ids.push(groupId);
       }
     }
@@ -927,6 +952,8 @@ export class PopupController {
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
       dualStreamLayout: settings?.dualStreamLayout,
+      directViaChrome: settings?.directViaChrome,
+      nativeConnected: this.state.native?.connected,
       activeLiveTaskIds: (this.state.tasks || [])
         .filter((task) => task.isLive && isActive(task.state))
         .map((task) => task.id),
@@ -1394,7 +1421,7 @@ export class PopupController {
     innerHTML: string;
     ariaLabel: string;
     focusItemId: string;
-    onDownload: () => Promise<void>;
+    onDownload: () => Promise<unknown>;
   }): HTMLButtonElement {
     const btnDownload = document.createElement('button');
     btnDownload.type = 'button';
@@ -1441,7 +1468,7 @@ export class PopupController {
       this.createCardTopRow({
         selectionId: item.id,
         checkboxAriaLabel: `Select ${item.title} for download`,
-        showCheckbox: showSelection && !item.unsupportedReason,
+        showCheckbox: showSelection && !item.unsupportedReason && !this.itemNeedsCompanion(item),
         badgeClassName: `badge-stream badge-${item.kind === 'hls' ? 'hls' : item.kind === 'dash' ? 'dash' : item.source === 'mediasite' ? 'mediasite' : 'direct'}`,
         badgeText: item.source === 'mediasite' ? 'Mediasite' : item.kind.toUpperCase(),
         isLive: item.isLive,
@@ -1611,11 +1638,7 @@ export class PopupController {
     }
 
     // Download / Record Button
-    const needsCompanion = Boolean(
-      this.state?.native !== undefined &&
-      !this.state.native.connected &&
-      (item.kind !== 'direct' || !this.state.settings?.directViaChrome || item.isLive),
-    );
+    const needsCompanion = this.itemNeedsCompanion(item);
 
     card.appendChild(
       this.createPrimaryDownloadButton({
@@ -1640,12 +1663,13 @@ export class PopupController {
 
     // Top Row: Checkbox, Stream Badge and Duration
     const isUnsupported = items.some((i) => i.unsupportedReason);
+    const groupNeedsCompanion = items.some((i) => this.itemNeedsCompanion(i));
     const maxDuration = Math.max(...items.map((i) => i.durationSec || 0));
     card.appendChild(
       this.createCardTopRow({
         selectionId: groupId,
         checkboxAriaLabel: `Select ${groupId} presentation for download`,
-        showCheckbox: showSelection && !isUnsupported,
+        showCheckbox: showSelection && !isUnsupported && !groupNeedsCompanion,
         badgeClassName: 'badge-stream badge-mediasite',
         badgeText: 'Mediasite',
         durationSec: maxDuration,
@@ -1720,7 +1744,7 @@ export class PopupController {
 
     // Download Button
     const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
-    const needsCompanion = this.state?.native !== undefined && !this.state.native.connected;
+    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
     card.appendChild(
       this.createPrimaryDownloadButton({
         unsupportedReason: unsupported,
@@ -1883,7 +1907,7 @@ export class PopupController {
     } else {
       taskCountEl.textContent = `${queuedTasks.length} Queued Task${queuedTasks.length > 1 ? 's' : ''}`;
       speedEl.textContent = 'Queued';
-      progressFill.className = 'progress-fill';
+      progressFill.className = 'progress-fill queued';
       progressFill.style.width = '0%';
       progressTrack?.setAttribute('aria-valuenow', '0');
       progressTrack?.setAttribute('aria-valuetext', 'Queued');
@@ -1909,20 +1933,33 @@ export class PopupController {
     try {
       const { mediasiteGroups, otherItems } = groupMediaItems(this.state.items || []);
 
+      let queuedCount = 0;
+      let failedCount = 0;
+
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
-        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason)) {
-          await this.downloadMediasiteGroup(groupId, groupItems);
+        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
+          const result = await this.downloadMediasiteGroup(groupId, groupItems);
+          if (result.ok) queuedCount += 1;
+          else failedCount += 1;
         }
       }
 
       for (const item of otherItems) {
-        if (targetIds.includes(item.id) && !item.unsupportedReason) {
-          await this.downloadMediaItem(item);
+        if (targetIds.includes(item.id) && !item.unsupportedReason && !this.itemNeedsCompanion(item)) {
+          const result = await this.downloadMediaItem(item);
+          if (result.ok) queuedCount += 1;
+          else failedCount += 1;
         }
       }
 
       if (btnDownloadAll) {
-        btnDownloadAll.textContent = 'All Queued';
+        if (failedCount === 0 && queuedCount > 0) {
+          btnDownloadAll.textContent = 'All Queued';
+        } else if (queuedCount > 0 && failedCount > 0) {
+          btnDownloadAll.textContent = `Queued ${queuedCount}, ${failedCount} Failed`;
+        } else {
+          btnDownloadAll.textContent = 'Failed to Queue';
+        }
         this.scheduleTimer(() => {
           this.isDownloadingAll = false;
           this.updateBatchSelectionUI();
@@ -1971,7 +2008,7 @@ export class PopupController {
     formatError: (error?: string) => string;
     formatException: (err: unknown) => string;
     onSuccess?: (taskId?: string) => void;
-  }): Promise<void> {
+  }): Promise<{ ok: boolean; error?: string }> {
     const { btnDownload } = options;
     if (btnDownload) {
       btnDownload.disabled = true;
@@ -1988,19 +2025,26 @@ export class PopupController {
           btnDownload.textContent = options.successLabel;
         }
         options.onSuccess?.(res.data?.taskId);
-      } else if (btnDownload) {
-        btnDownload.textContent = options.formatError(res?.error);
-        btnDownload.disabled = false;
+        return { ok: true };
+      } else {
+        const buttonMessage = options.formatError(res?.error);
+        if (btnDownload) {
+          btnDownload.textContent = buttonMessage;
+          btnDownload.disabled = false;
+        }
+        return { ok: false, error: res?.error || buttonMessage };
       }
     } catch (err: unknown) {
+      const buttonMessage = options.formatException(err);
       if (btnDownload) {
-        btnDownload.textContent = options.formatException(err);
+        btnDownload.textContent = buttonMessage;
         btnDownload.disabled = false;
       }
+      return { ok: false, error: err instanceof Error ? err.message : buttonMessage };
     }
   }
 
-  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<void> {
+  private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<{ ok: boolean; error?: string }> {
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
@@ -2045,7 +2089,7 @@ export class PopupController {
       params.selectedSubtitles = selectedSubtitle;
     }
 
-    await this.executeStartDownload({
+    return this.executeStartDownload({
       btnDownload,
       params,
       startingLabel: item.isLive ? 'Starting stream capture...' : 'Starting...',
@@ -2069,7 +2113,11 @@ export class PopupController {
     });
   }
 
-  private async downloadMediasiteGroup(presentationId: string, items: MediaItem[], card?: HTMLElement): Promise<void> {
+  private async downloadMediasiteGroup(
+    presentationId: string,
+    items: MediaItem[],
+    card?: HTMLElement,
+  ): Promise<{ ok: boolean; error?: string }> {
     const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
     const targetCard =
       card ||
@@ -2109,7 +2157,7 @@ export class PopupController {
       ...(mediasiteSubtitleIds !== undefined ? { subtitleIds: mediasiteSubtitleIds } : {}),
     };
 
-    await this.executeStartDownload({
+    return this.executeStartDownload({
       btnDownload,
       params,
       startingLabel: 'Starting...',
