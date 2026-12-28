@@ -19,7 +19,7 @@ import {
   UserFacingError,
 } from './plans.ts';
 import type { AssembleResult, Part, StreamPlan, TrackPlan } from './plans.ts';
-import { PathError, resolveOutputDir } from './framing.ts';
+import { PathError, redactLocalPaths, resolveOutputDir } from './framing.ts';
 import { verifyOutput } from './verify.ts';
 
 export interface JobContext {
@@ -329,8 +329,8 @@ export class DownloadJob {
       const size = (await fs.promises.stat(outputPath)).size;
       this.tracker.stage = 'Done';
       this.downloadDone = true;
-      this.setState('completed', { outputPath, outputBytes: size });
       await this.cleanup();
+      this.setState('completed', { outputPath, outputBytes: size });
     } catch (e) {
       // A stop that produced a preserved capture no longer taints later post-processing failures:
       // the download signal stays aborted with reason "stop", but genuine FFmpeg/probe errors must be
@@ -358,7 +358,7 @@ export class DownloadJob {
       } else if (e instanceof AbortedError) {
         this.setState('paused');
       } else {
-        const { message, code } = describeError(e);
+        const { message, code } = describeError(e, this.ctx.workRoot);
         this.setState('failed', { error: message, errorCode: code });
       }
     } finally {
@@ -370,7 +370,7 @@ export class DownloadJob {
   private async pipeline(signal: AbortSignal): Promise<string> {
     const req = this.req;
     const outDir = resolveOutputDir(req.outputDir);
-    await fs.promises.mkdir(this.workDir, { recursive: true });
+    await fs.promises.mkdir(this.workDir, { recursive: true, mode: 0o700 });
 
     const ffmpeg = this.ctx.ffmpeg ?? findBinary('ffmpeg');
     const ffprobe = this.ctx.ffprobe ?? findBinary('ffprobe');
@@ -556,7 +556,8 @@ export class DownloadJob {
       };
       const r = await (this.ctx.runFfmpeg ?? runFfmpeg)(ffmpeg as string, args, procSignal, onFfmpegProgress);
       if (r.code !== 0) {
-        throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${lastLine(r.stderr)}`, 'FFMPEG_FAILED');
+        const detail = redactLocalPaths(lastLine(r.stderr), { workRoot: this.ctx.workRoot });
+        throw new UserFacingError(`FFmpeg failed (exit ${r.code}): ${detail}`, 'FFMPEG_FAILED');
       }
       if (!this.tracker.postProcessIndeterminate && this.tracker.processFraction < 1) {
         this.tracker.processFraction = 1;
@@ -582,6 +583,7 @@ export class DownloadJob {
           skippedSegments: finalSkipped,
         },
         procSignal,
+        this.ctx.workRoot,
       );
       warnings = [...warnings, ...v.warnings];
     } else {
@@ -636,7 +638,7 @@ export class DownloadJob {
     const out: MuxSubtitle[] = [];
     if (this.req.subtitleMode === 'none') return out;
     const dir = path.join(this.workDir, 'subs');
-    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
     let idx = 0;
     for (const sub of this.req.subtitles) {
       const file = path.join(dir, `${idx++}.vtt`);
@@ -645,7 +647,7 @@ export class DownloadJob {
         const vtt = /^\s*#EXTM3U/.test(text)
           ? await this.mergeVttPlaylist(text, sub.url, client, signal)
           : normalizeVtt(text);
-        await fs.promises.writeFile(file, vtt);
+        await fs.promises.writeFile(file, vtt, { mode: 0o600 });
         out.push({ file, language: sub.language, label: sub.label });
       } catch (e) {
         if (e instanceof AbortedError) throw e;
@@ -1187,19 +1189,20 @@ function normalizeVtt(s: string): string {
   return 'WEBVTT\n\n' + t.replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2');
 }
 
-export function describeError(e: unknown): { message: string; code: string } {
-  if (e instanceof UserFacingError) return { message: e.message, code: e.code };
-  if (e instanceof PathError) return { message: e.message, code: e.code };
+export function describeError(e: unknown, workRoot?: string): { message: string; code: string } {
+  const redact = (s: string) => redactLocalPaths(s, { workRoot });
+  if (e instanceof UserFacingError) return { message: redact(e.message), code: e.code };
+  if (e instanceof PathError) return { message: redact(e.message), code: e.code };
   if (e instanceof HttpError) {
     const hint =
       e.status === 401 || e.status === 403
         ? ' Your session may have expired: reopen the video page and try again.'
         : '';
-    return { message: `${e.message}.${hint}`.replace(/\.\./g, '.'), code: e.code };
+    return { message: redact(`${e.message}.${hint}`.replace(/\.\./g, '.')), code: e.code };
   }
   const code = (e as { code?: string }).code;
   if (code === 'ENOSPC') return { message: 'The disk is full.', code: 'DISK_FULL' };
   if (code === 'EACCES' || code === 'EPERM')
     return { message: 'Permission denied writing to the output folder.', code: 'PATH_ERROR' };
-  return { message: (e as Error)?.message ?? String(e), code: 'ERROR' };
+  return { message: redact((e as Error)?.message ?? String(e)), code: 'ERROR' };
 }
