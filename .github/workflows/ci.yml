@@ -163,11 +163,11 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npm run test:unit
-
       - name: Build extension & host
         run: npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
 
       - name: Build release packages
         run: npm run package

@@ -103,11 +103,14 @@ interface EncryptedHlsFixture {
   iv: Buffer;
 }
 
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
 function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   const dir = tempDir('aes-map');
   const fragPath = path.join(dir, 'frag.mp4');
   execFileSync(
-    'ffmpeg',
+    ffmpegBin ?? 'ffmpeg',
     [
       '-hide_banner',
       '-loglevel',
@@ -168,7 +171,7 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+describe.skipIf(!ffmpegBin || !ffprobeBin)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
   let fixture: EncryptedHlsFixture;
   beforeAll(() => {
     fixture = createEncryptedFmp4Fixture();
