@@ -303,6 +303,12 @@ input:checked + .slider:before {
   box-shadow: 0 0 0 2px var(--status-red-bg);
 }
 
+.glass-input[aria-invalid='true']:focus,
+.glass-input[aria-invalid='true']:focus-visible {
+  border-color: var(--status-red);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
 /* Token Chips */
 .token-chips {
   display: flex;
@@ -337,6 +343,13 @@ input:checked + .slider:before {
 .token-chip:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+@media (forced-colors: active) {
+  .token-chip:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 
 /* Preview Box */

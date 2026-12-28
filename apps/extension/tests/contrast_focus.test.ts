@@ -354,4 +354,75 @@ describe('TASK-P1-05: WCAG 2.1 AA Contrast Ratios & Focus Rings', () => {
     expect(popupCss).toMatch(/#btn-download-all\s*\{[^}]*white-space:\s*nowrap;/);
     expect(popupCss).toMatch(/\.btn-text-action\s*\{[^}]*white-space:\s*nowrap;/);
   });
+
+  it('preserves >= 3:1 focus rings on invalid inputs and adds forced-colors outlines on token chips', () => {
+    const settingsCssPath = path.resolve(__dirname, '../src/settings/style.css');
+    const settingsCss = fs.readFileSync(settingsCssPath, 'utf8');
+
+    // Invalid glass inputs must preserve the red error border while restoring var(--accent-ring) on focus
+    expect(settingsCss).toMatch(
+      /\.glass-input\[aria-invalid='true'\]:focus,\s*\.glass-input\[aria-invalid='true'\]:focus-visible\s*\{[^}]*border-color:\s*var\(--status-red\);[^}]*box-shadow:\s*0 0 0 2px var\(--accent-ring\);/,
+    );
+
+    // Token chips must have a forced-colors: active Highlight outline fallback
+    const forcedColorsBlocks = [
+      ...settingsCss.matchAll(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/g),
+    ].map((m) => m[1] ?? '');
+    expect(
+      forcedColorsBlocks.some((block) =>
+        /\.token-chip:focus-visible\s*\{[^}]*outline:\s*2px solid Highlight;[^}]*outline-offset:\s*2px;/.test(block),
+      ),
+    ).toBe(true);
+  });
+
+  it('verifies segmented control container and active state borders achieve >= 3:1 non-text contrast', () => {
+    // Segmented control uses --border-control, inactive segments reserve 1px border, active pill uses --border-focus
+    expect(componentsCss).toMatch(/\.segmented-control\s*\{[^}]*border:\s*1px solid var\(--border-control\);/);
+    expect(componentsCss).toMatch(/\.segment-btn\s*\{[^}]*border:\s*1px solid transparent;/);
+    expect(componentsCss).toMatch(/\.segment-btn\.active\s*\{[^}]*border-color:\s*var\(--border-focus\);/);
+
+    // Forced-colors fallback keeps active pill visible
+    const forcedColorsBlock = /@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/.exec(componentsCss);
+    expect(forcedColorsBlock).not.toBeNull();
+    expect(forcedColorsBlock![1]).toMatch(/\.segment-btn\.active\s*\{[^}]*border:\s*1px solid Highlight;/);
+
+    // Verify --border-control reaches >= 3.0:1 across light and dark surfaces
+    const borderControlMatch =
+      /--border-control:\s*light-dark\(rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\),\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)\);/.exec(
+        tokensCss,
+      );
+    expect(borderControlMatch).not.toBeNull();
+    const lightCtrl = {
+      r: parseInt(borderControlMatch![1]!, 10),
+      g: parseInt(borderControlMatch![2]!, 10),
+      b: parseInt(borderControlMatch![3]!, 10),
+      a: parseFloat(borderControlMatch![4]!),
+    };
+    const darkCtrl = {
+      r: parseInt(borderControlMatch![5]!, 10),
+      g: parseInt(borderControlMatch![6]!, 10),
+      b: parseInt(borderControlMatch![7]!, 10),
+      a: parseFloat(borderControlMatch![8]!),
+    };
+
+    // Verify --border-focus reaches >= 3.0:1 across light and dark surfaces
+    const borderFocusMatch = /--border-focus:\s*light-dark\(\s*(#[0-9a-fA-F]{6})\s*,\s*(#[0-9a-fA-F]{6})\s*\);/.exec(
+      tokensCss,
+    );
+    expect(borderFocusMatch).not.toBeNull();
+    const lightFocus = borderFocusMatch![1]!;
+    const darkFocus = borderFocusMatch![2]!;
+
+    for (const bg of ['#ffffff', '#f5f5f7', '#f2f2f7']) {
+      const blendedCtrl = compositeRgbaOverHex(lightCtrl.r, lightCtrl.g, lightCtrl.b, lightCtrl.a, bg);
+      expect(contrastRatio(blendedCtrl, bg)).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(lightFocus, bg)).toBeGreaterThanOrEqual(3.0);
+    }
+
+    for (const bg of ['#000000', '#1c1c1e', '#2c2c2e']) {
+      const blendedCtrl = compositeRgbaOverHex(darkCtrl.r, darkCtrl.g, darkCtrl.b, darkCtrl.a, bg);
+      expect(contrastRatio(blendedCtrl, bg)).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(darkFocus, bg)).toBeGreaterThanOrEqual(3.0);
+    }
+  });
 });
