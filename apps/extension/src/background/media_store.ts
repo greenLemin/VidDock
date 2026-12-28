@@ -163,6 +163,22 @@ function isPhantomBlob(item: MediaItem): boolean {
   return item.url.startsWith('blob:') || Boolean(item.unsupportedReason?.toLowerCase().includes('blob'));
 }
 
+function getPropagatableDrmReason(item: MediaItem): string | undefined {
+  const reason = item.unsupportedReason?.trim();
+  if (!reason) return undefined;
+  if (reason.toLowerCase().includes('blob')) return undefined;
+  return reason;
+}
+
+function matchesFrame(a: MediaItem, b: MediaItem): boolean {
+  const frameA = (a as StoredMediaItem).frameId;
+  const frameB = (b as StoredMediaItem).frameId;
+  if (frameA !== undefined && frameB !== undefined) {
+    return frameA === frameB;
+  }
+  return true;
+}
+
 export class TabMediaStore {
   private memoryCache = new Map<number, Map<string, MediaItem>>();
   /** Per-tab mutation queue: every write for a tab runs strictly after the previous one settles. */
@@ -273,17 +289,37 @@ export class TabMediaStore {
     // Phantom blob suppression:
     let removedPhantoms = false;
     if (item.kind === 'hls' || item.kind === 'dash') {
-      // If adding a manifest stream, remove phantom blob items
+      // If adding a manifest stream, remove phantom blob items and preserve any same-frame EME DRM reason.
       for (const [k, oldItem] of Array.from(tabItems.entries())) {
         if (isPhantomBlob(oldItem)) {
+          const drmReason = matchesFrame(oldItem, item) ? getPropagatableDrmReason(oldItem) : undefined;
+          if (drmReason && !item.unsupportedReason?.trim()) {
+            item.unsupportedReason = drmReason;
+          }
           tabItems.delete(k);
           removedPhantoms = true;
         }
       }
     } else if (item.url.startsWith('blob:')) {
-      // If a manifest stream already exists on this tab, suppress redundant blob card
-      const hasManifest = Array.from(tabItems.values()).some((i) => i.kind === 'hls' || i.kind === 'dash');
-      if (hasManifest) {
+      // If a manifest stream already exists on this tab, propagate same-frame EME DRM reason before suppressing blob card.
+      const manifests = Array.from(tabItems.values()).filter((i) => i.kind === 'hls' || i.kind === 'dash');
+      if (manifests.length > 0) {
+        const drmReason = getPropagatableDrmReason(item);
+        if (drmReason) {
+          const updatedManifests: MediaItem[] = [];
+          for (const manifest of manifests) {
+            if (matchesFrame(item, manifest) && !manifest.unsupportedReason?.trim()) {
+              manifest.unsupportedReason = drmReason;
+              updatedManifests.push(manifest);
+            }
+          }
+          if (updatedManifests.length > 0) {
+            await this.persistTab(tabId);
+            for (const manifest of updatedManifests) {
+              taskCoordinator.broadcastMediaUpdate(tabId, manifest);
+            }
+          }
+        }
         return false;
       }
     }

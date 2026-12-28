@@ -507,6 +507,23 @@ export class TaskCoordinator {
       throw new Error(`Media item ${params.itemId} not found`);
     }
 
+    const itemUnsupportedReason = item.unsupportedReason?.trim();
+    if (itemUnsupportedReason) {
+      throw new Error(itemUnsupportedReason);
+    }
+
+    let groupItems: MediaItem[] | undefined;
+    if (item.groupId) {
+      const tabMedia = await mediaStore.getTabMedia(item.tabId);
+      groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
+      const groupUnsupportedReason = groupItems
+        .map((m) => m.unsupportedReason?.trim())
+        .find((reason): reason is string => Boolean(reason));
+      if (groupUnsupportedReason) {
+        throw new Error(groupUnsupportedReason);
+      }
+    }
+
     const audioOnly =
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
     const canUseChrome = item.kind === 'direct' && !audioOnly && this.settings.directViaChrome;
@@ -517,30 +534,25 @@ export class TaskCoordinator {
 
     const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
 
-    if (item.groupId) {
-      const tabMedia = await mediaStore.getTabMedia(item.tabId);
-      const groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
-
-      if (groupItems.length > 1) {
-        if (layout === 'separate') {
-          let firstTaskId = '';
-          for (const feedItem of groupItems) {
-            const { taskId } = await this.startSingleStreamDownload(
-              feedItem,
-              {
-                ...params,
-                itemId: feedItem.id,
-                qualityId: feedItem.id === item.id ? params.qualityId : undefined,
-                layout: 'separate',
-              },
-              'separate',
-            );
-            if (!firstTaskId) firstTaskId = taskId;
-          }
-          return { taskId: firstTaskId };
-        } else {
-          return this.startBundledMediasiteDownload(item, groupItems, params, layout);
+    if (groupItems && groupItems.length > 1) {
+      if (layout === 'separate') {
+        let firstTaskId = '';
+        for (const feedItem of groupItems) {
+          const { taskId } = await this.startSingleStreamDownload(
+            feedItem,
+            {
+              ...params,
+              itemId: feedItem.id,
+              qualityId: feedItem.id === item.id ? params.qualityId : undefined,
+              layout: 'separate',
+            },
+            'separate',
+          );
+          if (!firstTaskId) firstTaskId = taskId;
         }
+        return { taskId: firstTaskId };
+      } else {
+        return this.startBundledMediasiteDownload(item, groupItems, params, layout);
       }
     }
 

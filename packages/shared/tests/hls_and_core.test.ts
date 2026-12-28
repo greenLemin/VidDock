@@ -248,6 +248,59 @@ audio.m3u8
     );
   });
 
+  it('detects ContentProtection on Representation[1] or later representations in parseMpd and describeDash', () => {
+    const mpdRep1Drm = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT30S">
+  <Period id="1" duration="PT30S">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="v_sd" bandwidth="800000" width="640" height="360">
+        <BaseURL>video_360.mp4</BaseURL>
+      </Representation>
+      <Representation id="v_hd" bandwidth="3000000" width="1920" height="1080">
+        <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" />
+        <BaseURL>video_1080.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const parsed = parseMpd(mpdRep1Drm, 'https://example.com/manifest.mpd');
+    expect(parsed.drm).toBe('Manifest declares ContentProtection (encrypted/DRM media)');
+
+    const described = describeDash(mpdRep1Drm, 'https://example.com/manifest.mpd');
+    expect(described.unsupportedReason).toBe('Manifest declares ContentProtection (encrypted/DRM media)');
+
+    const mpdLaterPeriodRep2Drm = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+  <Period id="1" duration="PT30S">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+        <BaseURL>p1_720.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+  <Period id="2" duration="PT30S">
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <Representation id="v2_sd" bandwidth="800000" width="640" height="360">
+        <BaseURL>p2_360.mp4</BaseURL>
+      </Representation>
+      <Representation id="v2_md" bandwidth="1500000" width="1280" height="720">
+        <BaseURL>p2_720.mp4</BaseURL>
+      </Representation>
+      <Representation id="v2_hd" bandwidth="4000000" width="1920" height="1080">
+        <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" />
+        <BaseURL>p2_1080.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(parseMpd(mpdLaterPeriodRep2Drm, 'https://example.com/multi.mpd').drm).toBe(
+      'Manifest declares ContentProtection (encrypted/DRM media)',
+    );
+    expect(describeDash(mpdLaterPeriodRep2Drm, 'https://example.com/multi.mpd').unsupportedReason).toBe(
+      'Manifest declares ContentProtection (encrypted/DRM media)',
+    );
+  });
+
   it('detects empty variants in master and media playlists', () => {
     const emptyMaster = `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n`;
     expect(describeHls(emptyMaster, 'https://example.com/master.m3u8').unsupportedReason).toBeDefined();

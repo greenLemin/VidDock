@@ -582,4 +582,39 @@ video_1080p.m3u8`;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('planTrack rejects DASH manifests when ContentProtection appears only on Representation[1]', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-dash-drm-rep1-'));
+    const mpdContent = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">
+  <Period id="0">
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.64001f">
+      <Representation id="video_360" bandwidth="800000" width="640" height="360">
+        <BaseURL>video_360.mp4</BaseURL>
+      </Representation>
+      <Representation id="video_1080" bandwidth="3000000" width="1920" height="1080">
+        <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" />
+        <BaseURL>video_1080.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const mockClient = {
+      getText: async (url: string) => ({ text: mpdContent, finalUrl: url }),
+    } as unknown as HttpClient;
+    const ctx: PlanContext = {
+      client: mockClient,
+      workDir: tmpDir,
+      signal: new AbortController().signal,
+      trackIndex: 0,
+    };
+
+    try {
+      await expect(
+        planTrack({ type: 'dash', url: 'https://example.com/manifest.mpd', videoRepId: 'video_360' }, ctx),
+      ).rejects.toSatisfy((err: unknown) => err instanceof UserFacingError && err.code === 'DRM');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

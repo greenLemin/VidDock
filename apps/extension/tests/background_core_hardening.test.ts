@@ -1495,4 +1495,108 @@ describe('Background core hardening', () => {
       expect(coordinator.getTask(taskId)?.state).toBe('cancelled');
     });
   });
+
+  describe('unsupportedReason enforcement in startDownload', () => {
+    it('rejects single unsupported items before host connectivity checks without creating a task', async () => {
+      const { mockChrome } = setupChromeMock();
+      const downloadSpy = vi.spyOn(mockChrome.downloads, 'download');
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+      // Simulate disconnected native host with error to verify unsupportedReason runs first.
+      vi.spyOn(client, 'getStatus').mockReturnValue({ connected: false, error: 'Native host not installed' });
+      client.simulateStatusChange({ connected: false, error: 'Native host not installed' });
+
+      const reason = 'DRM-protected stream (EME / Widevine / PlayReady)';
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'drm_single_item',
+          kind: 'hls',
+          url: 'https://media.example.com/drm/master.m3u8',
+          unsupportedReason: reason,
+        }),
+      );
+
+      await expect(coordinator.startDownload({ itemId: 'drm_single_item' })).rejects.toThrow(reason);
+      expect(coordinator.getTasks()).toHaveLength(0);
+      expect(client.startRequests()).toHaveLength(0);
+      expect(downloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects grouped separate downloads if any group member carries unsupportedReason', async () => {
+      const { mockChrome } = setupChromeMock();
+      const downloadSpy = vi.spyOn(mockChrome.downloads, 'download');
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const reason = 'Manifest declares ContentProtection (encrypted/DRM media)';
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'group_sep_primary',
+          tabId: 11,
+          groupId: 'pres_sep_1',
+          kind: 'hls',
+          url: 'https://media.example.com/pres/camera.m3u8',
+          title: 'Lecture - Primary video',
+        }),
+      );
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'group_sep_slides',
+          tabId: 11,
+          groupId: 'pres_sep_1',
+          kind: 'dash',
+          url: 'https://media.example.com/pres/slides.mpd',
+          title: 'Lecture - Slides',
+          unsupportedReason: reason,
+        }),
+      );
+
+      await expect(coordinator.startDownload({ itemId: 'group_sep_primary', layout: 'separate' })).rejects.toThrow(
+        reason,
+      );
+      expect(coordinator.getTasks()).toHaveLength(0);
+      expect(client.startRequests()).toHaveLength(0);
+      expect(downloadSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects grouped bundled downloads if any group member carries unsupportedReason', async () => {
+      const { mockChrome } = setupChromeMock();
+      const downloadSpy = vi.spyOn(mockChrome.downloads, 'download');
+      const client = new MockNativeClient();
+      const coordinator = new TaskCoordinator(client as unknown as NativeClient);
+      await coordinator.init();
+
+      const reason = 'DRM-protected stream (EME / Widevine / PlayReady)';
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'group_bundle_primary',
+          tabId: 12,
+          groupId: 'pres_bundle_1',
+          kind: 'hls',
+          url: 'https://media.example.com/bundle/camera.m3u8',
+          title: 'Lecture - Primary video',
+        }),
+      );
+      await mediaStore.addMediaItem(
+        makeMediaItem({
+          id: 'group_bundle_slides',
+          tabId: 12,
+          groupId: 'pres_bundle_1',
+          kind: 'hls',
+          url: 'https://media.example.com/bundle/slides.m3u8',
+          title: 'Lecture - Slides',
+          unsupportedReason: reason,
+        }),
+      );
+
+      await expect(
+        coordinator.startDownload({ itemId: 'group_bundle_primary', layout: 'side-by-side' }),
+      ).rejects.toThrow(reason);
+      expect(coordinator.getTasks()).toHaveLength(0);
+      expect(client.startRequests()).toHaveLength(0);
+      expect(downloadSpy).not.toHaveBeenCalled();
+    });
+  });
 });
