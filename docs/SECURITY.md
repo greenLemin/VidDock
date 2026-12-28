@@ -109,6 +109,9 @@ A media title or URL contains shell metacharacters (e.g., `video; rm -rf ~;`, `$
    - Shell metacharacters are treated as literal characters and cannot escape the argument boundary.
 3. **Restricted Binary Flags:**
    - FFmpeg is invoked with `-nostdin` and `-hide_banner` to prevent process hijacking or interactive prompt hanging.
+   - Every `ffprobe` and `ffmpeg` invocation passes `-protocol_whitelist file` before each input so local media processing cannot open network protocols (`http`, `https`, `tcp`, `udp`, `crypto`, etc.).
+   - Probed inputs are checked against an explicit local container format allowlist (`mov,mp4,m4a,3gp,3g2,mj2`, `matroska,webm`, `mpegts`, `aac`, `mp3`, `ogg`, `flac`, `wav`, `ac3`, `eac3`), rejecting playlist and reference demuxers (`hls`, `concat`, `dash`, `sdp`) with `BAD_MEDIA` before muxing or decode verification.
+   - Muxing and decode verification pin an explicit `-f <demuxer>` before every media `-i` input and `-f webvtt` before every subtitle `-i` input.
 
 ---
 

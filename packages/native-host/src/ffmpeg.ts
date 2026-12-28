@@ -3,8 +3,43 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { UserFacingError } from './plans.ts';
 
 const execFileP = promisify(execFile);
+
+/**
+ * Explicit allowlist mapping ffprobe `format.format_name` values to safe local-media
+ * FFmpeg demuxers. Playlist and reference demuxers (hls, concat, dash, sdp, etc.) are
+ * excluded so FFmpeg cannot initiate network calls or secondary local file reads.
+ */
+export const ALLOWED_MEDIA_FORMATS: Readonly<Record<string, string>> = {
+  'mov,mp4,m4a,3gp,3g2,mj2': 'mov',
+  mov: 'mov',
+  mp4: 'mov',
+  m4a: 'mov',
+  'matroska,webm': 'matroska',
+  matroska: 'matroska',
+  webm: 'matroska',
+  mpegts: 'mpegts',
+  aac: 'aac',
+  mp3: 'mp3',
+  ogg: 'ogg',
+  flac: 'flac',
+  wav: 'wav',
+  ac3: 'ac3',
+  eac3: 'eac3',
+};
+
+export function resolveAllowedDemuxer(formatName: string | undefined): string {
+  const normalized = formatName?.trim().toLowerCase();
+  if (!normalized) {
+    throw new UserFacingError('Downloaded media has an unknown container format', 'BAD_MEDIA');
+  }
+  if (!Object.hasOwn(ALLOWED_MEDIA_FORMATS, normalized)) {
+    throw new UserFacingError(`Disallowed or unsupported media container format: ${normalized}`, 'BAD_MEDIA');
+  }
+  return ALLOWED_MEDIA_FORMATS[normalized]!;
+}
 
 export function getCandidateDirs(): string[] {
   const dirs: string[] = [];
@@ -232,16 +267,23 @@ export interface ProbeResult {
   streams: ProbeStream[];
 }
 
+export function buildProbeArgs(file: string): string[] {
+  return ['-v', 'error', '-protocol_whitelist', 'file', '-print_format', 'json', '-show_format', '-show_streams', file];
+}
+
 export async function probe(ffprobe: string, file: string, signal?: AbortSignal): Promise<ProbeResult> {
   if (isWindowsBatchBinary(ffprobe)) {
     throw new Error(
       `Unsupported binary "${path.basename(ffprobe)}": .cmd/.bat launchers require a shell and are rejected`,
     );
   }
-  const { stdout } = await execFileP(
-    ffprobe,
-    ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file],
-    { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, signal, windowsHide: true },
-  );
-  return JSON.parse(stdout) as ProbeResult;
+  const { stdout } = await execFileP(ffprobe, buildProbeArgs(file), {
+    timeout: 60_000,
+    maxBuffer: 16 * 1024 * 1024,
+    signal,
+    windowsHide: true,
+  });
+  const result = JSON.parse(stdout) as ProbeResult;
+  resolveAllowedDemuxer(result?.format?.format_name);
+  return result;
 }

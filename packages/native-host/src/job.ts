@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
 import type { NativeDownloadRequest, TaskInfo, TaskProgress, TaskState } from '@viddock/shared';
-import { findBinary, probe, runFfmpeg } from './ffmpeg.ts';
+import { findBinary, probe, resolveAllowedDemuxer, runFfmpeg } from './ffmpeg.ts';
 import type { FfmpegResult } from './ffmpeg.ts';
 import { AbortedError, HttpClient, HttpError, sleep, verifiedDownloadedSize } from './http.ts';
 import { buildMuxArgs, chooseContainer } from './mux.ts';
@@ -531,8 +531,10 @@ export class DownloadJob {
         pr = await probe(ffprobe, s.file, signal);
       } catch (e) {
         if (signal.aborted) throw e;
+        if (e instanceof UserFacingError) throw e;
         throw new UserFacingError(`Downloaded ${s.kind} stream is not valid media (ffprobe failed)`, 'BAD_MEDIA');
       }
+      resolveAllowedDemuxer(pr.format?.format_name);
       out.push({ file: s.file, kind: s.kind, probe: pr, label: s.label });
     }
     return out;
