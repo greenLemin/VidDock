@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mediaStore } from '../src/background/media_store.ts';
+import type { NativeClient } from '../src/background/native_client.ts';
 import {
   CHUNK_OR_IGNORABLE,
   IS_AAC_SEGMENT,
@@ -10,11 +11,17 @@ import {
   IS_SMOOTH,
   MediaSniffer,
 } from '../src/background/sniffer.ts';
+import { TaskCoordinator } from '../src/background/task_coordinator.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 describe('MediaSniffer Network & URL Filter Tests', () => {
   beforeEach(() => {
     setupChromeMock();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('matches HLS master and media playlists with or without query strings', () => {
@@ -146,5 +153,232 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
 
     expect(IS_AAC_SEGMENT.test('https://example.com/STREAM_SEG-99.AAC?query=1')).toBe(true);
     expect(IS_AAC_SEGMENT.test('https://example.com/CHUNK-001.aac')).toBe(true);
+  });
+});
+
+describe('MediaSniffer Public HTTP Guards & Deferred Smooth Streaming Verification', () => {
+  beforeEach(() => {
+    setupChromeMock();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const blockedHosts = [
+    'http://127.0.0.1:8080',
+    'http://localhost:3000',
+    'http://[::1]:8080',
+    'http://[::ffff:127.0.0.1]',
+    'http://169.254.169.254',
+    'http://192.168.1.1',
+    'http://10.0.0.1',
+    'http://172.16.0.1',
+    'https://user:pass@cdn.example.com',
+  ];
+
+  const nonHttpUrls = ['file:///etc/passwd.m3u8', 'chrome-extension://abcdefghijklmnop/master.m3u8'];
+
+  it('skips probeDirectMediaSize network calls for private, loopback, link-local, non-HTTP, and credentialed URLs', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const targets = [
+      ...blockedHosts.map((base) => `${base}/stream.mp4`),
+      'file:///tmp/video.mp4',
+      'chrome-extension://abcdefghijklmnop/video.mp4',
+    ];
+
+    for (const url of targets) {
+      await sniffer.onHeadersReceived({
+        tabId: 1,
+        url,
+        responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+      } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await mediaStore.getTabMedia(1)).toHaveLength(0);
+  });
+
+  it('skips processMediaUrl manifest fetches for private, loopback, link-local, non-HTTP, and credentialed URLs', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const targets = [
+      ...blockedHosts.map((base) => `${base}/live/master.m3u8`),
+      ...blockedHosts.map((base) => `${base}/dash/manifest.mpd`),
+      ...blockedHosts.map((base) => `${base}/smooth/lecture.ism/manifest`),
+      ...nonHttpUrls,
+    ];
+
+    for (const url of targets) {
+      sniffer.onBeforeRequest({
+        tabId: 1,
+        url,
+        method: 'GET',
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    }
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await mediaStore.getTabMedia(1)).toHaveLength(0);
+  });
+
+  it('skips fetchAndProcessMediasite replays for private, loopback, link-local, non-HTTP, and credentialed URLs', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const targets = [
+      ...blockedHosts.map((base) => `${base}/Mediasite/PlayerService.svc/json/GetPlayerOptions`),
+      'file:///PlayerService.svc/json/GetPlayerOptions',
+      'chrome-extension://abcdefghijklmnop/PlayerService.svc/json/GetPlayerOptions',
+    ];
+
+    for (const url of targets) {
+      sniffer.onBeforeRequest({
+        tabId: 1,
+        url,
+        method: 'GET',
+      } as unknown as chrome.webRequest.WebRequestBodyDetails);
+    }
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await mediaStore.getTabMedia(1)).toHaveLength(0);
+  });
+
+  it('issues zero fetch calls when handleMediasiteReport receives a Smooth Streaming report', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/abc123',
+      payload: {
+        Presentation: {
+          Id: 'pres_smooth_deferred',
+          Title: 'Distributed Systems',
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                {
+                  Location: 'https://lecture.example.edu/video.ism/manifest',
+                  MimeType: 'application/vnd.ms-sstr+xml',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_smooth_deferred');
+    expect(item).toBeDefined();
+    expect(item?.url).toBe('https://lecture.example.edu/video.ism/manifest(format=m3u8-aapl)');
+    expect(item?.kind).toBe('hls');
+    expect(item?.unsupportedReason).toBeUndefined();
+    expect(item?.derivedFromSmooth).toBe(true);
+  });
+
+  it('verifies derived Smooth Streaming HLS reachability on explicit startDownload and surfaces errors on failure', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    await sniffer.handleContentReport(1, {
+      type: 'mediasiteOptions',
+      pageUrl: 'https://lecture.example.edu/Mediasite/Play/abc123',
+      payload: {
+        Presentation: {
+          Id: 'pres_smooth_dl',
+          Title: 'Algorithms Lecture',
+          Streams: [
+            {
+              StreamType: 0,
+              VideoUrls: [
+                {
+                  Location: 'https://lecture.example.edu/alg.ism/manifest',
+                  MimeType: 'application/vnd.ms-sstr+xml',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const items = await mediaStore.getTabMedia(1);
+    const item = items.find((candidate) => candidate.groupId === 'pres_smooth_dl');
+    expect(item).toBeDefined();
+
+    const sendRequest = vi.fn(async () => ({ ok: true }));
+    const mockClient: NativeClient = {
+      getStatus: () => ({ connected: true }),
+      sendRequest,
+      onTaskUpdate: () => () => {},
+      onStatusChange: () => () => {},
+    } as unknown as NativeClient;
+
+    const coordinator = new TaskCoordinator(mockClient);
+
+    // 1. Unreachable derived HLS endpoint -> rejects with actionable error and never queues native download
+    const failingFetch = vi.fn(async () => new Response('Not Found', { status: 404 }));
+    vi.stubGlobal('fetch', failingFetch);
+
+    await expect(coordinator.startDownload({ itemId: item!.id })).rejects.toThrow(
+      /Derived Smooth Streaming HLS endpoint could not be reached/i,
+    );
+    expect(failingFetch).toHaveBeenCalled();
+    expect(sendRequest).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'download.start' }));
+
+    // 2. Reachable public derived HLS endpoint -> succeeds and queues download
+    const okFetch = vi.fn(async () => new Response('', { status: 200 }));
+    vi.stubGlobal('fetch', okFetch);
+
+    const result = await coordinator.startDownload({ itemId: item!.id });
+    expect(result.taskId).toBeTruthy();
+    expect(okFetch).toHaveBeenCalledWith(
+      'https://lecture.example.edu/alg.ism/manifest(format=m3u8-aapl)',
+      expect.objectContaining({ method: 'HEAD', credentials: 'include' }),
+    );
+    expect(sendRequest).toHaveBeenCalledWith(expect.objectContaining({ type: 'download.start' }));
+  });
+
+  it('continues to probe public chunked direct media with credentials: include', async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response('', {
+          status: 200,
+          headers: { 'content-length': '2097152' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    await sniffer.onHeadersReceived({
+      tabId: 1,
+      url: 'https://cdn.example.com/public-video.mp4',
+      responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://cdn.example.com/public-video.mp4',
+      expect.objectContaining({ method: 'HEAD', credentials: 'include' }),
+    );
+    const items = await mediaStore.getTabMedia(1);
+    expect(items.some((i) => i.url === 'https://cdn.example.com/public-video.mp4')).toBe(true);
   });
 });

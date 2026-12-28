@@ -5,7 +5,7 @@
  * `Presentation.Title`, `Presentation.Duration` (ms) and `Presentation.Streams[].VideoUrls[]`
  * (`Location` + `MimeType`). Field names vary slightly between releases, so parsing is tolerant.
  * Smooth-Streaming locations (`.ism/manifest`) cannot be downloaded directly; we derive an HLS URL
- * (`(format=m3u8-aapl)`) which the extension verifies by fetching before offering it.
+ * (`(format=m3u8-aapl)`) which the extension verifies only when the user starts a download.
  */
 import type {
   DualStreamLayout,
@@ -16,7 +16,7 @@ import type {
   MediasiteSlide,
   MediasiteStream,
 } from './types.ts';
-import { parseUrl } from './url.ts';
+import { isPublicHttpUrl, parseUrl } from './url.ts';
 
 export type {
   DualStreamLayout,
@@ -139,7 +139,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
 
     for (const v of candidateUrls) {
       const loc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
-      if (!loc || !parseUrl(loc)) continue;
+      if (!loc || !isPublicHttpUrl(loc)) continue;
       let mime = typeof v === 'object' && v ? String(v.MimeType ?? '') : '';
       if (!mime && isAudioUrlOrMime(undefined, loc)) {
         mime = 'audio/mp4';
@@ -196,7 +196,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
     const presAudioUrls: MediasiteMediaUrl[] = [];
     for (const v of candidatePresAudio) {
       const loc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
-      if (!loc || !parseUrl(loc)) continue;
+      if (!loc || !isPublicHttpUrl(loc)) continue;
       const mime = typeof v === 'object' && v ? String(v.MimeType ?? 'audio/mp4') : 'audio/mp4';
       const kind = kindFromMime(mime, loc) ?? 'direct';
       presAudioUrls.push({
@@ -259,7 +259,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
   const captions: MediasiteCaption[] = [];
   for (const t of Array.isArray(pres.Transcripts) ? pres.Transcripts : []) {
     const url = typeof t?.Url === 'string' ? t.Url : typeof t?.Location === 'string' ? t.Location : undefined;
-    if (url && parseUrl(url)) {
+    if (url && isPublicHttpUrl(url)) {
       captions.push({ url, language: t?.Language ?? t?.LanguageCode, label: t?.Name ?? t?.Language ?? 'Captions' });
     }
   }

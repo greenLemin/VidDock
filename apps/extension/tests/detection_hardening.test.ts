@@ -596,11 +596,9 @@ segment1.ts
     expect(items.some((item) => item.source === 'mediasite' && item.groupId === 'pres_post')).toBe(true);
   });
 
-  it('marks an unverified derived HLS URL instead of claiming it is available', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('Not found', { status: 404 })),
-    );
+  it('defers derived HLS verification from handleMediasiteReport until explicit download start', async () => {
+    const fetchMock = vi.fn(async () => new Response('Not found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
 
     await sniffer.handleContentReport(1, {
       type: 'mediasiteOptions',
@@ -621,11 +619,13 @@ segment1.ts
       },
     });
 
+    expect(fetchMock).not.toHaveBeenCalled();
     const items = await mediaStore.getTabMedia(1);
     const item = items.find((candidate) => candidate.groupId === 'pres_smooth');
     expect(item).toBeDefined();
     expect(item!.url).toContain('format=m3u8-aapl');
-    expect(item!.unsupportedReason).toContain('could not be verified');
+    expect(item!.unsupportedReason).toBeUndefined();
+    expect(item!.derivedFromSmooth).toBe(true);
   });
 
   it('persists sender.frameId for MEDIA_DETECTED reports (STORE-2)', async () => {

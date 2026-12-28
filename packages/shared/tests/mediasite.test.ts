@@ -345,4 +345,55 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
   });
+
+  it('discards loopback, link-local, RFC1918, non-HTTP, and credentialed stream and caption URLs', () => {
+    const blockedUrls = [
+      'http://127.0.0.1/internal.mp4',
+      'http://localhost/internal.mp4',
+      'http://sub.localhost/internal.mp4',
+      'http://[::1]/internal.mp4',
+      'http://[::ffff:127.0.0.1]/internal.mp4',
+      'http://169.254.169.254/latest/meta-data/video.mp4',
+      'http://192.168.1.1/lan.mp4',
+      'http://10.0.0.5/lan.mp4',
+      'http://172.16.0.10/lan.mp4',
+      'file:///etc/passwd.mp4',
+      'chrome-extension://abcdefghijklmnop/video.mp4',
+      'https://user:secret@cdn.example.com/private.mp4',
+      'https://user@cdn.example.com/private-user.mp4',
+    ];
+
+    const json = {
+      Presentation: {
+        Title: 'Security Filter Lecture',
+        Streams: [
+          {
+            StreamType: 0,
+            VideoUrls: [
+              ...blockedUrls.map((loc) => ({ Location: loc, MimeType: 'video/mp4' })),
+              { Location: 'https://cdn.example.edu/public-lecture.mp4', MimeType: 'video/mp4' },
+            ],
+            AudioUrls: blockedUrls.map((loc) => ({ Location: loc.replace('.mp4', '.m4a'), MimeType: 'audio/mp4' })),
+          },
+        ],
+        AudioUrls: [
+          ...blockedUrls.map((loc) => ({ Location: loc.replace('.mp4', '.aac'), MimeType: 'audio/aac' })),
+          { Location: 'https://cdn.example.edu/public-audio.aac', MimeType: 'audio/aac' },
+        ],
+        Transcripts: [
+          ...blockedUrls.map((loc) => ({ Url: loc.replace('.mp4', '.vtt'), Language: 'en', Name: 'Blocked' })),
+          { Url: 'https://cdn.example.edu/captions.vtt', Language: 'en', Name: 'Public CC' },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.streams).toHaveLength(2);
+    expect(res?.streams[0]?.urls.map((u) => u.url)).toEqual(['https://cdn.example.edu/public-lecture.mp4']);
+    expect(res?.streams[1]?.urls.map((u) => u.url)).toEqual(['https://cdn.example.edu/public-audio.aac']);
+    expect(res?.captions).toEqual([
+      { url: 'https://cdn.example.edu/captions.vtt', language: 'en', label: 'Public CC' },
+    ]);
+  });
 });

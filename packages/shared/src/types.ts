@@ -116,6 +116,8 @@ export interface MediaItem {
   isLive?: boolean;
   /** Set when VidDock cannot download this stream (DRM, live, ...). */
   unsupportedReason?: string;
+  /** True when the URL is a derived Smooth Streaming HLS candidate whose reachability is verified on download. */
+  derivedFromSmooth?: boolean;
   detectedAt: number;
   /** Suggested or active dual-stream layout for multi-track presentations. */
   layout?: DualStreamLayout;

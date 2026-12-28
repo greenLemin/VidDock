@@ -2217,7 +2217,7 @@ export class PopupController {
         if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
       } else {
         if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
+          btnDownload.textContent = res?.error || 'Error starting download';
           btnDownload.disabled = false;
         }
       }

@@ -15,6 +15,7 @@ import {
   describeHls,
   deriveHlsFromSmooth,
   isAudioUrlOrMime,
+  isPublicHttpUrl,
   kindFromMime,
   parseHls,
   parsePlayerOptions,
@@ -142,6 +143,9 @@ async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = MANIFEST_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
+  if (!isPublicHttpUrl(url)) {
+    throw new Error('Blocked background fetch to non-public or invalid URL');
+  }
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
@@ -255,6 +259,7 @@ export class MediaSniffer {
    * HEAD. Always abort-safe, bounded, and the response body is cancelled immediately.
    */
   private async probeDirectMediaSize(url: string): Promise<number | undefined> {
+    if (!isPublicHttpUrl(url)) return undefined;
     const totalFrom = (response: Response): number | undefined => {
       const declared = Number(response.headers?.get?.('content-length'));
       if (Number.isFinite(declared) && declared > 0) return declared;
@@ -326,7 +331,7 @@ export class MediaSniffer {
     sizeBytes?: number,
     frameId?: number,
   ): Promise<void> {
-    if (tabId <= 0) return;
+    if (tabId <= 0 || !isPublicHttpUrl(rawUrl)) return;
     const processKey = `${tabId}:${rawUrl}`;
     if (this.processingUrls.has(processKey)) return;
     this.processingUrls.add(processKey);
@@ -372,6 +377,7 @@ export class MediaSniffer {
       let isHlsMaster = false;
 
       if (kind === 'hls' || kind === 'dash') {
+        if (!isPublicHttpUrl(targetUrl)) return;
         let response: Response | undefined;
         let fetchFailed = false;
         try {
@@ -493,7 +499,7 @@ export class MediaSniffer {
     init?: RequestInit,
     frameId?: number,
   ): Promise<void> {
-    if (tabId <= 0) return;
+    if (tabId <= 0 || !isPublicHttpUrl(optionsUrl)) return;
     const processKey = `${tabId}:${optionsUrl}:options`;
     if (this.processingUrls.has(processKey)) return;
     this.processingUrls.add(processKey);
@@ -726,9 +732,6 @@ export class MediaSniffer {
       let unsupportedReason: string | undefined;
       if (primaryUrl.kind === 'smooth' && !primaryUrl.derivedHls) {
         unsupportedReason = 'Smooth Streaming manifest has no verified HLS derivative';
-      } else if (usesDerivedHls && !(await this.verifyUrlReachable(streamUrl))) {
-        // Never present a derived URL as if it were verified.
-        unsupportedReason = 'Derived HLS URL could not be verified (Smooth Streaming)';
       }
 
       // Tab-scoped so the same Mediasite presentation open in two tabs cannot collide.
@@ -757,23 +760,12 @@ export class MediaSniffer {
         hasVideo: !isAudio,
         hasAudio: true,
         unsupportedReason,
+        ...(usesDerivedHls ? { derivedFromSmooth: true } : {}),
         detectedAt: Date.now(),
       };
       if (frameId !== undefined) (item as StoredMediaItem).frameId = frameId;
 
       await mediaStore.addMediaItem(item);
-    }
-  }
-
-  private async verifyUrlReachable(url: string): Promise<boolean> {
-    try {
-      const head = await fetchWithTimeout(url, { method: 'HEAD', credentials: 'include' }, VERIFY_TIMEOUT_MS);
-      if (head.ok) return true;
-      // Some CDNs reject HEAD; a cheap ranged/short GET is the fallback.
-      const get = await fetchWithTimeout(url, { credentials: 'include' }, VERIFY_TIMEOUT_MS);
-      return get.ok;
-    } catch {
-      return false;
     }
   }
 }
