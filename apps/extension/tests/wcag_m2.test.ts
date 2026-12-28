@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MediaItem, PopupState } from '@viddock/shared';
+import type { DownloadTask, MediaItem, PopupState } from '@viddock/shared';
+import { DashboardController } from '../src/dashboard/index.ts';
 import { PopupController } from '../src/popup/index.ts';
+import { formatAccessibleLabel, setAccessibleButtonLabel } from '../src/ui/a11y.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,6 +16,7 @@ interface MockElement {
   tagName: string;
   className: string;
   textContent: string;
+  innerHTML?: string;
   title: string;
   src?: string;
   alt?: string;
@@ -48,6 +51,12 @@ interface MockElement {
 }
 
 function matchesSelector(el: MockElement, sel: string): boolean {
+  const notMatch = sel.match(/^(.*):not\(\.([^)]+)\)$/);
+  if (notMatch) {
+    const [, baseSel, excludedClass] = notMatch;
+    if (el.classList.contains(excludedClass!)) return false;
+    return matchesSelector(el, baseSel!);
+  }
   if (sel.startsWith('#')) return el.id === sel.slice(1);
   if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
   if (sel.includes('.')) {
@@ -904,6 +913,247 @@ describe('Milestone 2: WCAG 2.2 AA Accessibility & Visual Polish', () => {
       expect(checkboxes.every((cb) => cb.checked === false)).toBe(true);
       expect(btnDownloadAll.disabled).toBe(true);
       expect(btnDownloadAll.textContent).toBe('Download Selected (0)');
+    });
+  });
+
+  // =========================================================================
+  // 5. WCAG 2.2 SC 2.5.3 Label in Name Regression Guard
+  // =========================================================================
+  describe('WCAG 2.2 SC 2.5.3 Label in Name', () => {
+    function normalizeLabelText(raw: string): string {
+      return raw
+        .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[→←↑↓]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+    }
+
+    function getVisibleButtonText(button: MockElement): string {
+      const source = button.textContent.trim() ? button.textContent : button.innerHTML || '';
+      return normalizeLabelText(source);
+    }
+
+    function assertButtonLabelInName(button: MockElement): void {
+      const ariaLabel = button.getAttribute('aria-label');
+      if (ariaLabel === null) return;
+      const visible = getVisibleButtonText(button);
+      if (!visible) return;
+      expect(normalizeLabelText(ariaLabel).startsWith(visible)).toBe(true);
+    }
+
+    function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
+      return {
+        id: 'item-1',
+        url: 'https://example.com/video.m3u8',
+        pageUrl: 'https://example.com/watch',
+        tabId: 1,
+        title: 'Lecture 01',
+        kind: 'hls',
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        qualities: [],
+        audioTracks: [],
+        subtitles: [],
+        detectedAt: Date.now(),
+        ...overrides,
+      };
+    }
+
+    function makeTask(overrides: Partial<DownloadTask> = {}): DownloadTask {
+      return {
+        id: 'task-1',
+        title: 'Weekly Seminar',
+        state: 'downloading',
+        engine: 'native',
+        kind: 'hls',
+        sourceUrl: 'https://example.com/video.m3u8',
+        pageUrl: 'https://example.com/watch',
+        progress: {
+          bytesDownloaded: 1024,
+          bytesPerSec: 512,
+          segmentsDone: 1,
+          segmentsTotal: 10,
+          percent: 10,
+          elapsedMs: 2000,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        ...overrides,
+      };
+    }
+
+    it('formats and applies accessible button labels per WCAG Techniques G208 and G211', () => {
+      expect(formatAccessibleLabel('Stop & Save', 'Live Event')).toBe('Stop & Save: Live Event');
+      expect(formatAccessibleLabel('Download All')).toBe('Download All');
+      expect(formatAccessibleLabel('Download All', '   ')).toBe('Download All');
+
+      const btn = createMockElement('test-btn', 'button');
+      setAccessibleButtonLabel(btn, 'Stop & Save', 'Live Event');
+      expect(btn.getAttribute('aria-label')).toBe('Stop & Save: Live Event');
+
+      setAccessibleButtonLabel(btn, 'Stopping...');
+      expect(btn.getAttribute('aria-label')).toBeNull();
+    });
+
+    it('ensures static Popup HTML controls satisfy SC 2.5.3 Label in Name', () => {
+      const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
+      const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+
+      const downloadAllMatch = htmlContent.match(/<button[^>]*id="btn-download-all"[^>]*>/);
+      expect(downloadAllMatch).not.toBeNull();
+      expect(downloadAllMatch![0]).not.toContain('aria-label=');
+
+      const dockViewAllMatch = htmlContent.match(/<button[^>]*id="dock-view-all"[^>]*>([\s\S]*?)<\/button>/);
+      expect(dockViewAllMatch).not.toBeNull();
+      const ariaMatch = dockViewAllMatch![0].match(/aria-label="([^"]+)"/);
+      expect(ariaMatch).not.toBeNull();
+      expect(normalizeLabelText(ariaMatch![1]!).startsWith(normalizeLabelText(dockViewAllMatch![1]!))).toBe(true);
+    });
+
+    it('ensures all Popup buttons across batch, video, live, companion-missing, and transition states satisfy SC 2.5.3', async () => {
+      const controller = new PopupController();
+      const mediaList = elements.get('media-list')!;
+      const btnDownloadAll = elements.get('btn-download-all')!;
+      const dock = elements.get('tasks-summary-dock')!;
+
+      // 1. Batch selection, video download, live recording, and active live stop in card + dock
+      const vodItem = makeItem({ id: 'vod-1', title: 'VOD Lecture' });
+      const liveReadyItem = makeItem({ id: 'live-ready', title: 'Town Hall', isLive: true });
+      const liveActiveItem = makeItem({
+        id: 'live-active',
+        url: 'https://example.com/active-live.m3u8',
+        title: 'Keynote Stream',
+        isLive: true,
+      });
+      const activeLiveTask = makeTask({
+        id: 'task-live-1',
+        title: 'Keynote Stream',
+        state: 'downloading',
+        isLive: true,
+        sourceUrl: liveActiveItem.url,
+      });
+
+      (controller as unknown as { state: Partial<PopupState> }).state = {
+        items: [vodItem, liveReadyItem, liveActiveItem],
+        tasks: [activeLiveTask],
+        native: { connected: true, version: '1.0.0', ffmpeg: '/usr/bin/ffmpeg', ffprobe: '/usr/bin/ffprobe' },
+      };
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+      (controller as unknown as { renderTasksDock: (force?: boolean) => void })['renderTasksDock'](true);
+
+      expect(btnDownloadAll.textContent).toBe('Download All');
+      expect(btnDownloadAll.getAttribute('aria-label')).toBeNull();
+      assertButtonLabelInName(btnDownloadAll);
+
+      const popupButtons = [...mediaList.querySelectorAll('button'), ...dock.querySelectorAll('button')];
+      expect(popupButtons.length).toBeGreaterThanOrEqual(4);
+      for (const btn of popupButtons) {
+        assertButtonLabelInName(btn);
+      }
+
+      const cardStopBtn = mediaList.querySelector('.btn-stop-live')!;
+      expect(cardStopBtn.textContent).toBe('Stop & Save');
+      expect(cardStopBtn.getAttribute('aria-label')).toBe('Stop & Save: Keynote Stream');
+
+      const dockStopBtn = dock.querySelector('.dock-stop-btn')!;
+      expect(dockStopBtn.textContent).toBe('Stop & Save');
+      expect(dockStopBtn.getAttribute('aria-label')).toBe('Stop & Save: Keynote Stream');
+
+      // Clicking Stop & Save transitions to Stopping... and clears stale aria-label
+      vi.spyOn(chrome.runtime, 'sendMessage').mockResolvedValue({ ok: true, data: { taskId: 'task-live-2' } });
+      cardStopBtn.dispatchEvent({ type: 'click' });
+      expect(cardStopBtn.textContent).toBe('Stopping...');
+      expect(cardStopBtn.getAttribute('aria-label')).toBeNull();
+      assertButtonLabelInName(cardStopBtn);
+
+      dockStopBtn.dispatchEvent({ type: 'click' });
+      expect(dockStopBtn.textContent).toBe('Stopping...');
+      expect(dockStopBtn.getAttribute('aria-label')).toBeNull();
+      assertButtonLabelInName(dockStopBtn);
+
+      // Clicking Download Video transitions to Queued in VidDock and clears stale aria-label
+      const vodCard = mediaList.children[0]!;
+      const vodBtn = vodCard.querySelector('button.btn-primary')!;
+      expect(vodBtn.getAttribute('aria-label')).toBe('Download Video: VOD Lecture');
+      await (
+        controller as unknown as { downloadMediaItem: (item: MediaItem, card?: MockElement) => Promise<void> }
+      ).downloadMediaItem(vodItem, vodCard);
+      expect(vodBtn.textContent).toBe('Queued in VidDock');
+      expect(vodBtn.getAttribute('aria-label')).toBeNull();
+      assertButtonLabelInName(vodBtn);
+
+      // 2. Companion missing state (regular media + Mediasite presentation)
+      mediaList.children.length = 0;
+      const mediasiteItem = makeItem({
+        id: 'ms-1',
+        title: 'Mediasite Lecture',
+        source: 'mediasite',
+        groupId: 'ms-group-1',
+      });
+      (controller as unknown as { state: Partial<PopupState> }).state = {
+        items: [vodItem, mediasiteItem],
+        tasks: [],
+        native: { connected: false, error: 'Host not installed' },
+      };
+      (controller as unknown as { lastMediaSignature: string }).lastMediaSignature = '';
+      (controller as unknown as { renderMediaList: () => void })['renderMediaList']();
+
+      const companionButtons = mediaList.querySelectorAll('button.btn-primary');
+      expect(companionButtons.length).toBe(2);
+      for (const btn of companionButtons) {
+        expect(btn.textContent).toBe('Install companion to download');
+        expect(btn.getAttribute('aria-label')).toBe('Install companion to download: open VidDock settings');
+        assertButtonLabelInName(btn);
+      }
+    });
+
+    it('ensures all Dashboard task action buttons across all states satisfy SC 2.5.3', () => {
+      const dashboard = new DashboardController();
+      const createCard = (task: DownloadTask) =>
+        (dashboard as unknown as { createTaskCard: (t: DownloadTask) => MockElement }).createTaskCard(task);
+
+      const taskVariants: DownloadTask[] = [
+        makeTask({ id: 't-active', title: 'Active VOD', state: 'downloading', isLive: false }),
+        makeTask({ id: 't-active-live', title: 'Active Live', state: 'downloading', isLive: true }),
+        makeTask({ id: 't-paused', title: 'Paused VOD', state: 'paused', isLive: false }),
+        makeTask({ id: 't-paused-live', title: 'Paused Live', state: 'paused', isLive: true }),
+        makeTask({ id: 't-queued', title: 'Queued VOD', state: 'queued', interrupted: false }),
+        makeTask({ id: 't-interrupted', title: 'Interrupted VOD', state: 'queued', interrupted: true }),
+        makeTask({ id: 't-completed', title: 'Done VOD', state: 'completed', outputPath: '/tmp/done.mp4' }),
+        makeTask({ id: 't-failed', title: 'Failed VOD', state: 'failed' }),
+        makeTask({ id: 't-cancelled', title: 'Cancelled VOD', state: 'cancelled' }),
+      ];
+
+      const cards = taskVariants.map(createCard);
+      for (const card of cards) {
+        const buttons = card.querySelectorAll('button');
+        expect(buttons.length).toBeGreaterThan(0);
+        for (const btn of buttons) {
+          assertButtonLabelInName(btn);
+        }
+      }
+
+      // Explicit checks for the three Dashboard buttons fixed by SC 2.5.3
+      const activeLiveStop = cards[1]!.querySelector('.btn-stop')!;
+      expect(activeLiveStop.textContent).toBe('Stop & Save');
+      expect(activeLiveStop.getAttribute('aria-label')).toBe('Stop & Save: Active Live');
+
+      const pausedLiveRetry = cards[3]!.querySelector('[data-action="retry"]')!;
+      expect(pausedLiveRetry.textContent).toBe('Start New');
+      expect(pausedLiveRetry.getAttribute('aria-label')).toBe('Start New: live capture for Paused Live');
+
+      const queuedStart = cards[4]!.querySelector('.btn-start')!;
+      expect(queuedStart.textContent).toBe('Start Now');
+      expect(queuedStart.getAttribute('aria-label')).toBe('Start Now: Queued VOD');
+
+      const interruptedStart = cards[5]!.querySelector('.btn-start')!;
+      expect(interruptedStart.textContent).toBe('Start Now');
+      expect(interruptedStart.getAttribute('aria-label')).toBe(
+        'Start Now: resume interrupted download Interrupted VOD',
+      );
     });
   });
 });

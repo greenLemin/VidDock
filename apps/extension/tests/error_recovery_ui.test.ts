@@ -304,7 +304,7 @@ describe('TASK-P1-04: Surface Structured Error Codes & Actionable Controls', () 
       expect(btn).not.toBeNull();
       expect(btn?.textContent).toBe('Start Now');
       expect(btn?.classList.contains('btn-primary')).toBe(true);
-      expect(btn?.getAttribute('aria-label')).toContain('Resume interrupted download');
+      expect(btn?.getAttribute('aria-label')).toBe('Start Now: resume interrupted download Queued Lecture');
     });
   });
 

@@ -68,8 +68,8 @@ describe('packages/native-host: plans.ts', () => {
   });
 
   it('decryptSegment decrypts AES-128-CBC ciphertext and handles decryption errors', () => {
-    const key = crypto.randomBytes(16);
-    const iv = crypto.randomBytes(16);
+    const key = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+    const iv = Buffer.from('0f1e2d3c4b5a69788796a5b4c3d2e1f0', 'hex');
     const plaintext = Buffer.from('VidDock HLS media chunk data payload with padding');
 
     const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
@@ -78,8 +78,8 @@ describe('packages/native-host: plans.ts', () => {
     const decrypted = decryptSegment(ciphertext, key, iv);
     expect(decrypted.toString()).toBe(plaintext.toString());
 
-    // Corrupted ciphertext/key
-    const badKey = crypto.randomBytes(16);
+    // Corrupted ciphertext/key (deterministic bad key avoids 1/256 random PKCS#7 padding collisions)
+    const badKey = Buffer.from('ffeeddccbbaa99887766554433221100', 'hex');
     expect(() => decryptSegment(ciphertext, badKey, iv)).toThrow();
   });
 

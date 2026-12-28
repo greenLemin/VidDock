@@ -928,17 +928,17 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       const item = mediaItem({ id: 'named', title: 'Systems Design Lecture' });
       const card = api.createMediaCard(item);
       expect(card.querySelector('button.btn-primary')!.getAttribute('aria-label')).toBe(
-        'Download: Systems Design Lecture',
+        'Download Video: Systems Design Lecture',
       );
 
       const liveCard = api.createMediaCard(mediaItem({ id: 'live-named', title: 'Launch Live', isLive: true }));
       expect(liveCard.querySelector('button.btn-primary')!.getAttribute('aria-label')).toBe(
-        'Record live stream: Launch Live',
+        'Record Live Stream: Launch Live',
       );
 
       const html = readSource('../src/popup/index.html');
       expect(html).toContain('aria-label="Rescan current page"');
-      expect(html).toContain('aria-label="Open Download Dashboard"');
+      expect(html).toContain('aria-label="Dashboard: open download dashboard"');
     });
 
     it('exposes segmented capture/layout controls as radio groups with aria-checked state', () => {

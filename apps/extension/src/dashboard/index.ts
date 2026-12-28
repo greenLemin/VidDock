@@ -1,5 +1,6 @@
 import type { BgResponse, DownloadTask, NativeStatus, PopupState } from '@viddock/shared';
 import { isActive } from '@viddock/shared';
+import { setAccessibleButtonLabel } from '../ui/a11y.ts';
 import {
   computeReconnectDelay,
   formatBytes,
@@ -986,13 +987,18 @@ export class DashboardController {
       label: string,
       className: string,
       onClick: () => void,
-      ariaLabel = `${label}: ${task.title}`,
+      context: string = task.title,
+      customAriaLabel?: string,
     ): HTMLButtonElement => {
       const button = document.createElement('button');
       button.className = className;
       button.textContent = label;
       button.setAttribute('data-action', action);
-      button.setAttribute('aria-label', ariaLabel);
+      if (customAriaLabel) {
+        button.setAttribute('aria-label', customAriaLabel);
+      } else {
+        setAccessibleButtonLabel(button, label, context);
+      }
       button.addEventListener('click', onClick);
       actions.appendChild(button);
       return button;
@@ -1005,7 +1011,7 @@ export class DashboardController {
           'Stop & Save',
           'btn-primary btn-sm btn-stop',
           () => this.executeAction(task.id, 'stop'),
-          `Stop and save live recording: ${task.title}`,
+          task.title,
         );
       } else {
         // The native host rejects pause for live captures; only Stop & Save
@@ -1015,6 +1021,7 @@ export class DashboardController {
           'Pause',
           'btn-secondary btn-sm btn-pause',
           () => this.executeAction(task.id, 'pause'),
+          task.title,
           `Pause download: ${task.title}`,
         );
       }
@@ -1023,6 +1030,7 @@ export class DashboardController {
         'Cancel',
         'btn-danger btn-sm btn-cancel',
         () => this.executeAction(task.id, 'cancel'),
+        task.title,
         `Cancel download: ${task.title}`,
       );
     } else if (task.state === 'paused') {
@@ -1033,7 +1041,7 @@ export class DashboardController {
           'Start New',
           'btn-primary btn-sm',
           () => this.executeAction(task.id, 'retry'),
-          `Start a new live capture for ${task.title}`,
+          `live capture for ${task.title}`,
         );
       } else {
         addAction('resume', 'Resume', 'btn-primary btn-sm', () => this.executeAction(task.id, 'resume'));
@@ -1043,6 +1051,7 @@ export class DashboardController {
         'Cancel',
         'btn-danger btn-sm btn-cancel',
         () => this.executeAction(task.id, 'cancel'),
+        task.title,
         `Cancel download: ${task.title}`,
       );
     } else if (task.state === 'completed') {
@@ -1057,7 +1066,7 @@ export class DashboardController {
         () => {
           void this.redownloadTask(task, btnRedownload);
         },
-        `Download again: ${task.title}`,
+        task.title,
       );
       this.appendRemoveButton(actions, task);
     } else if (task.state === 'queued') {
@@ -1071,10 +1080,10 @@ export class DashboardController {
         `${isInterruptedRecovery ? 'btn-primary' : 'btn-secondary'} btn-sm btn-start`,
         () => this.executeAction(task.id, 'force-start'),
         companionOffline
-          ? `Start Now disabled for ${task.title}: companion is offline`
+          ? `disabled for ${task.title}, companion is offline`
           : isInterruptedRecovery
-            ? `Resume interrupted download ${task.title}`
-            : `Start ${task.title} now`,
+            ? `resume interrupted download ${task.title}`
+            : task.title,
       );
       if (companionOffline) {
         startBtn.disabled = true;
@@ -1085,6 +1094,7 @@ export class DashboardController {
         'Cancel',
         'btn-secondary btn-sm btn-cancel',
         () => this.executeAction(task.id, 'cancel'),
+        task.title,
         `Cancel download: ${task.title}`,
       );
       this.appendRemoveButton(actions, task);
@@ -1094,6 +1104,7 @@ export class DashboardController {
         'Retry',
         'btn-secondary btn-sm btn-retry',
         () => this.executeAction(task.id, 'retry'),
+        task.title,
         `Retry download: ${task.title}`,
       );
       this.appendRemoveButton(actions, task);
@@ -1469,6 +1480,7 @@ export class DashboardController {
     if (button) {
       button.disabled = true;
       button.textContent = 'Starting…';
+      setAccessibleButtonLabel(button, 'Starting…');
     }
     try {
       // Message contract owned by the background workstream; typed locally so
@@ -1482,12 +1494,14 @@ export class DashboardController {
       if (button) {
         button.disabled = false;
         button.textContent = 'Download again';
+        setAccessibleButtonLabel(button, 'Download again', task.title);
       }
     } catch (error) {
       this.showStatus(`Could not start a new download: ${describeUiError(error)}`, 'error');
       if (button) {
         button.disabled = false;
         button.textContent = 'Download again';
+        setAccessibleButtonLabel(button, 'Download again', task.title);
       }
     }
   }
