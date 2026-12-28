@@ -543,37 +543,122 @@ export class DownloadJob {
     if (this.req.subtitleMode === 'none') return out;
     const dir = path.join(this.workDir, 'subs');
     fs.mkdirSync(dir, { recursive: true });
-    let idx = 0;
-    for (const sub of this.req.subtitles) {
-      const file = path.join(dir, `${idx++}.vtt`);
-      try {
-        const { text } = await client.getText(sub.url, signal);
-        const vtt = /^\s*#EXTM3U/.test(text)
-          ? await this.mergeVttPlaylist(text, sub.url, client, signal)
-          : normalizeVtt(text);
-        fs.writeFileSync(file, vtt);
-        out.push({ file, language: sub.language, label: sub.label });
-      } catch (e) {
-        if (e instanceof AbortedError) throw e;
-        const w = this.info.warnings ?? [];
-        this.info = {
-          ...this.info,
-          warnings: [...w, `Subtitle "${sub.label ?? sub.language ?? idx}" could not be downloaded`],
+    if (this.req.subtitles.length === 0) return out;
+    if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
+
+    const limiter = new ConcurrencyLimiter(Math.max(1, this.req.options.segmentConcurrency));
+    const results: (MuxSubtitle | undefined)[] = new Array(this.req.subtitles.length);
+    const trackWarnings: (string | undefined)[] = new Array(this.req.subtitles.length);
+    let outerAbortError: AbortedError | undefined;
+
+    await Promise.all(
+      this.req.subtitles.map(async (sub, index) => {
+        const file = path.join(dir, `${index}.vtt`);
+        const trackController = new AbortController();
+        const onOuterAbort = () => {
+          if (!trackController.signal.aborted) trackController.abort(signal.reason);
         };
-      }
+        if (signal.aborted) {
+          onOuterAbort();
+        } else {
+          signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+
+        try {
+          const { text } = await limiter.run(
+            () => client.getText(sub.url, trackController.signal),
+            trackController.signal,
+          );
+          const vtt = /^\s*#EXTM3U/.test(text)
+            ? await this.mergeVttPlaylist(text, sub.url, client, trackController.signal, limiter)
+            : normalizeVtt(text);
+          if (trackController.signal.aborted) {
+            throw new AbortedError(String(trackController.signal.reason ?? 'aborted'));
+          }
+          fs.writeFileSync(file, vtt);
+          results[index] = { file, language: sub.language, label: sub.label };
+        } catch (e) {
+          if (!trackController.signal.aborted) trackController.abort('track-error');
+          if (signal.aborted || e instanceof AbortedError) {
+            outerAbortError ??= e instanceof AbortedError ? e : new AbortedError(String(signal.reason ?? 'aborted'));
+            return;
+          }
+          trackWarnings[index] = `Subtitle "${sub.label ?? sub.language ?? index + 1}" could not be downloaded`;
+        } finally {
+          signal.removeEventListener('abort', onOuterAbort);
+        }
+      }),
+    );
+
+    if (signal.aborted || outerAbortError) {
+      throw outerAbortError ?? new AbortedError(String(signal.reason ?? 'aborted'));
+    }
+
+    const newWarnings = trackWarnings.filter((w): w is string => w !== undefined);
+    if (newWarnings.length > 0) {
+      const w = this.info.warnings ?? [];
+      this.info = {
+        ...this.info,
+        warnings: [...w, ...newWarnings],
+      };
+    }
+
+    for (const item of results) {
+      if (item) out.push(item);
     }
     return out;
   }
 
-  private async mergeVttPlaylist(text: string, url: string, client: HttpClient, signal: AbortSignal): Promise<string> {
+  private async mergeVttPlaylist(
+    text: string,
+    url: string,
+    client: HttpClient,
+    signal: AbortSignal,
+    limiter?: ConcurrencyLimiter,
+  ): Promise<string> {
+    if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
     const pl = parseHls(text, url);
     if (pl.type !== 'media') throw new Error('subtitle playlist is not a media playlist');
-    let merged = 'WEBVTT\n\n';
-    for (const seg of pl.segments) {
-      const buf = await client.getBuffer({ url: seg.url }, signal);
-      merged += stripVttHeader(buf.toString('utf8')) + '\n';
+    if (pl.segments.length === 0) return 'WEBVTT\n\n';
+
+    const pool = limiter ?? new ConcurrencyLimiter(Math.max(1, this.req.options.segmentConcurrency));
+    const segController = new AbortController();
+    const onAbort = () => {
+      if (!segController.signal.aborted) segController.abort(signal.reason);
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
     }
-    return merged;
+
+    const bodies: string[] = new Array(pl.segments.length);
+    let firstError: unknown;
+
+    try {
+      await Promise.all(
+        pl.segments.map(async (seg, index) => {
+          try {
+            const buf = await pool.run(
+              () => client.getBuffer({ url: seg.url }, segController.signal),
+              segController.signal,
+            );
+            bodies[index] = stripVttHeader(buf.toString('utf8')) + '\n';
+          } catch (e) {
+            if (firstError === undefined && (!segController.signal.aborted || !(e instanceof AbortedError))) {
+              firstError = e;
+            }
+            if (!segController.signal.aborted) segController.abort('segment-error');
+          }
+        }),
+      );
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+
+    if (signal.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
+    if (firstError !== undefined) throw firstError;
+    return 'WEBVTT\n\n' + bodies.join('');
   }
 
   private liveProcessingSignal(): AbortSignal {
@@ -1072,6 +1157,61 @@ export class DownloadJob {
     if (failure !== undefined) throw failure;
     if (signal.aborted) throw new AbortedError(String(signal.reason));
     return { skippedParts };
+  }
+}
+
+/** Bounded FIFO concurrency pool that honors AbortSignal while waiting for a slot. */
+class ConcurrencyLimiter {
+  private readonly limit: number;
+  private active = 0;
+  private readonly waiters = new Set<() => void>();
+
+  constructor(limit: number) {
+    this.limit = Math.max(1, Math.floor(limit) || 1);
+  }
+
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
+    await this.acquire(signal);
+    try {
+      if (signal?.aborted) throw new AbortedError(String(signal.reason ?? 'aborted'));
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
+
+  private acquire(signal?: AbortSignal): Promise<void> {
+    if (this.active < this.limit) {
+      this.active++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new AbortedError(String(signal.reason ?? 'aborted')));
+        return;
+      }
+      const onAbort = () => {
+        this.waiters.delete(grant);
+        reject(new AbortedError(String(signal?.reason ?? 'aborted')));
+      };
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.waiters.add(grant);
+    });
+  }
+
+  private release(): void {
+    const next = this.waiters.values().next();
+    if (!next.done) {
+      this.waiters.delete(next.value);
+      next.value();
+    } else {
+      this.active--;
+    }
   }
 }
 
