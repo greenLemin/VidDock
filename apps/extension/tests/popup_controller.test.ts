@@ -1155,4 +1155,353 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('renders Downloaded and In Progress badges, Reveal, and Download Again on standard and Mediasite cards', async () => {
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 'new_1' } } as never);
+    const controller = new PopupController();
+
+    const completedItem: MediaItem = {
+      id: 'vod_done',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://cdn.example.com/course/lec1.m3u8?token=fresh_token&sig=xyz',
+      title: 'Lecture 1',
+      pageUrl: 'https://example.com/course',
+      qualities: [{ id: 'q1', label: '1080p', ref: 'https://cdn.example.com/course/1080.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const inProgressItem: MediaItem = {
+      id: 'vod_active',
+      tabId: 1,
+      kind: 'direct',
+      url: 'https://cdn.example.com/course/lec2.mp4',
+      title: 'Lecture 2',
+      pageUrl: 'https://example.com/course',
+      qualities: [{ id: 'q1', label: 'Default', ref: 'https://cdn.example.com/course/lec2.mp4' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const mediasiteCam: MediaItem = {
+      id: 'ms_cam',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://ms.example.edu/cam.m3u8',
+      title: 'Chemistry 101 - Primary video',
+      pageUrl: 'https://ms.example.edu/watch',
+      qualities: [{ id: 'q1', label: '720p', ref: 'https://ms.example.edu/cam720.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      groupId: 'ms_group_1',
+      trackLabel: 'Camera',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const mediasiteSlides: MediaItem = {
+      id: 'ms_slides',
+      tabId: 1,
+      kind: 'hls',
+      url: 'https://ms.example.edu/slides.m3u8',
+      title: 'Chemistry 101 - Slides',
+      pageUrl: 'https://ms.example.edu/watch',
+      qualities: [{ id: 'q1', label: '720p', ref: 'https://ms.example.edu/slides720.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      groupId: 'ms_group_1',
+      trackLabel: 'Slides',
+      hasVideo: true,
+      hasAudio: false,
+      detectedAt: Date.now(),
+    };
+
+    const completedTask: DownloadTask = {
+      id: 'task_done_1',
+      engine: 'native',
+      kind: 'hls',
+      title: 'Lecture 1',
+      sourceUrl: 'https://cdn.example.com/course/lec1.m3u8',
+      pageUrl: 'https://example.com/course',
+      state: 'completed',
+      outputPath: '/Users/test/Downloads/Lecture 1.mp4',
+      progress: {
+        bytesDownloaded: 1000,
+        bytesPerSec: 0,
+        segmentsDone: 10,
+        segmentsTotal: 10,
+        percent: 100,
+        elapsedMs: 1000,
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const activeTask: DownloadTask = {
+      id: 'task_active_1',
+      engine: 'chrome',
+      kind: 'direct',
+      title: 'Lecture 2',
+      sourceUrl: 'https://cdn.example.com/course/lec2.mp4',
+      pageUrl: 'https://example.com/course',
+      state: 'downloading',
+      chromeDownloadId: 42,
+      progress: {
+        bytesDownloaded: 500,
+        totalBytes: 1000,
+        bytesPerSec: 100,
+        segmentsDone: 0,
+        segmentsTotal: 0,
+        percent: 50,
+        elapsedMs: 500,
+      },
+      createdAt: 1500,
+      updatedAt: 2500,
+    };
+
+    const completedMediasiteNoPath: DownloadTask = {
+      id: 'task_ms_done',
+      engine: 'native',
+      kind: 'hls',
+      title: 'Chemistry 101',
+      sourceUrl: 'https://ms.example.edu/cam.m3u8',
+      pageUrl: 'https://ms.example.edu/watch',
+      state: 'completed',
+      progress: {
+        bytesDownloaded: 2000,
+        bytesPerSec: 0,
+        segmentsDone: 20,
+        segmentsTotal: 20,
+        percent: 100,
+        elapsedMs: 2000,
+      },
+      createdAt: 1200,
+      updatedAt: 2200,
+    };
+
+    (controller as unknown as { state: PopupState }).state = {
+      tabId: 1,
+      tabTitle: 'Course',
+      tabUrl: 'https://example.com/course',
+      items: [completedItem, inProgressItem, mediasiteCam, mediasiteSlides],
+      tasks: [completedTask, activeTask, completedMediasiteNoPath],
+      settings: {
+        preferredQuality: 'best',
+        container: 'auto',
+        filenameTemplate: '{title}',
+        maxSimultaneous: 3,
+        segmentConcurrency: 6,
+        maxRetries: 5,
+        retryBaseMs: 1000,
+        notifications: true,
+        theme: 'system',
+        subtitleMode: 'separate',
+        outputDir: '',
+        directViaChrome: true,
+        minDirectBytes: 262144,
+        dualStreamLayout: 'side-by-side',
+      },
+      native: { connected: true },
+      scanning: false,
+    };
+
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](true);
+
+    const mediaList = elements.get('media-list')!;
+    const doneCard = mediaList.querySelector('[data-item-id="vod_done"]')!;
+    expect(doneCard.querySelector('.badge-downloaded')?.textContent).toBe('Downloaded');
+    const revealBtn = doneCard.querySelector('.btn-reveal-file')!;
+    expect(revealBtn).toBeTruthy();
+    expect(revealBtn.textContent).toBe('Reveal');
+    const downloadAgainBtn = doneCard.querySelector('.btn-download-again')!;
+    expect(downloadAgainBtn).toBeTruthy();
+    expect(downloadAgainBtn.textContent).toBe('Download Again');
+
+    // Clicking Reveal sends taskAction reveal
+    revealBtn.click?.();
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'taskAction',
+      taskId: 'task_done_1',
+      action: 'reveal',
+    });
+
+    // Clicking Download Again sends startDownload with allowDuplicate: true
+    downloadAgainBtn.click?.();
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'startDownload',
+          params: expect.objectContaining({
+            itemId: 'vod_done',
+            allowDuplicate: true,
+          }),
+        }),
+      );
+    });
+
+    // In-progress card shows In Progress badge and disabled button
+    const activeCard = mediaList.querySelector('[data-item-id="vod_active"]')!;
+    expect(activeCard.querySelector('.badge-in-progress')?.textContent).toBe('In Progress');
+    const inProgressBtn = activeCard.querySelector('.btn-in-progress')!;
+    expect(inProgressBtn.disabled).toBe(true);
+    expect(inProgressBtn.textContent).toBe('In Progress');
+
+    // Mediasite completed card without outputPath/chromeDownloadId hides Reveal but shows Downloaded + Download Again
+    const msCard = mediaList.querySelector('[data-presentation-id="ms_group_1"]')!;
+    expect(msCard.querySelector('.badge-downloaded')?.textContent).toBe('Downloaded');
+    expect(msCard.querySelector('.btn-reveal-file')).toBeNull();
+    expect(msCard.querySelector('.btn-download-again')?.textContent).toBe('Download Again');
+  });
+
+  it('skips matched active/completed items during initial batch auto-selection while allowing manual re-selection and re-renders on task state changes', async () => {
+    const controller = new PopupController();
+
+    const itemDone: MediaItem = {
+      id: 'batch_done',
+      tabId: 1,
+      kind: 'direct',
+      url: 'https://cdn.example.com/done.mp4',
+      title: 'Already Done',
+      pageUrl: 'https://example.com/list',
+      qualities: [{ id: 'q1', label: 'Default', ref: 'https://cdn.example.com/done.mp4' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+    const itemNew: MediaItem = {
+      id: 'batch_new',
+      tabId: 1,
+      kind: 'direct',
+      url: 'https://cdn.example.com/new.mp4',
+      title: 'Brand New',
+      pageUrl: 'https://example.com/list',
+      qualities: [{ id: 'q1', label: 'Default', ref: 'https://cdn.example.com/new.mp4' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    const doneTask: DownloadTask = {
+      id: 'task_batch_done',
+      engine: 'chrome',
+      kind: 'direct',
+      title: 'Already Done',
+      sourceUrl: 'https://cdn.example.com/done.mp4',
+      pageUrl: 'https://example.com/list',
+      state: 'completed',
+      chromeDownloadId: 77,
+      progress: {
+        bytesDownloaded: 1000,
+        bytesPerSec: 0,
+        segmentsDone: 0,
+        segmentsTotal: 0,
+        percent: 100,
+        elapsedMs: 1000,
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const state: PopupState = {
+      tabId: 1,
+      tabTitle: 'List',
+      tabUrl: 'https://example.com/list',
+      items: [itemDone, itemNew],
+      tasks: [doneTask],
+      settings: {
+        preferredQuality: 'best',
+        container: 'auto',
+        filenameTemplate: '{title}',
+        maxSimultaneous: 3,
+        segmentConcurrency: 6,
+        maxRetries: 5,
+        retryBaseMs: 1000,
+        notifications: true,
+        theme: 'system',
+        subtitleMode: 'separate',
+        outputDir: '',
+        directViaChrome: true,
+        minDirectBytes: 262144,
+        dualStreamLayout: 'side-by-side',
+      },
+      native: { connected: true },
+      scanning: false,
+    };
+    (controller as unknown as { state: PopupState }).state = state;
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](false);
+
+    const mediaList = elements.get('media-list')!;
+    const doneCheckbox = mediaList
+      .querySelector('[data-item-id="batch_done"]')
+      ?.querySelector('.media-select-checkbox') as (MockElement & { checked?: boolean }) | null;
+    const newCheckbox = mediaList
+      .querySelector('[data-item-id="batch_new"]')
+      ?.querySelector('.media-select-checkbox') as (MockElement & { checked?: boolean }) | null;
+
+    expect(doneCheckbox?.checked).toBe(false);
+    expect(newCheckbox?.checked).toBe(true);
+    expect(elements.get('btn-download-all')?.textContent).toBe('Download Selected (1)');
+
+    // Manually checking the completed item enables re-downloading it in batch
+    if (doneCheckbox) {
+      doneCheckbox.checked = true;
+      doneCheckbox.dispatchEvent({ type: 'change' });
+    }
+    expect(elements.get('btn-download-all')?.textContent).toBe('Download All');
+
+    // When a task starts for batch_new, mediaListSignature changes and re-renders its card to In Progress
+    state.tasks = [
+      doneTask,
+      {
+        id: 'task_batch_new',
+        engine: 'chrome',
+        kind: 'direct',
+        title: 'Brand New',
+        sourceUrl: 'https://cdn.example.com/new.mp4',
+        pageUrl: 'https://example.com/list',
+        state: 'downloading',
+        chromeDownloadId: 88,
+        progress: {
+          bytesDownloaded: 200,
+          totalBytes: 1000,
+          bytesPerSec: 100,
+          segmentsDone: 0,
+          segmentsTotal: 0,
+          percent: 20,
+          elapsedMs: 200,
+        },
+        createdAt: 3000,
+        updatedAt: 3000,
+      },
+    ];
+    (controller as unknown as { renderMediaList: (force?: boolean) => void })['renderMediaList'](false);
+
+    const newCardAfterStart = mediaList.querySelector('[data-item-id="batch_new"]')!;
+    expect(newCardAfterStart.querySelector('.badge-in-progress')?.textContent).toBe('In Progress');
+    // Manually checked completed item remains checked across re-renders
+    const doneCheckboxAfterRerender = mediaList
+      .querySelector('[data-item-id="batch_done"]')
+      ?.querySelector('.media-select-checkbox') as (MockElement & { checked?: boolean }) | null;
+    expect(doneCheckboxAfterRerender?.checked).toBe(true);
+  });
 });

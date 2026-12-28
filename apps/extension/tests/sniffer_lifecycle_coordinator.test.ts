@@ -518,7 +518,10 @@ describe('Lifecycle, Sniffer & TaskCoordinator Deep Unit Tests', () => {
 
       // 5. Direct media with directViaChrome = false routes to native host
       await coordinator.setSettings({ directViaChrome: false });
-      const { taskId: directNativeId } = await coordinator.startDownload({ itemId: 'direct_item_2' });
+      const { taskId: directNativeId } = await coordinator.startDownload({
+        itemId: 'direct_item_2',
+        allowDuplicate: true,
+      });
       expect(coordinator.getTask(directNativeId)?.engine).toBe('native');
 
       client.disconnect();
