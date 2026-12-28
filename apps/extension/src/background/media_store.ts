@@ -1,4 +1,4 @@
-import type { AudioTrack, MediaItem, Quality, SubtitleTrack } from '@viddock/shared';
+import type { AudioTrack, MediaItem, MediaSource, Quality, SubtitleTrack } from '@viddock/shared';
 import { dedupeKey, routeKey } from '@viddock/shared';
 import { taskCoordinator } from './task_coordinator.ts';
 
@@ -157,6 +157,16 @@ function mergeSubtitles(existing: SubtitleTrack[], incoming: SubtitleTrack[]): S
     }
   }
   return merged;
+}
+
+const SOURCE_PRECEDENCE: Record<MediaSource, number> = {
+  dom: 0,
+  network: 1,
+  mediasite: 2,
+};
+
+function mergeSource(existing: MediaSource, incoming: MediaSource): MediaSource {
+  return SOURCE_PRECEDENCE[incoming] > SOURCE_PRECEDENCE[existing] ? incoming : existing;
 }
 
 function isPhantomBlob(item: MediaItem): boolean {
@@ -349,8 +359,12 @@ export class TabMediaStore {
     existing.hasVideo = existing.hasVideo || incoming.hasVideo;
     existing.hasAudio = existing.hasAudio || incoming.hasAudio;
 
+    existing.source = mergeSource(existing.source, incoming.source);
+
     if (incoming.groupId && !existing.groupId) existing.groupId = incoming.groupId;
-    if (incoming.trackLabel && !existing.trackLabel) existing.trackLabel = incoming.trackLabel;
+    if (incoming.trackLabel && (!existing.trackLabel || (incoming.source === 'mediasite' && incomingIsNewer))) {
+      existing.trackLabel = incoming.trackLabel;
+    }
     if (incoming.layout && !existing.layout) existing.layout = incoming.layout;
 
     // A richer manifest replaces the placeholder "Default" quality; otherwise merge refinements.

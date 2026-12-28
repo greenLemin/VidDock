@@ -1,5 +1,14 @@
-import type { MediasiteReport } from '@viddock/shared';
-import { isMediasiteUrl } from '@viddock/shared';
+import type { MediasitePresentation, MediasiteReport } from '@viddock/shared';
+import { isAudioUrlOrMime, isMediasiteUrl, mediasitePresentationId, parsePlayerOptions } from '@viddock/shared';
+
+interface ScriptCandidate {
+  payload: unknown;
+  presentation: MediasitePresentation;
+  videoUrls: string[];
+  videoStreamCount: number;
+  streamCount: number;
+  uniqueUrlCount: number;
+}
 
 export function extractBalancedJson(text: string, startIndex: number): string | null {
   if (!text || startIndex < 0 || startIndex >= text.length || text[startIndex] !== '{') {
@@ -43,6 +52,9 @@ const SCAN_DEBOUNCE_MS = 200;
 
 export class MediasiteDetector {
   private reported = false;
+  private observationComplete = false;
+  private lastReportSignature = '';
+  private discoveredVideoUrls = new Set<string>();
   private lastProvisionalKey = '';
   private lastUrl = '';
   private active = false;
@@ -100,7 +112,7 @@ export class MediasiteDetector {
 
   /** Re-create the MutationObserver and bounded rescan interval (idempotent). */
   private startObservation(): void {
-    if (this.reported || this.observing) return;
+    if (this.observationComplete || this.observing) return;
     this.attachRouteListeners();
     this.observing = true;
 
@@ -122,7 +134,7 @@ export class MediasiteDetector {
       this.intervalId = this.win.setInterval(() => {
         this.rescanAttempts++;
         this.scan();
-        if (this.reported || this.rescanAttempts >= MAX_RESCAN_ATTEMPTS) this.stopObservation();
+        if (this.observationComplete || this.rescanAttempts >= MAX_RESCAN_ATTEMPTS) this.stopObservation();
       }, RESCAN_INTERVAL_MS);
     }
   }
@@ -157,9 +169,9 @@ export class MediasiteDetector {
     } else {
       this.scan();
     }
-    // The initial scan may have produced a definitive report; route listeners stay attached so a
-    // later SPA transition can still re-arm detection.
-    if (this.reported) return;
+    // The initial scan may have already discovered all streams (>= 2 video streams); route
+    // listeners stay attached so a later SPA transition can still re-arm detection.
+    if (this.observationComplete) return;
     // Do not pay for a mutation observer + 40 s of periodic rescans on every unrelated page: only
     // Mediasite-looking documents get continuous observation. Route listeners stay attached, so an
     // SPA navigation onto a Mediasite player re-arms observation through this method.
@@ -174,7 +186,7 @@ export class MediasiteDetector {
   }
 
   public scheduleScan(): void {
-    if (this.reported) return;
+    if (this.observationComplete) return;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
@@ -182,65 +194,157 @@ export class MediasiteDetector {
     }, SCAN_DEBOUNCE_MS);
   }
 
-  public scan(): MediasiteReport | null {
-    if (this.reported) return null;
-    if (!this.isMediasitePage()) return null;
+  private extractPayloadsFromScript(text: string): unknown[] {
+    if (
+      !text.includes('GetPlayerOptions') &&
+      !text.includes('MediasitePlayerConfiguration') &&
+      !text.includes('"Presentation"')
+    ) {
+      return [];
+    }
 
-    // 1. Look for embedded Mediasite Player Options in script tags
-    const scripts = this.doc?.querySelectorAll ? this.doc.querySelectorAll('script') : [];
-    for (const s of Array.from(scripts)) {
-      const text = s.textContent || '';
-      if (
-        text.includes('GetPlayerOptions') ||
-        text.includes('MediasitePlayerConfiguration') ||
-        text.includes('"Presentation"')
-      ) {
-        // Try balanced-brace extraction around "Presentation" matches
-        const presRegex = /["']?Presentation["']?/g;
-        let presMatch: RegExpExecArray | null;
-        while ((presMatch = presRegex.exec(text)) !== null) {
-          const presIdx = presMatch.index;
-          for (let i = presIdx - 1; i >= 0; i--) {
-            if (text[i] === '{') {
-              const candidate = extractBalancedJson(text, i);
-              if (candidate && i + candidate.length > presIdx) {
-                try {
-                  const parsed = JSON.parse(candidate);
-                  if (
-                    parsed &&
-                    typeof parsed === 'object' &&
-                    ('Presentation' in (parsed as Record<string, unknown>) ||
-                      Boolean((parsed as { d?: { Presentation?: unknown } })?.d?.Presentation))
-                  ) {
-                    return this.dispatchReport(parsed);
-                  }
-                } catch {}
+    const payloads: unknown[] = [];
+
+    // Try balanced-brace extraction around "Presentation" matches
+    const presRegex = /["']?Presentation["']?/g;
+    let presMatch: RegExpExecArray | null;
+    while ((presMatch = presRegex.exec(text)) !== null) {
+      const presIdx = presMatch.index;
+      for (let i = presIdx - 1; i >= 0; i--) {
+        if (text[i] === '{') {
+          const candidate = extractBalancedJson(text, i);
+          if (candidate && i + candidate.length > presIdx) {
+            try {
+              const parsed = JSON.parse(candidate);
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                ('Presentation' in (parsed as Record<string, unknown>) ||
+                  Boolean((parsed as { d?: { Presentation?: unknown } })?.d?.Presentation))
+              ) {
+                payloads.push(parsed);
+                break;
               }
-            }
+            } catch {}
           }
-        }
-
-        // Try extracting JSON payload
-        const jsonMatch = text.match(/\{["']?Presentation["']?\s*:\s*\{[\s\S]*?\}\s*\}\s*\}/);
-        if (jsonMatch) {
-          try {
-            const parsed = JSON.parse(jsonMatch[0]);
-            return this.dispatchReport(parsed);
-          } catch {}
-        }
-
-        // Try extracting broader object containing Presentation
-        const varMatch = text.match(/var\s+\w+\s*=\s*(\{[\s\S]*?"Presentation"[\s\S]*?\});/);
-        if (varMatch && varMatch[1]) {
-          try {
-            const parsed = JSON.parse(varMatch[1]);
-            return this.dispatchReport(parsed);
-          } catch {}
         }
       }
     }
 
+    if (payloads.length > 0) return payloads;
+
+    // Try extracting JSON payload
+    const jsonMatch = text.match(/\{["']?Presentation["']?\s*:\s*\{[\s\S]*?\}\s*\}\s*\}/);
+    if (jsonMatch) {
+      try {
+        payloads.push(JSON.parse(jsonMatch[0]));
+        return payloads;
+      } catch {}
+    }
+
+    // Try extracting broader object containing Presentation
+    const varMatch = text.match(/var\s+\w+\s*=\s*(\{[\s\S]*?"Presentation"[\s\S]*?\});/);
+    if (varMatch && varMatch[1]) {
+      try {
+        payloads.push(JSON.parse(varMatch[1]));
+      } catch {}
+    }
+
+    return payloads;
+  }
+
+  private evaluateCandidate(payload: unknown, pageUrl: string): ScriptCandidate | null {
+    const presentation = parsePlayerOptions(payload, pageUrl);
+    if (!presentation) return null;
+
+    const playableStreams = presentation.streams.filter((s) => !s.slidesOnly && s.urls.length > 0);
+    const videoStreams = playableStreams.filter(
+      (s) => s.streamType !== 2 && !s.urls.every((u) => isAudioUrlOrMime(u.mimeType, u.url)),
+    );
+    const videoUrls = Array.from(new Set(videoStreams.flatMap((s) => s.urls.map((u) => u.derivedHls || u.url))));
+    const allUrls = new Set(playableStreams.flatMap((s) => s.urls.map((u) => u.derivedHls || u.url)));
+
+    return {
+      payload,
+      presentation,
+      videoUrls,
+      videoStreamCount: videoStreams.length,
+      streamCount: playableStreams.length,
+      uniqueUrlCount: allUrls.size,
+    };
+  }
+
+  private isBetterCandidate(candidate: ScriptCandidate, current: ScriptCandidate | null): boolean {
+    if (!current) return true;
+    if (candidate.videoStreamCount !== current.videoStreamCount) {
+      return candidate.videoStreamCount > current.videoStreamCount;
+    }
+    if (candidate.streamCount !== current.streamCount) {
+      return candidate.streamCount > current.streamCount;
+    }
+    if (candidate.uniqueUrlCount !== current.uniqueUrlCount) {
+      return candidate.uniqueUrlCount > current.uniqueUrlCount;
+    }
+    // Prefer the later script in DOM order on ties so updated scripts replace earlier ones.
+    return true;
+  }
+
+  private buildStreamSignature(pres: MediasitePresentation, pageUrl: string): string {
+    const presentationIdentity = pres.presentationId || mediasitePresentationId(pageUrl) || pres.title || '';
+    const streamUrls = Array.from(
+      new Set(
+        pres.streams
+          .filter((s) => !s.slidesOnly && s.urls.length > 0)
+          .flatMap((s) => s.urls.map((u) => u.derivedHls || u.url)),
+      ),
+    ).sort();
+    return JSON.stringify({
+      id: presentationIdentity,
+      urls: streamUrls,
+    });
+  }
+
+  public scan(): MediasiteReport | null {
+    if (this.observationComplete) return null;
+    if (!this.isMediasitePage()) return null;
+
+    const pageUrl = this.win?.location?.href || '';
+
+    // 1. Inspect all matching script tags on the page and pick the richest Presentation payload.
+    const scripts = this.doc?.querySelectorAll ? this.doc.querySelectorAll('script') : [];
+    let bestCandidate: ScriptCandidate | null = null;
+    for (const s of Array.from(scripts)) {
+      const text = s.textContent || '';
+      const payloads = this.extractPayloadsFromScript(text);
+      for (const parsed of payloads) {
+        const evaluated = this.evaluateCandidate(parsed, pageUrl);
+        if (evaluated && this.isBetterCandidate(evaluated, bestCandidate)) {
+          bestCandidate = evaluated;
+        }
+      }
+    }
+
+    if (bestCandidate) {
+      for (const url of bestCandidate.videoUrls) {
+        this.discoveredVideoUrls.add(url);
+      }
+      const complete = bestCandidate.videoStreamCount >= 2 || this.discoveredVideoUrls.size >= 2;
+      const signature = this.buildStreamSignature(bestCandidate.presentation, pageUrl);
+
+      if (signature === this.lastReportSignature) {
+        if (complete) {
+          this.observationComplete = true;
+          this.stopObservation();
+        }
+        return null;
+      }
+
+      this.lastReportSignature = signature;
+      return this.dispatchReport(bestCandidate.payload, false, complete);
+    }
+
     // 2. Fallback: inspect DOM slide metadata. This is *provisional*: more streams may load later.
+    if (this.reported) return null;
     const slides = this.doc?.querySelectorAll
       ? this.doc.querySelectorAll('.slide-image, .thumbnail-item img, [data-slide-time]')
       : [];
@@ -288,6 +392,9 @@ export class MediasiteDetector {
    */
   public reset(): void {
     this.reported = false;
+    this.observationComplete = false;
+    this.lastReportSignature = '';
+    this.discoveredVideoUrls.clear();
     this.lastProvisionalKey = '';
     this.rescanAttempts = 0;
     this.stopObservation();
@@ -295,11 +402,14 @@ export class MediasiteDetector {
     this.start();
   }
 
-  private dispatchReport(payload: unknown, provisional = false): MediasiteReport {
+  private dispatchReport(payload: unknown, provisional = false, complete = false): MediasiteReport {
     if (!provisional) {
       this.reported = true;
-      // Stop mutation/interval observation only; route listeners stay attached for SPA transitions.
-      this.stopObservation();
+      if (complete) {
+        this.observationComplete = true;
+        // Stop mutation/interval observation only; route listeners stay attached for SPA transitions.
+        this.stopObservation();
+      }
     }
     const report: MediasiteReport = {
       type: 'mediasiteOptions',
@@ -323,6 +433,9 @@ export class MediasiteDetector {
     if (href === this.lastUrl) return;
     this.lastUrl = href;
     this.reported = false;
+    this.observationComplete = false;
+    this.lastReportSignature = '';
+    this.discoveredVideoUrls.clear();
     this.lastProvisionalKey = '';
     this.rescanAttempts = 0;
     if (this.active) {

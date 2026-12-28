@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaItem } from '@viddock/shared';
 import { TabMediaStore } from '../src/background/media_store.ts';
+import { taskCoordinator } from '../src/background/task_coordinator.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
@@ -171,5 +172,181 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
 
     const badge = mockEnv.mockChrome.action.getBadge(5);
     expect(badge?.text).toBe('');
+  });
+
+  it('MS-06: promotes network-first HLS item to mediasite on merge and broadcasts updated item', async () => {
+    const broadcastSpy = vi.spyOn(taskCoordinator, 'broadcastMediaUpdate');
+    try {
+      const networkItem: MediaItem = {
+        id: 'media_net_1',
+        tabId: 10,
+        kind: 'hls',
+        url: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=aaa',
+        title: 'Unknown Video',
+        pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+        qualities: [
+          { id: 'q1080', label: '1080p', ref: 'https://cdn.mediasite.edu/pres30/1080.m3u8' },
+          { id: 'q720', label: '720p', ref: 'https://cdn.mediasite.edu/pres30/720.m3u8' },
+        ],
+        audioTracks: [],
+        subtitles: [],
+        source: 'network',
+        hasVideo: true,
+        hasAudio: true,
+        detectedAt: 1000,
+      };
+
+      const mediasiteItem: MediaItem = {
+        id: 'ms_10_pres30_0',
+        tabId: 10,
+        kind: 'hls',
+        url: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=bbb',
+        title: 'Lecture 30 - Primary video',
+        pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+        qualities: [{ id: 'best', label: 'Best Quality', ref: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=bbb' }],
+        audioTracks: [],
+        subtitles: [
+          { id: 'c_0', label: 'English', language: 'en', url: 'https://cdn.mediasite.edu/en.vtt', format: 'vtt' },
+        ],
+        source: 'mediasite',
+        groupId: 'pres30',
+        trackLabel: 'Primary video',
+        layout: 'side-by-side',
+        hasVideo: true,
+        hasAudio: true,
+        detectedAt: 2000,
+      };
+
+      expect(await store.addMediaItem(networkItem)).toBe(true);
+      broadcastSpy.mockClear();
+
+      expect(await store.addMediaItem(mediasiteItem)).toBe(false);
+
+      const items = await store.getTabMedia(10);
+      expect(items).toHaveLength(1);
+      expect(items[0]?.id).toBe('media_net_1');
+      expect(items[0]?.source).toBe('mediasite');
+      expect(items[0]?.groupId).toBe('pres30');
+      expect(items[0]?.trackLabel).toBe('Primary video');
+      expect(items[0]?.layout).toBe('side-by-side');
+      expect(items[0]?.url).toBe('https://cdn.mediasite.edu/pres30/cam.m3u8?token=bbb');
+      expect(items[0]?.subtitles).toHaveLength(1);
+      expect(items[0]?.qualities.some((q) => q.id === 'q1080')).toBe(true);
+      expect(broadcastSpy).toHaveBeenCalledWith(
+        10,
+        expect.objectContaining({
+          id: 'media_net_1',
+          source: 'mediasite',
+          groupId: 'pres30',
+          trackLabel: 'Primary video',
+          layout: 'side-by-side',
+        }),
+      );
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+  });
+
+  it('never downgrades a mediasite item when merged with a later network or dom item and refreshes signed URL', async () => {
+    const mediasiteItem: MediaItem = {
+      id: 'ms_11_pres30_0',
+      tabId: 11,
+      kind: 'hls',
+      url: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=old',
+      title: 'Lecture 30 - Primary video',
+      pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+      qualities: [{ id: 'best', label: 'Best Quality', ref: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=old' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      groupId: 'pres30',
+      trackLabel: 'Primary video',
+      layout: 'pip',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 1000,
+    };
+
+    const laterNetworkItem: MediaItem = {
+      id: 'media_11_net',
+      tabId: 11,
+      kind: 'hls',
+      url: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=fresh',
+      title: 'Unknown Video',
+      pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+      qualities: [{ id: 'best', label: 'Best Quality', ref: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=fresh' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 2000,
+    };
+
+    const laterDomItem: MediaItem = {
+      ...laterNetworkItem,
+      id: 'dom_11_1',
+      url: 'https://cdn.mediasite.edu/pres30/cam.m3u8?token=dom',
+      source: 'dom',
+      detectedAt: 3000,
+    };
+
+    await store.addMediaItem(mediasiteItem);
+    await store.addMediaItem(laterNetworkItem);
+
+    let items = await store.getTabMedia(11);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.source).toBe('mediasite');
+    expect(items[0]?.groupId).toBe('pres30');
+    expect(items[0]?.trackLabel).toBe('Primary video');
+    expect(items[0]?.layout).toBe('pip');
+    expect(items[0]?.url).toBe('https://cdn.mediasite.edu/pres30/cam.m3u8?token=fresh');
+
+    await store.addMediaItem(laterDomItem);
+    items = await store.getTabMedia(11);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.source).toBe('mediasite');
+    expect(items[0]?.layout).toBe('pip');
+  });
+
+  it('preserves existing layout while updating trackLabel when a 2-stream mediasite report refines a 1-stream item', async () => {
+    const singleStreamItem: MediaItem = {
+      id: 'ms_12_pres30_0',
+      tabId: 12,
+      kind: 'hls',
+      url: 'https://cdn.mediasite.edu/pres30/cam.m3u8',
+      title: 'Lecture 30 - Presentation video',
+      pageUrl: 'https://university.edu/Mediasite/Play/pres30',
+      qualities: [{ id: 'q1080', label: '1080p', ref: 'https://cdn.mediasite.edu/pres30/1080.m3u8' }],
+      audioTracks: [],
+      subtitles: [
+        { id: 'c_0', label: 'English', language: 'en', url: 'https://cdn.mediasite.edu/en.vtt', format: 'vtt' },
+      ],
+      source: 'mediasite',
+      groupId: 'pres30',
+      trackLabel: 'Presentation video',
+      layout: 'pip',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: 1000,
+    };
+
+    const dualStreamPrimary: MediaItem = {
+      ...singleStreamItem,
+      title: 'Lecture 30 - Primary video',
+      trackLabel: 'Primary video',
+      layout: 'side-by-side',
+      detectedAt: 2000,
+    };
+
+    await store.addMediaItem(singleStreamItem);
+    await store.addMediaItem(dualStreamPrimary);
+
+    const items = await store.getTabMedia(12);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.layout).toBe('pip');
+    expect(items[0]?.trackLabel).toBe('Primary video');
+    expect(items[0]?.subtitles).toHaveLength(1);
+    expect(items[0]?.qualities[0]?.id).toBe('q1080');
   });
 });
