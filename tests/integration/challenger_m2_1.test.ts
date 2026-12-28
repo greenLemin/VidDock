@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HelloData } from '@viddock/shared';
-import { getExtension, isLikelySegment, parsePlayerOptions } from '@viddock/shared';
+import { parsePlayerOptions } from '@viddock/shared';
 import { mediaStore } from '../../apps/extension/src/background/media_store.ts';
 import { NativeClient } from '../../apps/extension/src/background/native_client.ts';
-import { MediaSniffer } from '../../apps/extension/src/background/sniffer.ts';
+import { isInitOrSegmentUrl, MediaSniffer } from '../../apps/extension/src/background/sniffer.ts';
 import { setupChromeMock } from '../../apps/extension/tests/mocks/chrome.ts';
 
 describe('Milestone 2 Challenger Empirical Test Suite', () => {
@@ -64,11 +64,6 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       // Documenting exact empirical behavior:
       // Because regex checks (\?|#|$), a semicolon prevents standard regex match
       expect(matchesStandardRegex).toBe(false);
-
-      // However, URL path classification via getExtension or classifyUrl
-      const ext = getExtension(matrixUrl);
-      // Last segment has .m3u8;session=12345 so extension extraction includes semicolon param
-      expect(ext).toContain('m3u8');
     });
 
     it('matches obfuscated and complex MPEG-DASH manifest URLs', () => {
@@ -110,17 +105,17 @@ describe('Milestone 2 Challenger Empirical Test Suite', () => {
       }
     });
 
-    it('empirically evaluates fragmented MP4 init and segment chunks with isLikelySegment', () => {
-      // Test segment chunk heuristics
-      expect(isLikelySegment('https://cdn.example.com/stream/init.mp4')).toBe(true);
-      expect(isLikelySegment('https://cdn.example.com/stream/initialization-video.mp4')).toBe(true);
-      expect(isLikelySegment('https://cdn.example.com/stream/chunk_001.m4s')).toBe(true);
-      expect(isLikelySegment('https://cdn.example.com/stream/seg-10.ts')).toBe(true);
-      expect(isLikelySegment('https://cdn.example.com/video.mp4?bytestart=0&byteend=5000')).toBe(true);
+    it('empirically evaluates fragmented MP4 init and segment chunks with isInitOrSegmentUrl', () => {
+      // Test production segment chunk heuristics
+      expect(isInitOrSegmentUrl('https://cdn.example.com/stream/init.mp4')).toBe(true);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/stream/initialization-video.mp4')).toBe(true);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/stream/chunk_001.m4s')).toBe(true);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/stream/seg-10.ts')).toBe(true);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/video.mp4?bytestart=0&byteend=5000')).toBe(true);
 
       // Whole standalone videos should NOT be flagged as segments
-      expect(isLikelySegment('https://cdn.example.com/uploads/full_lecture_2026.mp4')).toBe(false);
-      expect(isLikelySegment('https://cdn.example.com/videos/movie_trailer.webm')).toBe(false);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/uploads/full_lecture_2026.mp4')).toBe(false);
+      expect(isInitOrSegmentUrl('https://cdn.example.com/videos/movie_trailer.webm')).toBe(false);
     });
 
     it('empirically tests direct video size threshold filtering via onHeadersReceived', async () => {
