@@ -845,7 +845,7 @@ export class PopupController {
       }
     }
     for (const [groupId, gItems] of mediasiteGroups.entries()) {
-      if (!gItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
+      if (gItems.some((i) => !i.unsupportedReason && !this.itemNeedsCompanion(i))) {
         ids.push(groupId);
       }
     }
@@ -1552,8 +1552,9 @@ export class PopupController {
     const topLeft = document.createElement('div');
     topLeft.className = 'media-top-left';
 
-    const isUnsupported = items.some((i) => i.unsupportedReason);
-    const groupNeedsCompanion = items.some((i) => this.itemNeedsCompanion(i));
+    const playableItems = items.filter((i) => !i.unsupportedReason);
+    const isUnsupported = playableItems.length === 0;
+    const groupNeedsCompanion = playableItems.some((i) => this.itemNeedsCompanion(i));
     if (showSelection && !isUnsupported && !groupNeedsCompanion) {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -1595,7 +1596,8 @@ export class PopupController {
     card.appendChild(topRow);
 
     // Presentation Title
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const primaryPool = playableItems.length > 0 ? playableItems : items;
+    const primaryItem = primaryPool.find((i) => i.hasVideo) || primaryPool[0]!;
     const titleText =
       primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
       primaryItem.title;
@@ -1800,8 +1802,9 @@ export class PopupController {
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
-    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
+    const unsupported =
+      playableItems.length === 0 ? items.find((i) => i.unsupportedReason)?.unsupportedReason : undefined;
+    const needsCompanion = groupNeedsCompanion;
     if (unsupported) {
       btnDownload.disabled = true;
       btnDownload.style.opacity = '0.6';
@@ -2035,8 +2038,9 @@ export class PopupController {
       let failedCount = 0;
 
       for (const [groupId, groupItems] of mediasiteGroups.entries()) {
-        if (targetIds.includes(groupId) && !groupItems.some((i) => i.unsupportedReason || this.itemNeedsCompanion(i))) {
-          const result = await this.downloadMediasiteGroup(groupId, groupItems);
+        const playableItems = groupItems.filter((i) => !i.unsupportedReason && !this.itemNeedsCompanion(i));
+        if (targetIds.includes(groupId) && playableItems.length > 0) {
+          const result = await this.downloadMediasiteGroup(groupId, playableItems);
           if (result.ok) queuedCount += 1;
           else failedCount += 1;
         }
@@ -2195,7 +2199,9 @@ export class PopupController {
     items: MediaItem[],
     card?: HTMLElement,
   ): Promise<{ ok: boolean; error?: string }> {
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const playableItems = items.filter((i) => !i.unsupportedReason);
+    const primaryPool = playableItems.length > 0 ? playableItems : items;
+    const primaryItem = primaryPool.find((i) => i.hasVideo) || primaryPool[0]!;
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
