@@ -1,4 +1,6 @@
 import type {
+  BulkTaskAction,
+  BulkTaskActionResult,
   ClearableTaskScope,
   DownloadTask,
   DualStreamLayout,
@@ -1181,6 +1183,183 @@ export class TaskCoordinator {
           break;
       }
     }
+  }
+
+  /**
+   * Queue-wide bulk action computed from authoritative background task state.
+   *
+   * Ordering and safety invariants:
+   * - `pause`: pauses non-live `queued` tasks BEFORE active tasks so `DownloadManager.schedule()`
+   *   cannot promote queued jobs into freed concurrency slots while active jobs abort. Live
+   *   recordings are skipped and counted in `skipped`.
+   * - `resume`: re-queues non-live `paused` tasks only (never `cancelled` or `failed`), respecting
+   *   host `maxSimultaneous` concurrency. Live recordings are skipped and counted in `skipped`.
+   * - `retry`: restarts `failed` tasks only with refreshed cookies and new `runId` values, leaving
+   *   `completed` and `cancelled` tasks untouched.
+   * - `cancel`: cancels all non-terminal tasks (including live recordings) synchronously with
+   *   generation bumps and `cancelledByUser` registration, persisting once per batch.
+   */
+  async handleBulkTaskAction(action: BulkTaskAction): Promise<BulkTaskActionResult> {
+    if (action !== 'pause' && action !== 'resume' && action !== 'retry' && action !== 'cancel') {
+      throw new Error(`Unsupported bulk action: ${String(action)}`);
+    }
+
+    await this.init();
+    const result: BulkTaskActionResult = { affected: 0, skipped: 0, failed: 0 };
+
+    if (action === 'pause') {
+      const queuedTasks: DownloadTask[] = [];
+      const activeTasks: DownloadTask[] = [];
+
+      for (const task of this.tasks.values()) {
+        if (task.state !== 'queued' && !isActive(task.state)) continue;
+        if (task.isLive) {
+          result.skipped += 1;
+          continue;
+        }
+        if (task.state === 'queued') queuedTasks.push(task);
+        else activeTasks.push(task);
+      }
+
+      // Pause queued tasks first so aborting active tasks cannot trigger promotion of queued jobs.
+      for (const task of [...queuedTasks, ...activeTasks]) {
+        if (this.tasks.get(task.id) !== task || isTerminal(task.state) || this.cancelledByUser.has(task.id)) {
+          continue;
+        }
+        if (task.state !== 'queued' && !isActive(task.state)) continue;
+
+        try {
+          if (task.engine === 'native') {
+            await this.client.sendRequest({ type: 'download.pause', taskId: task.id });
+            result.affected += 1;
+          } else if (task.chromeDownloadId !== undefined && typeof chrome !== 'undefined' && chrome.downloads) {
+            await chrome.downloads.pause(task.chromeDownloadId);
+            result.affected += 1;
+          } else {
+            result.skipped += 1;
+          }
+        } catch {
+          result.failed += 1;
+        }
+      }
+
+      return result;
+    }
+
+    if (action === 'resume') {
+      const pausedTasks: DownloadTask[] = [];
+      for (const task of this.tasks.values()) {
+        if (task.state !== 'paused') continue;
+        if (task.isLive) {
+          result.skipped += 1;
+          continue;
+        }
+        pausedTasks.push(task);
+      }
+
+      for (const task of pausedTasks) {
+        if (this.tasks.get(task.id) !== task || task.state !== 'paused' || this.cancelledByUser.has(task.id)) {
+          continue;
+        }
+        try {
+          if (task.engine === 'native') {
+            const entryGeneration = this.taskGeneration(task.id);
+            this.provisioningTasks.add(task.id);
+            await this.queueTaskOperation(task.id, () => this.resumeNativeTask(task, entryGeneration)).finally(() =>
+              this.provisioningTasks.delete(task.id),
+            );
+            result.affected += 1;
+          } else if (task.chromeDownloadId !== undefined && typeof chrome !== 'undefined' && chrome.downloads) {
+            await chrome.downloads.resume(task.chromeDownloadId);
+            result.affected += 1;
+          } else {
+            result.skipped += 1;
+          }
+        } catch {
+          result.failed += 1;
+        }
+      }
+
+      return result;
+    }
+
+    if (action === 'retry') {
+      const failedTasks: DownloadTask[] = [];
+      for (const task of this.tasks.values()) {
+        if (task.state === 'failed') failedTasks.push(task);
+      }
+
+      for (const task of failedTasks) {
+        if (this.tasks.get(task.id) !== task || task.state !== 'failed') continue;
+        const entryGeneration = this.taskGeneration(task.id);
+        this.chromeSamples.delete(task.id);
+        try {
+          if (task.engine === 'chrome') {
+            if (typeof chrome !== 'undefined' && chrome.downloads) {
+              await this.queueTaskOperation(task.id, () => this.restartChromeTask(task, entryGeneration));
+              result.affected += 1;
+            } else {
+              result.failed += 1;
+            }
+          } else {
+            this.provisioningTasks.add(task.id);
+            await this.queueTaskOperation(task.id, () => this.restartNativeTask(task, entryGeneration)).finally(() =>
+              this.provisioningTasks.delete(task.id),
+            );
+            result.affected += 1;
+          }
+        } catch {
+          result.failed += 1;
+        }
+      }
+
+      return result;
+    }
+
+    // action === 'cancel'
+    const queuedOrPaused: DownloadTask[] = [];
+    const activeTasks: DownloadTask[] = [];
+    for (const task of this.tasks.values()) {
+      if (isTerminal(task.state)) continue;
+      if (task.state === 'queued' || task.state === 'paused') queuedOrPaused.push(task);
+      else activeTasks.push(task);
+    }
+
+    const cancelledTasks: DownloadTask[] = [];
+    const now = Date.now();
+    // Cancel queued/paused before active synchronously so generations bump before any await
+    // and queued jobs cannot be promoted while active jobs abort.
+    for (const task of [...queuedOrPaused, ...activeTasks]) {
+      if (isTerminal(task.state)) continue;
+      this.bumpTaskGeneration(task.id);
+      this.cancelledByUser.add(task.id);
+      this.chromeSamples.delete(task.id);
+      this.nativeStartsPending.delete(task.id);
+      if (task.engine === 'native') {
+        this.client.sendRequest({ type: 'download.cancel', taskId: task.id }).catch(() => {});
+      } else if (task.chromeDownloadId !== undefined && typeof chrome !== 'undefined' && chrome.downloads) {
+        chrome.downloads.cancel(task.chromeDownloadId).catch(() => {});
+      }
+      task.state = 'cancelled';
+      if (task.progress) {
+        task.progress.bytesPerSec = 0;
+        task.progress.etaMs = undefined;
+      }
+      task.updatedAt = now;
+      cancelledTasks.push(task);
+      result.affected += 1;
+    }
+
+    if (cancelledTasks.length > 0) {
+      await this.persistTasks();
+      for (const task of cancelledTasks) {
+        this.broadcastTaskUpdate(task);
+      }
+      this.syncActiveBadges();
+      this.updateChromePolling();
+    }
+
+    return result;
   }
 
   /**
