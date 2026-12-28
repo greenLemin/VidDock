@@ -716,11 +716,16 @@ export class HttpClient {
               throw new HttpError('Disk is full', undefined, 'DISK_FULL', false);
             }
             if (ctx.timedOut()) throw this.transferFailure(e, ctx);
-            if (expected !== undefined && received !== expected) {
-              if (!append) await removeFiles(part, partMeta);
-              throw new HttpError(`Incomplete response (${received}/${expected} bytes)`, undefined, 'TRUNCATED', true);
-            }
             if (xform && isCryptoError(e)) {
+              if (expected !== undefined && received !== expected) {
+                if (!append) await removeFiles(part, partMeta);
+                throw new HttpError(
+                  `Incomplete response (${received}/${expected} bytes)`,
+                  undefined,
+                  'TRUNCATED',
+                  true,
+                );
+              }
               await removeFiles(part, partMeta);
               throw new HttpError(`Segment decryption failed: ${(e as Error).message}`, undefined, 'DECRYPT', false);
             }

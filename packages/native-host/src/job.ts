@@ -330,8 +330,8 @@ export class DownloadJob {
       const size = (await fs.promises.stat(outputPath)).size;
       this.tracker.stage = 'Done';
       this.downloadDone = true;
-      this.setState('completed', { outputPath, outputBytes: size });
       await this.cleanup();
+      this.setState('completed', { outputPath, outputBytes: size });
     } catch (e) {
       // A stop that produced a preserved capture no longer taints later post-processing failures:
       // the download signal stays aborted with reason "stop", but genuine FFmpeg/probe errors must be
