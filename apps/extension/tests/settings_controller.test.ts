@@ -125,7 +125,10 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'diag-extension-id',
       'companion-help-ext-id',
       'companion-install-cmd',
+      'btn-copy-install-cmd',
       'btn-copy-extension-id',
+      'theme-segmented',
+      'mediasite-layout-segmented',
       'btn-open-dashboard',
       'pref-quality',
       'pref-container',
@@ -204,6 +207,7 @@ describe('Settings Controller & Diagnostics Tests', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -635,5 +639,115 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const cssPath = path.resolve(__dirname, '../src/settings/style.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     expect(css).toMatch(/#companion-badge\s*\{[^}]*cursor:\s*default;/);
+  });
+
+  it('deduplicates copy button listeners via data-bound and resets labels after 1500ms', async () => {
+    vi.useFakeTimers();
+    const controller = new SettingsController();
+    const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText');
+
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    controller.renderExtensionId();
+    controller.renderExtensionId();
+
+    const copyExtBtn = elements.get('btn-copy-extension-id')!;
+    const copyCmdBtn = elements.get('btn-copy-install-cmd')!;
+    expect(copyExtBtn.getAttribute('data-bound')).toBe('true');
+    expect(copyCmdBtn.getAttribute('data-bound')).toBe('true');
+    expect(copyExtBtn.listeners.get('click')?.length).toBe(1);
+    expect(copyCmdBtn.listeners.get('click')?.length).toBe(1);
+
+    copyExtBtn.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+    expect(copyExtBtn.textContent).toBe('Copied!');
+    vi.advanceTimersByTime(1500);
+    expect(copyExtBtn.textContent).toBe('Copy ID');
+
+    copyCmdBtn.dispatchEvent({ type: 'click' });
+    await Promise.resolve();
+    expect(writeTextSpy).toHaveBeenCalledTimes(2);
+    expect(copyCmdBtn.textContent).toBe('Copied!');
+    vi.advanceTimersByTime(1500);
+    expect(copyCmdBtn.textContent).toBe('Copy');
+  });
+
+  it('resets Clear Cache button text and disabled state after 1500ms on success, error, and rejection', async () => {
+    vi.useFakeTimers();
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+    controller.renderNativeStatus({
+      connected: true,
+      version: '1.0.0',
+      ffmpeg: '/opt/homebrew/bin/ffmpeg',
+      ffprobe: '/opt/homebrew/bin/ffprobe',
+    });
+
+    const clearBtn = elements.get('btn-clear-cache')!;
+    clearBtn.textContent = 'Clear Cache';
+
+    // 1. Success path
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const type = (msg as { type?: string }).type;
+      if (type === 'cacheClear') return { ok: true, data: { removed: 1, freedBytes: 1024 } };
+      if (type === 'cacheInfo') return { ok: true, data: { bytes: 0 } };
+      return { ok: true };
+    });
+
+    clearBtn.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => expect(clearBtn.textContent).toBe('Cleared!'));
+    vi.advanceTimersByTime(1500);
+    expect(clearBtn.textContent).toBe('Clear Cache');
+    expect(clearBtn.disabled).toBe(false);
+
+    // 2. Error response (ok: false) path
+    sendSpy.mockResolvedValueOnce({ ok: false, error: 'busy' } as never);
+    clearBtn.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => expect(clearBtn.textContent).toBe('Error'));
+    expect(clearBtn.disabled).toBe(true);
+    vi.advanceTimersByTime(1500);
+    expect(clearBtn.textContent).toBe('Clear Cache');
+    expect(clearBtn.disabled).toBe(false);
+
+    // 3. Rejection path
+    sendSpy.mockRejectedValueOnce(new Error('IPC error'));
+    clearBtn.dispatchEvent({ type: 'click' });
+    await vi.waitFor(() => expect(clearBtn.textContent).toBe('Failed'));
+    expect(clearBtn.disabled).toBe(true);
+    vi.advanceTimersByTime(1500);
+    expect(clearBtn.textContent).toBe('Clear Cache');
+    expect(clearBtn.disabled).toBe(false);
+  });
+
+  it('updates active state, aria-checked, and roving tabIndex for both settings segmented controls', () => {
+    const themeBtns = ['system', 'light', 'dark'].map((theme) => {
+      const btn = createMockElement(`theme-${theme}`, 'button') as MockElement & { tabIndex?: number };
+      btn.setAttribute('data-theme', theme);
+      return btn;
+    });
+    const layoutBtns = ['side-by-side', 'pip', 'multi-track', 'separate'].map((layout) => {
+      const btn = createMockElement(`layout-${layout}`, 'button') as MockElement & { tabIndex?: number };
+      btn.setAttribute('data-layout', layout);
+      return btn;
+    });
+
+    (
+      globalThis as unknown as { document: { querySelectorAll: (sel: string) => unknown[] } }
+    ).document.querySelectorAll = (sel: string) => {
+      if (sel === '#theme-segmented .segment-btn') return themeBtns;
+      if (sel === '#mediasite-layout-segmented .segment-btn') return layoutBtns;
+      return [];
+    };
+
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    themeBtns[0]!.dispatchEvent({ type: 'keydown', key: 'ArrowDown' } as unknown as { type: string });
+    expect(themeBtns.map((b) => b.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
+    expect(themeBtns.map((b) => b.tabIndex)).toEqual([-1, 0, -1]);
+
+    layoutBtns[0]!.dispatchEvent({ type: 'keydown', key: 'ArrowUp' } as unknown as { type: string });
+    expect(layoutBtns.map((b) => b.getAttribute('aria-checked'))).toEqual(['false', 'false', 'false', 'true']);
+    expect(layoutBtns.map((b) => b.tabIndex)).toEqual([-1, -1, -1, 0]);
   });
 });

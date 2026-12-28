@@ -1,5 +1,6 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import { bindSegmentedControl, setSegmentedControlActive } from '../ui/segmented-control.ts';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -121,63 +122,15 @@ export class SettingsController {
     });
 
     // Theme Mode Segmented Control
-    const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn'));
-    themeButtons.forEach((btn, index) => {
-      btn.addEventListener('click', (e) => {
-        const target = (e.currentTarget || btn) as HTMLElement;
-        const theme = target.getAttribute('data-theme') as 'system' | 'light' | 'dark';
-        if (!theme) return;
-
+    bindSegmentedControl({
+      containerId: 'theme-segmented',
+      valueAttr: 'data-theme',
+      allowVerticalKeys: true,
+      onSelect: (value) => {
+        const theme = value as 'system' | 'light' | 'dark';
         this.applyTheme(theme);
         this.savePartialSettings({ theme });
-      });
-
-      btn.addEventListener('keydown', (e: Event) => {
-        const keyEvent = e as KeyboardEvent;
-        let targetIndex = -1;
-        if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-          targetIndex = (index + 1) % themeButtons.length;
-        } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-          targetIndex = (index - 1 + themeButtons.length) % themeButtons.length;
-        }
-
-        if (targetIndex >= 0) {
-          keyEvent.preventDefault?.();
-          const targetBtn = themeButtons[targetIndex];
-          targetBtn?.focus?.();
-          if (typeof targetBtn?.click === 'function') {
-            targetBtn.click();
-          } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
-          }
-        }
-      });
-    });
-
-    const themeSegmented = document.getElementById('theme-segmented');
-    themeSegmented?.addEventListener('keydown', (e: Event) => {
-      const keyEvent = e as KeyboardEvent;
-      if (keyEvent.defaultPrevented || !themeButtons.length) return;
-      let targetIndex = -1;
-      const activeIdx = themeButtons.findIndex((b) => b.classList.contains('active'));
-      const currentIdx = activeIdx >= 0 ? activeIdx : 0;
-      if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-        targetIndex = (currentIdx + 1) % themeButtons.length;
-      } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-        targetIndex = (currentIdx - 1 + themeButtons.length) % themeButtons.length;
-      }
-      if (targetIndex >= 0) {
-        keyEvent.preventDefault?.();
-        const targetBtn = themeButtons[targetIndex];
-        targetBtn?.focus?.();
-        if (typeof targetBtn?.click === 'function') {
-          targetBtn.click();
-        } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
-        }
-      }
+      },
     });
 
     // Preferred Quality
@@ -264,65 +217,15 @@ export class SettingsController {
     });
 
     // Mediasite Layout Segmented Control
-    const layoutButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('#mediasite-layout-segmented .segment-btn'),
-    );
-    layoutButtons.forEach((btn, index) => {
-      btn.addEventListener('click', (e) => {
-        const target = (e.currentTarget || btn) as HTMLElement;
-        const layout = target.getAttribute('data-layout') as DualStreamLayout;
-        if (!layout) return;
-
+    bindSegmentedControl({
+      containerId: 'mediasite-layout-segmented',
+      valueAttr: 'data-layout',
+      allowVerticalKeys: true,
+      onSelect: (value) => {
+        const layout = value as DualStreamLayout;
         this.applyMediasiteLayout(layout);
         this.savePartialSettings({ dualStreamLayout: layout });
-      });
-
-      btn.addEventListener('keydown', (e: Event) => {
-        const keyEvent = e as KeyboardEvent;
-        let targetIndex = -1;
-        if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-          targetIndex = (index + 1) % layoutButtons.length;
-        } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-          targetIndex = (index - 1 + layoutButtons.length) % layoutButtons.length;
-        }
-
-        if (targetIndex >= 0) {
-          keyEvent.preventDefault?.();
-          const targetBtn = layoutButtons[targetIndex];
-          targetBtn?.focus?.();
-          if (typeof targetBtn?.click === 'function') {
-            targetBtn.click();
-          } else if (typeof targetBtn?.dispatchEvent === 'function') {
-            const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-            targetBtn.dispatchEvent(evt);
-          }
-        }
-      });
-    });
-
-    const layoutSegmented = document.getElementById('mediasite-layout-segmented');
-    layoutSegmented?.addEventListener('keydown', (e: Event) => {
-      const keyEvent = e as KeyboardEvent;
-      if (keyEvent.defaultPrevented || !layoutButtons.length) return;
-      let targetIndex = -1;
-      const activeIdx = layoutButtons.findIndex((b) => b.classList.contains('active'));
-      const currentIdx = activeIdx >= 0 ? activeIdx : 0;
-      if (keyEvent.key === 'ArrowRight' || keyEvent.key === 'ArrowDown') {
-        targetIndex = (currentIdx + 1) % layoutButtons.length;
-      } else if (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowUp') {
-        targetIndex = (currentIdx - 1 + layoutButtons.length) % layoutButtons.length;
-      }
-      if (targetIndex >= 0) {
-        keyEvent.preventDefault?.();
-        const targetBtn = layoutButtons[targetIndex];
-        targetBtn?.focus?.();
-        if (typeof targetBtn?.click === 'function') {
-          targetBtn.click();
-        } else if (typeof targetBtn?.dispatchEvent === 'function') {
-          const evt = typeof Event !== 'undefined' ? new Event('click') : ({ type: 'click' } as unknown as Event);
-          targetBtn.dispatchEvent(evt);
-        }
-      }
+      },
     });
 
     // Filename Template Input — preview updates immediately, persistence is
@@ -390,21 +293,11 @@ export class SettingsController {
     });
 
     // Copy Companion Install Command Button
-    const copyCmdBtn = document.getElementById('btn-copy-install-cmd');
-    if (copyCmdBtn && !copyCmdBtn.hasAttribute('data-bound')) {
-      copyCmdBtn.setAttribute('data-bound', 'true');
-      copyCmdBtn.addEventListener('click', async () => {
-        const cmdEl = document.getElementById('companion-install-cmd');
-        const textToCopy = cmdEl?.textContent || '';
-        try {
-          await navigator.clipboard.writeText(textToCopy);
-        } catch {}
-        copyCmdBtn.textContent = 'Copied!';
-        setTimeout(() => {
-          copyCmdBtn.textContent = 'Copy';
-        }, 1500);
-      });
-    }
+    this.bindCopyButton(
+      'btn-copy-install-cmd',
+      () => document.getElementById('companion-install-cmd')?.textContent || '',
+      'Copy',
+    );
 
     // Clear Cache Button
     const clearBtn = document.getElementById('btn-clear-cache') as HTMLButtonElement | null;
@@ -420,28 +313,15 @@ export class SettingsController {
         if (res && res.ok) {
           clearBtn.textContent = 'Cleared!';
           await this.loadCacheInfo();
-          setTimeout(() => {
-            if (clearBtn) {
-              clearBtn.textContent = originalText;
-              clearBtn.disabled = !this.nativeStatus.connected;
-            }
-          }, 1500);
         } else {
           clearBtn.textContent = 'Error';
-          setTimeout(() => {
-            if (clearBtn) {
-              clearBtn.textContent = originalText;
-              clearBtn.disabled = !this.nativeStatus.connected;
-            }
-          }, 1500);
         }
       } catch {
         clearBtn.textContent = 'Failed';
+      } finally {
         setTimeout(() => {
-          if (clearBtn) {
-            clearBtn.textContent = originalText;
-            clearBtn.disabled = !this.nativeStatus.connected;
-          }
+          clearBtn.textContent = originalText;
+          clearBtn.disabled = !this.nativeStatus.connected;
         }, 1500);
       }
     });
@@ -507,6 +387,28 @@ export class SettingsController {
     if (errorEl) errorEl.textContent = '';
   }
 
+  private bindCopyButton(
+    buttonId: string,
+    getText: () => string,
+    resetLabel: string,
+    options: { skipIfEmpty?: boolean } = {},
+  ): void {
+    const btn = document.getElementById(buttonId);
+    if (!btn || btn.hasAttribute('data-bound')) return;
+    btn.setAttribute('data-bound', 'true');
+    btn.addEventListener('click', async () => {
+      const text = getText();
+      if (options.skipIfEmpty && !text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {}
+      btn.textContent = 'Copied!';
+      setTimeout(() => {
+        btn.textContent = resetLabel;
+      }, 1500);
+    });
+  }
+
   private applyTheme(theme: 'system' | 'light' | 'dark'): void {
     try {
       localStorage.setItem('viddock_theme', theme);
@@ -516,21 +418,12 @@ export class SettingsController {
       }
     } catch {}
 
-    document.querySelectorAll<HTMLButtonElement>('#theme-segmented .segment-btn').forEach((b) => {
-      const active = b.getAttribute('data-theme') === theme;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-checked', active ? 'true' : 'false');
-      b.tabIndex = active ? 0 : -1;
-    });
+    setSegmentedControlActive('theme-segmented', 'data-theme', theme, 'aria-checked');
   }
 
   private applyMediasiteLayout(layout: DualStreamLayout): void {
     this.selectedMediasiteLayout = layout;
-    document.querySelectorAll('#mediasite-layout-segmented .segment-btn').forEach((b) => {
-      const active = b.getAttribute('data-layout') === layout;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-checked', active ? 'true' : 'false');
-    });
+    setSegmentedControlActive('mediasite-layout-segmented', 'data-layout', layout, 'aria-checked');
   }
 
   private refreshTemplatePreview(): void {
@@ -818,41 +711,22 @@ export class SettingsController {
     const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
     const extIdEl = document.getElementById('diag-extension-id');
     const helpExtIdEl = document.getElementById('companion-help-ext-id');
-    const cmdEl = document.getElementById('companion-install-cmd');
     if (extIdEl) extIdEl.textContent = extId || '--';
     if (helpExtIdEl) helpExtIdEl.textContent = extId || '--';
     this.renderCompanionCommand(extId);
 
-    const copyBtn = document.getElementById('btn-copy-extension-id');
-    if (copyBtn && !copyBtn.hasAttribute('data-bound')) {
-      copyBtn.setAttribute('data-bound', 'true');
-      copyBtn.addEventListener('click', async () => {
-        if (extId) {
-          try {
-            await navigator.clipboard.writeText(extId);
-          } catch {}
-          copyBtn.textContent = 'Copied!';
-          setTimeout(() => {
-            copyBtn.textContent = 'Copy ID';
-          }, 1500);
-        }
-      });
-    }
+    this.bindCopyButton(
+      'btn-copy-extension-id',
+      () => (typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : ''),
+      'Copy ID',
+      { skipIfEmpty: true },
+    );
 
-    const copyCmdBtn = document.getElementById('btn-copy-install-cmd');
-    if (copyCmdBtn && !copyCmdBtn.hasAttribute('data-bound')) {
-      copyCmdBtn.setAttribute('data-bound', 'true');
-      copyCmdBtn.addEventListener('click', async () => {
-        const textToCopy = cmdEl?.textContent || '';
-        try {
-          await navigator.clipboard.writeText(textToCopy);
-        } catch {}
-        copyCmdBtn.textContent = 'Copied!';
-        setTimeout(() => {
-          copyCmdBtn.textContent = 'Copy';
-        }, 1500);
-      });
-    }
+    this.bindCopyButton(
+      'btn-copy-install-cmd',
+      () => document.getElementById('companion-install-cmd')?.textContent || '',
+      'Copy',
+    );
   }
 
   renderNativeStatus(status?: NativeStatus): void {
