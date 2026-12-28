@@ -103,11 +103,14 @@ interface EncryptedHlsFixture {
   iv: Buffer;
 }
 
-function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
+const ffmpegBin = ffmpegModule.findBinary('ffmpeg');
+const ffprobeBin = ffmpegModule.findBinary('ffprobe');
+
+function createEncryptedFmp4Fixture(ffmpegPath: string): EncryptedHlsFixture {
   const dir = tempDir('aes-map');
   const fragPath = path.join(dir, 'frag.mp4');
   execFileSync(
-    'ffmpeg',
+    ffmpegPath,
     [
       '-hide_banner',
       '-loglevel',
@@ -168,38 +171,27 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-function hasBinary(bin: string): boolean {
-  try {
-    execFileSync(bin, ['-version'], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const HAS_FFMPEG_TOOLS = hasBinary('ffmpeg') && hasBinary('ffprobe');
-
-const SAMPLE_IV = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
-const SAMPLE_ENCRYPTED_PLAYLIST = [
-  '#EXTM3U',
-  '#EXT-X-VERSION:7',
-  '#EXT-X-TARGETDURATION:2',
-  '#EXT-X-MEDIA-SEQUENCE:0',
-  `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${SAMPLE_IV.toString('hex')}`,
-  '#EXT-X-MAP:URI="init.mp4"',
-  '#EXTINF:1.0000,',
-  'seg0.m4s',
-  '#EXTINF:1.0000,',
-  'seg1.m4s',
-  '#EXT-X-ENDLIST',
-  '',
-].join('\n');
-
 describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+  const sampleIv = crypto.randomBytes(16);
+  const samplePlaylistText = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${sampleIv.toString('hex')}`,
+    '#EXT-X-MAP:URI="init.mp4"',
+    '#EXTINF:1.0000,',
+    'seg0.m4s',
+    '#EXTINF:1.0000,',
+    'seg1.m4s',
+    '#EXT-X-ENDLIST',
+    '',
+  ].join('\n');
+
   it('planner attaches the active key/sequence context to the EXT-X-MAP init part', async () => {
     const base = 'https://cdn.example.com/vod/index.m3u8';
     const client = {
-      getText: async () => ({ text: SAMPLE_ENCRYPTED_PLAYLIST, finalUrl: base }),
+      getText: async () => ({ text: samplePlaylistText, finalUrl: base }),
     } as unknown as HttpClient;
     const plan = await planTrack(
       { type: 'hls', url: base },
@@ -216,13 +208,13 @@ describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
     expect(parts[0]!.key?.url).toBe('https://cdn.example.com/vod/key.bin');
     expect(parts[0]!.key?.seq).toBe(0);
     // Explicit EXT-X-KEY IV is honored byte-for-byte (not the sequence-number default IV).
-    expect(parts[0]!.key?.iv?.equals(SAMPLE_IV)).toBe(true);
+    expect(parts[0]!.key?.iv?.equals(sampleIv)).toBe(true);
     expect(parts.slice(1).every((part) => part.key?.url === 'https://cdn.example.com/vod/key.bin')).toBe(true);
   });
 
   it('rejects an AES-128 encrypted EXT-X-MAP whose key omits the required IV attribute', async () => {
     const base = 'https://cdn.example.com/vod/index.m3u8';
-    const playlistText = SAMPLE_ENCRYPTED_PLAYLIST.replace(/,IV=0x[0-9a-f]+/i, '');
+    const playlistText = samplePlaylistText.replace(/,IV=0x[0-9a-f]+/i, '');
     const client = {
       getText: async () => ({ text: playlistText, finalUrl: base }),
     } as unknown as HttpClient;
@@ -308,10 +300,10 @@ seg-b0.m4s
     expect(plan.streams[0]!.lastMapKey).toContain('init-b.mp4');
   });
 
-  it.skipIf(!HAS_FFMPEG_TOOLS)(
+  it.skipIf(!ffmpegBin || !ffprobeBin)(
     'DownloadJob downloads, decrypts and assembles a byte-identical valid fMP4 (real ffprobe/ffmpeg)',
     async () => {
-      const fixture = createEncryptedFmp4Fixture();
+      const fixture = createEncryptedFmp4Fixture(ffmpegBin!);
       const server = http.createServer((req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
         const file = path.join(fixture.dir, pathname.replace(/^\//, ''));
@@ -350,8 +342,8 @@ seg-b0.m4s
         },
         {
           workRoot,
-          ffmpeg: 'ffmpeg',
-          ffprobe: 'ffprobe',
+          ffmpeg: ffmpegBin!,
+          ffprobe: ffprobeBin!,
           // Only the final remux is stubbed: the assembled stream is already a valid fMP4.
           runFfmpeg: async (_bin, args) => {
             const inputIndex = args.indexOf('-i');
@@ -448,18 +440,18 @@ describe('SEC-D4: framing fails closed and oversized replies are surfaced', () =
 });
 
 describe('REL-D5: reserved output file is removed when publishing fails', () => {
-  it('a failed publish never leaves a 0-byte reserved file in the output folder', () => {
+  it('a failed publish never leaves a 0-byte reserved file in the output folder', async () => {
     const outDir = tempDir('publish-fail');
     const missingSource = path.join(outDir, 'does-not-exist.mp4');
-    expect(() => publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).toThrow();
+    await expect(publishReservedOutput(missingSource, outDir, 'Lecture', 'mp4')).rejects.toThrow();
     expect(fs.readdirSync(outDir)).toHaveLength(0);
   });
 
-  it('a successful publish keeps the file', () => {
+  it('a successful publish keeps the file', async () => {
     const outDir = tempDir('publish-ok');
     const source = path.join(outDir, 'source.bin');
     fs.writeFileSync(source, 'payload');
-    const published = publishReservedOutput(source, outDir, 'Lecture', 'mp4');
+    const published = await publishReservedOutput(source, outDir, 'Lecture', 'mp4');
     expect(fs.readFileSync(published, 'utf8')).toBe('payload');
     expect(fs.readdirSync(outDir).sort()).toEqual(['Lecture.mp4']);
   });
@@ -518,13 +510,13 @@ describe('S1: superseded run cannot delete the replacement work dir', () => {
       expect(fs.existsSync(workDir)).toBe(true);
 
       // Simulate a late cleanup tail from the superseded run: must not delete the replacement's dir.
-      jobA.cleanup();
+      await jobA.cleanup();
       expect(fs.existsSync(workDir)).toBe(true);
 
       // The registered owner still releases the directory normally.
       manager.remove('race_task');
-      expect(fs.existsSync(workDir)).toBe(false);
       await manager.shutdown();
+      expect(fs.existsSync(workDir)).toBe(false);
     } finally {
       if (server) {
         (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();

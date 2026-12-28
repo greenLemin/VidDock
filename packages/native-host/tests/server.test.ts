@@ -116,7 +116,6 @@ describe('packages/native-host: server.ts & framing.ts', () => {
     delete process.env.VIDDOCK_OUTPUT_DIR;
 
     const rootDir = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc/shadow';
-
     expect(isInside(path.join(os.homedir(), 'Downloads'), os.homedir())).toBe(true);
     expect(isInside(rootDir, os.homedir())).toBe(false);
 
@@ -302,7 +301,6 @@ describe('packages/native-host: server.ts & framing.ts', () => {
 
   it('HostServer opens/reveals through an injected, shell-free launcher', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-open-'));
-    const previousAllowed = process.env.VIDDOCK_ALLOWED_ROOT;
     process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
     const input = new PassThrough();
     const output = new PassThrough();
@@ -332,8 +330,6 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       expect(calls.flatMap((c) => c.args).join('\n')).toContain('a&b%c.mp4');
     } finally {
       await server.close();
-      if (previousAllowed === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
-      else process.env.VIDDOCK_ALLOWED_ROOT = previousAllowed;
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
@@ -341,7 +337,7 @@ describe('packages/native-host: server.ts & framing.ts', () => {
   it('allows Windows reveal when Explorer reports its normal non-zero select status', async () => {
     if (process.platform !== 'win32') return;
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-server-reveal-'));
-    const previousAllowed = process.env.VIDDOCK_ALLOWED_ROOT;
+    const prevAllowedRoot = process.env.VIDDOCK_ALLOWED_ROOT;
     process.env.VIDDOCK_ALLOWED_ROOT = tmpHome;
     const input = new PassThrough();
     const output = new PassThrough();
@@ -362,9 +358,9 @@ describe('packages/native-host: server.ts & framing.ts', () => {
       await server.handle({ id: 'reveal', type: 'file.reveal', path: media });
       expect(replies[0]).toMatchObject({ id: 'reveal', ok: true });
     } finally {
+      if (prevAllowedRoot === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
+      else process.env.VIDDOCK_ALLOWED_ROOT = prevAllowedRoot;
       await server.close();
-      if (previousAllowed === undefined) delete process.env.VIDDOCK_ALLOWED_ROOT;
-      else process.env.VIDDOCK_ALLOWED_ROOT = previousAllowed;
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
