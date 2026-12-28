@@ -84,14 +84,34 @@ for dir in "${CANDIDATE_DIRS[@]}"; do
   fi
 done
 
-# Remove persistent host binary directory
-HOST_INSTALL_DIR="$HOME/Library/Application Support/VidDock/host"
+# Remove persistent host binary and static tool directories (never touch ~/Downloads/VidDock)
+APP_SUPPORT_VIDDOCK_DIR="$HOME/Library/Application Support/VidDock"
+HOST_INSTALL_DIR="$APP_SUPPORT_VIDDOCK_DIR/host"
+BIN_INSTALL_DIR="$APP_SUPPORT_VIDDOCK_DIR/bin"
+
 if [ -d "$HOST_INSTALL_DIR" ]; then
   if [ "$DRY_RUN" = true ]; then
     echo "  [DRY-RUN] Would remove: $HOST_INSTALL_DIR"
   else
     rm -rf "$HOST_INSTALL_DIR"
     echo "  [✓] Removed: $HOST_INSTALL_DIR"
+  fi
+fi
+
+if [ -d "$BIN_INSTALL_DIR" ]; then
+  if [ "$DRY_RUN" = true ]; then
+    echo "  [DRY-RUN] Would remove: $BIN_INSTALL_DIR"
+  else
+    rm -rf "$BIN_INSTALL_DIR"
+    echo "  [✓] Removed: $BIN_INSTALL_DIR"
+  fi
+fi
+
+if [ -d "$APP_SUPPORT_VIDDOCK_DIR" ]; then
+  if [ "$DRY_RUN" = true ]; then
+    echo "  [DRY-RUN] Would remove empty directory (if empty): $APP_SUPPORT_VIDDOCK_DIR"
+  elif rmdir "$APP_SUPPORT_VIDDOCK_DIR" 2>/dev/null; then
+    echo "  [✓] Removed empty directory: $APP_SUPPORT_VIDDOCK_DIR"
   fi
 fi
 

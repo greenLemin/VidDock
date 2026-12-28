@@ -147,16 +147,19 @@ npm run build
 
 ## Installer CLI Options Reference
 
-The `scripts/install-macos.sh` script accepts several configuration flags:
+The `scripts/install-macos.sh` and `scripts/install-host.mjs` scripts accept several configuration flags:
 
-| Flag             | Parameter | Description                                                           |
-| :--------------- | :-------- | :-------------------------------------------------------------------- |
-| `--extension-id` | `<ID>`    | Specify the 32-character Chrome extension ID (letters a–p).           |
-| `--launcher`     | `<PATH>`  | Specify a custom absolute path to `viddock-host-launcher.sh`.         |
-| `--all-browsers` | _None_    | Register manifests for Chrome, Canary, Chromium, Brave, and Edge.     |
-| `--dry-run`      | _None_    | Test manifest generation and paths without writing any files to disk. |
-| `--force`        | _None_    | Overwrite existing native messaging manifests without confirmation.   |
-| `-h`, `--help`   | _None_    | Print usage documentation.                                            |
+| Flag                | Parameter | Description                                                                                  |
+| :------------------ | :-------- | :------------------------------------------------------------------------------------------- |
+| `--extension-id`    | `<ID>`    | Specify the 32-character Chrome extension ID (letters a–p).                                  |
+| `--launcher`        | `<PATH>`  | Specify a custom absolute path to `viddock-host-launcher.sh` (or `.cmd` on Windows).         |
+| `--all-browsers`    | _None_    | Register manifests for Chrome, Canary, Chromium, Brave, Edge, Vivaldi, and Arc.              |
+| `--replace-origins` | _None_    | Replace `allowed_origins` with only the target Extension ID instead of merging existing IDs. |
+| `--dry-run`         | _None_    | Test manifest generation and paths without writing any files to disk.                        |
+| `--force`           | _None_    | Overwrite existing native messaging manifests without confirmation.                          |
+| `-h`, `--help`      | _None_    | Print usage documentation.                                                                   |
+
+By default, re-running either installer with a new Extension ID merges it into the existing `allowed_origins` list in `com.viddock.host.json` so previously registered browser profiles continue to work. Pass `--replace-origins` when you want to revoke prior Extension IDs and keep only the newly supplied origin.
 
 ### Manifest Registration Targets
 

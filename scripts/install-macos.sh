@@ -11,8 +11,10 @@ EXTENSION_ID=""
 EXTENSION_ID_SPECIFIED=false
 CUSTOM_LAUNCHER=""
 ALL_BROWSERS=false
+REPLACE_ORIGINS=false
 DRY_RUN=false
 FORCE=false
+INSTALLER_UTILS="$SCRIPT_DIR/lib/installer-utils.mjs"
 
 print_usage() {
   cat <<EOF
@@ -25,9 +27,14 @@ Options:
   --extension-id <ID>  Chrome extension ID (32 lowercase letters a-p)
   --launcher <PATH>    Path to viddock-host-launcher.sh
   --all-browsers       Register for Chrome, Canary, Chromium, Brave, Edge, Vivaldi, and Arc
+  --replace-origins    Replace existing allowed_origins instead of merging
   --dry-run            Simulate installation without writing any files
   --force              Overwrite existing manifest files silently
   -h, --help           Show this help message
+
+By default, reinstalling merges the target Extension ID into existing
+allowed_origins entries in com.viddock.host.json. Pass --replace-origins to
+reset allowed_origins to only the target Extension ID.
 
 Examples:
   ./scripts/install-macos.sh
@@ -59,6 +66,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --all-browsers)
       ALL_BROWSERS=true
+      shift
+      ;;
+    --replace-origins)
+      REPLACE_ORIGINS=true
       shift
       ;;
     --dry-run)
@@ -143,62 +154,7 @@ if [ "$DRY_RUN" = false ]; then
   HOST_DIR="$INSTALL_HOST_DIR"
 fi
 
-# 2. Resolve Extension ID
-DETECTED_ID=""
-
-if [ "$EXTENSION_ID_SPECIFIED" = true ]; then
-  if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
-    echo "Error: Extension ID '$EXTENSION_ID' is invalid. Must be exactly 32 lowercase letters matching [a-p]." >&2
-    exit 1
-  fi
-  TARGET_EXTENSION_ID="$EXTENSION_ID"
-  echo "[2/4] Using specified Extension ID: $TARGET_EXTENSION_ID"
-else
-  # Attempt auto-detection from all supported Chromium browser preference files
-  PREF_DIRS=(
-    "$HOME/Library/Application Support/Google/Chrome"
-    "$HOME/Library/Application Support/Google/Chrome Canary"
-    "$HOME/Library/Application Support/Chromium"
-    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
-    "$HOME/Library/Application Support/Microsoft Edge"
-    "$HOME/Library/Application Support/Vivaldi"
-    "$HOME/Library/Application Support/Arc/User Data"
-  )
-  for pdir in "${PREF_DIRS[@]}"; do
-    if [ -d "$pdir" ]; then
-      DETECTED_ID=$(find "$pdir" -maxdepth 3 \( -name "Preferences" -o -name "Secure Preferences" \) -type f 2>/dev/null | xargs grep -Eroh '"[a-p]{32}":\{[^}]*"name":\s*"VidDock"' 2>/dev/null | grep -Eo '[a-p]{32}' | head -n 1 || true)
-      if [ -n "$DETECTED_ID" ] && [[ "$DETECTED_ID" =~ ^[a-p]{32}$ ]]; then
-        break
-      else
-        DETECTED_ID=""
-      fi
-    fi
-  done
-
-  if [ -n "$DETECTED_ID" ] && [[ "$DETECTED_ID" =~ ^[a-p]{32}$ ]]; then
-    TARGET_EXTENSION_ID="$DETECTED_ID"
-    echo "[2/4] Auto-detected installed VidDock Extension ID: $TARGET_EXTENSION_ID"
-  elif [ -t 0 ]; then
-    echo "[2/4] No Extension ID provided or auto-detected in browser profiles."
-    read -r -p "      Enter your 32-character Chrome Extension ID: " TARGET_EXTENSION_ID
-    if [[ ! "$TARGET_EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
-      echo "Error: Invalid Extension ID format. Must be exactly 32 lowercase letters matching [a-p]." >&2
-      exit 1
-    fi
-  elif [ "$DRY_RUN" = true ]; then
-    TARGET_EXTENSION_ID="pknljchblnkgfmfcfdfkddedjofmjbkj"
-    echo "[2/4] [DRY-RUN] No Extension ID provided or auto-detected. Using simulation ID: $TARGET_EXTENSION_ID"
-  else
-    echo "Error: Extension ID was not provided and could not be auto-detected." >&2
-    echo "Please provide your 32-character Extension ID as an argument:" >&2
-    echo "  ./scripts/install-macos.sh <EXTENSION_ID>" >&2
-    exit 1
-  fi
-fi
-
-# 3. Verify runtime dependencies (Node.js and FFmpeg)
-echo "[3/4] Verifying system runtime and dependencies..."
-
+# Locate Node.js runtime and shared helper before Extension ID resolution
 EXTRA_SEARCH_PATHS=(
   "$HOME/Library/Application Support/VidDock/bin"
   "/opt/homebrew/bin"
@@ -230,17 +186,60 @@ else
   NODE_BIN=$(PATH="$SEARCH_PATH" which node 2>/dev/null || true)
 fi
 
-if [ -n "$NODE_BIN" ]; then
-  NODE_VER=$("$NODE_BIN" -v 2>/dev/null || echo "unknown")
-  NODE_MAJOR=$(echo "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')
-  if [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
-    echo "      [✓] Node.js: $NODE_BIN ($NODE_VER)"
-  else
-    echo "      [!] Warning: Node.js version is $NODE_VER (< 20). VidDock requires Node.js >= 20." >&2
-  fi
-else
+if [ -z "$NODE_BIN" ]; then
   echo "      [✗] Error: Node.js (>=20) runtime not found. Install via: brew install node" >&2
   exit 1
+fi
+
+if [ ! -f "$INSTALLER_UTILS" ]; then
+  echo "Error: Shared installer helper not found at $INSTALLER_UTILS" >&2
+  exit 1
+fi
+
+# 2. Resolve Extension ID
+DETECTED_ID=""
+
+if [ "$EXTENSION_ID_SPECIFIED" = true ]; then
+  if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
+    echo "Error: Extension ID '$EXTENSION_ID' is invalid. Must be exactly 32 lowercase letters matching [a-p]." >&2
+    exit 1
+  fi
+  TARGET_EXTENSION_ID="$EXTENSION_ID"
+  echo "[2/4] Using specified Extension ID: $TARGET_EXTENSION_ID"
+else
+  # Attempt auto-detection via shared zero-dependency Node helper
+  DETECTED_ID=$("$NODE_BIN" "$INSTALLER_UTILS" detect-extension-id --platform darwin 2>/dev/null || true)
+
+  if [ -n "$DETECTED_ID" ] && [[ "$DETECTED_ID" =~ ^[a-p]{32}$ ]]; then
+    TARGET_EXTENSION_ID="$DETECTED_ID"
+    echo "[2/4] Auto-detected installed VidDock Extension ID: $TARGET_EXTENSION_ID"
+  elif [ -t 0 ]; then
+    echo "[2/4] No Extension ID provided or auto-detected in browser profiles."
+    read -r -p "      Enter your 32-character Chrome Extension ID: " TARGET_EXTENSION_ID
+    if [[ ! "$TARGET_EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
+      echo "Error: Invalid Extension ID format. Must be exactly 32 lowercase letters matching [a-p]." >&2
+      exit 1
+    fi
+  elif [ "$DRY_RUN" = true ]; then
+    TARGET_EXTENSION_ID="pknljchblnkgfmfcfdfkddedjofmjbkj"
+    echo "[2/4] [DRY-RUN] No Extension ID provided or auto-detected. Using simulation ID: $TARGET_EXTENSION_ID"
+  else
+    echo "Error: Extension ID was not provided and could not be auto-detected." >&2
+    echo "Please provide your 32-character Extension ID as an argument:" >&2
+    echo "  ./scripts/install-macos.sh <EXTENSION_ID>" >&2
+    exit 1
+  fi
+fi
+
+# 3. Verify runtime dependencies (Node.js and FFmpeg)
+echo "[3/4] Verifying system runtime and dependencies..."
+
+NODE_VER=$("$NODE_BIN" -v 2>/dev/null || echo "unknown")
+NODE_MAJOR=$(echo "$NODE_VER" | sed -E 's/^v([0-9]+).*/\1/')
+if [ "$NODE_MAJOR" -ge 20 ] 2>/dev/null; then
+  echo "      [✓] Node.js: $NODE_BIN ($NODE_VER)"
+else
+  echo "      [!] Warning: Node.js version is $NODE_VER (< 20). VidDock requires Node.js >= 20." >&2
 fi
 
 FFMPEG_BIN=$(PATH="$SEARCH_PATH" which ffmpeg 2>/dev/null || true)
@@ -359,45 +358,29 @@ if [[ ! "$TARGET_EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
   exit 1
 fi
 
-# Escape launcher path for safe JSON inclusion
-ESCAPED_LAUNCHER_PATH="${LAUNCHER_PATH//\\/\\\\}"
-ESCAPED_LAUNCHER_PATH="${ESCAPED_LAUNCHER_PATH//\"/\\\"}"
-
-# Format JSON manifest
-MANIFEST_CONTENT=$(cat <<EOF
-{
-  "name": "com.viddock.host",
-  "description": "VidDock Native Companion Host",
-  "path": "$ESCAPED_LAUNCHER_PATH",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://$TARGET_EXTENSION_ID/"
-  ]
-}
-EOF
-)
-
-# Verify generated manifest is valid JSON if node is present
-if [ -n "$NODE_BIN" ]; then
-  if ! "$NODE_BIN" -e 'JSON.parse(process.argv[1])' "$MANIFEST_CONTENT" >/dev/null 2>&1; then
-    echo "Error: Generated manifest content is not valid JSON." >&2
-    exit 1
-  fi
-fi
-
 INSTALLED_COUNT=0
 for dir in "${TARGET_DIRS[@]}"; do
   manifest_file="$dir/com.viddock.host.json"
+  MANIFEST_ARGS=(
+    "$INSTALLER_UTILS"
+    write-manifest
+    --manifest "$manifest_file"
+    --launcher "$LAUNCHER_PATH"
+    --extension-id "$TARGET_EXTENSION_ID"
+  )
+  if [ "$REPLACE_ORIGINS" = true ]; then
+    MANIFEST_ARGS+=(--replace-origins)
+  fi
   if [ "$DRY_RUN" = true ]; then
+    MANIFEST_ARGS+=(--dry-run)
+    "$NODE_BIN" "${MANIFEST_ARGS[@]}"
     echo "      [DRY-RUN] Would create: $manifest_file"
   else
-    if mkdir -p "$dir" 2>/dev/null; then
-      printf '%s\n' "$MANIFEST_CONTENT" > "$manifest_file"
-      chmod 644 "$manifest_file"
+    if "$NODE_BIN" "${MANIFEST_ARGS[@]}"; then
       echo "      [✓] Installed: $manifest_file"
       INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
     else
-      echo "      [!] Skipped (cannot create directory): $dir"
+      echo "      [!] Skipped (cannot write manifest): $dir"
     fi
   fi
 done

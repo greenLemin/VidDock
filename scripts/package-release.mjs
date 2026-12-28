@@ -147,7 +147,7 @@ function packageCompanionInstaller() {
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-installer-'));
   try {
     fs.cpSync(hostDist, path.join(staging, 'dist', 'host'), { recursive: true });
-    fs.mkdirSync(path.join(staging, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(staging, 'scripts', 'lib'), { recursive: true });
     for (const script of [
       'install-macos.sh',
       'uninstall-macos.sh',
@@ -159,6 +159,7 @@ function packageCompanionInstaller() {
       'uninstall.cmd',
       'uninstall.ps1',
       'verify-installation.ps1',
+      'lib/installer-utils.mjs',
     ]) {
       const source = path.join(root, 'scripts', script);
       if (!fs.existsSync(source)) fail(`missing installer script: scripts/${script}`);
