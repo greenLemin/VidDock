@@ -1155,4 +1155,128 @@ describe('Popup Controller & Host Warning Tests', () => {
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
   });
+
+  it('toggles #companion-offline-banner whenever native.connected is false and hides it when connected', () => {
+    const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
+    const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+    expect(htmlContent).toContain('id="companion-offline-banner"');
+    expect(htmlContent).toContain('id="link-setup-companion"');
+
+    const offlineBanner = createMockElement('companion-offline-banner');
+    offlineBanner.classList.add('hidden');
+    elements.set('companion-offline-banner', offlineBanner);
+
+    const controller = new PopupController();
+    const warningBanner = elements.get('ffmpeg-warning-banner')!;
+
+    // Offline with error
+    controller.renderHostStatus({ connected: false, error: 'Host process not running' });
+    expect(offlineBanner.classList.contains('hidden')).toBe(false);
+    expect(warningBanner.classList.contains('hidden')).toBe(true);
+
+    // Offline without error (connecting)
+    controller.renderHostStatus({ connected: false });
+    expect(offlineBanner.classList.contains('hidden')).toBe(false);
+    expect(warningBanner.classList.contains('hidden')).toBe(true);
+
+    // Connected with FFmpeg & ffprobe
+    controller.renderHostStatus({
+      connected: true,
+      version: '1.1.0',
+      ffmpeg: '/opt/homebrew/bin/ffmpeg',
+      ffprobe: '/opt/homebrew/bin/ffprobe',
+    });
+    expect(offlineBanner.classList.contains('hidden')).toBe(true);
+    expect(warningBanner.classList.contains('hidden')).toBe(true);
+  });
+
+  it('surfaces res.error in an accessible inline card error region with Open Setup for regular and Mediasite downloads', async () => {
+    const controller = new PopupController();
+    const tabSpy = vi.spyOn(chrome.tabs, 'create');
+    const sendSpy = vi.spyOn(chrome.runtime, 'sendMessage');
+
+    const hlsItem: MediaItem = {
+      id: 'hls-offline-1',
+      url: 'https://example.com/master.m3u8',
+      pageUrl: 'https://example.com/watch',
+      tabId: 1,
+      title: 'HLS Lecture',
+      kind: 'hls',
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: '1080p', height: 1080, ref: 'https://example.com/1080p.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const hlsCard = createMockElement('', 'div');
+    const hlsBtn = createMockElement('', 'button');
+    hlsBtn.className = 'btn-primary';
+    hlsCard.appendChild(hlsBtn);
+
+    sendSpy.mockResolvedValueOnce({
+      ok: false,
+      error: 'Native companion is offline. Run install-macos.sh to connect.',
+    });
+
+    await (
+      controller as unknown as {
+        downloadMediaItem: (item: MediaItem, card?: unknown) => Promise<void>;
+      }
+    )['downloadMediaItem'](hlsItem, hlsCard);
+
+    const hlsErrorBox = hlsCard.querySelector('.card-download-error');
+    expect(hlsErrorBox).not.toBeNull();
+    expect(hlsErrorBox?.getAttribute('role')).toBe('alert');
+    expect(hlsErrorBox?.querySelector('.card-download-error-text')?.textContent).toBe(
+      'Native companion is offline. Run install-macos.sh to connect.',
+    );
+
+    const hlsSetupBtn = hlsErrorBox?.querySelector('.card-setup-btn');
+    expect(hlsSetupBtn?.textContent).toBe('Open Setup');
+    hlsSetupBtn?.dispatchEvent({ type: 'click' });
+    expect(tabSpy).toHaveBeenCalledWith({
+      url: expect.stringContaining('settings/index.html#companion'),
+    });
+
+    // Mediasite group failure
+    tabSpy.mockClear();
+    const mediasiteItem: MediaItem = {
+      ...hlsItem,
+      id: 'ms-offline-1',
+      title: 'Mediasite Lecture',
+      source: 'mediasite',
+      groupId: 'pres-1',
+    };
+    const msCard = createMockElement('', 'div');
+    const msBtn = createMockElement('', 'button');
+    msBtn.className = 'btn-primary';
+    msCard.appendChild(msBtn);
+
+    sendSpy.mockResolvedValueOnce({
+      ok: false,
+      error: 'Companion host disconnected during Mediasite start.',
+    });
+
+    await (
+      controller as unknown as {
+        downloadMediasiteGroup: (id: string, items: MediaItem[], card?: unknown) => Promise<void>;
+      }
+    )['downloadMediasiteGroup']('pres-1', [mediasiteItem], msCard);
+
+    const msErrorBox = msCard.querySelector('.card-download-error');
+    expect(msErrorBox).not.toBeNull();
+    expect(msErrorBox?.getAttribute('role')).toBe('alert');
+    expect(msErrorBox?.querySelector('.card-download-error-text')?.textContent).toBe(
+      'Companion host disconnected during Mediasite start.',
+    );
+
+    const msSetupBtn = msErrorBox?.querySelector('.card-setup-btn');
+    msSetupBtn?.dispatchEvent({ type: 'click' });
+    expect(tabSpy).toHaveBeenCalledWith({
+      url: expect.stringContaining('settings/index.html#companion'),
+    });
+  });
 });

@@ -220,8 +220,8 @@ export class PopupController {
     this.bindUnloadCleanup();
     this.setLoading(true);
     this.updateStatusPanels();
-    await this.checkOnboarding();
     await this.refreshState();
+    await this.checkOnboarding();
     this.connectStreamingPort();
     this.startNativeStatusPolling();
   }
@@ -258,23 +258,44 @@ export class PopupController {
     window.addEventListener('pagehide', () => this.dispose(), { once: true });
   }
 
+  private openCompanionSetup(): void {
+    void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html#companion') });
+  }
+
+  private getExtensionId(): string {
+    return typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
+  }
+
+  private isElementVisibleInModal(el: HTMLElement, modal: HTMLElement): boolean {
+    let current: HTMLElement | null = el;
+    while (current && current !== modal) {
+      if (current.classList?.contains('hidden')) return false;
+      current = (current as HTMLElement & { parentElement?: HTMLElement | null }).parentElement ?? null;
+    }
+    return true;
+  }
+
   async checkOnboarding(): Promise<void> {
     const modal = document.getElementById('onboarding-modal');
     if (!modal) return;
     try {
       const stored = await chrome.storage.local.get('hasSeenOnboarding');
       if (!stored.hasSeenOnboarding) {
-        this.showOnboarding();
-        if (!this.onboardingListenerBound) {
-          this.onboardingListenerBound = true;
-          document.getElementById('btn-onboarding-dismiss')?.addEventListener(
-            'click',
-            () => {
-              void this.dismissOnboarding();
-            },
-            { once: true },
-          );
+        if (!this.state) {
+          try {
+            const response = await chrome.runtime.sendMessage<unknown, BgResponse<PopupState>>({
+              type: 'getState',
+            });
+            if (response && response.ok && response.data) {
+              this.state = response.data;
+            }
+          } catch {
+            // Leave state null; onboarding still renders offline setup guidance.
+          }
         }
+        this.bindOnboardingEvents();
+        this.renderOnboardingStatus(this.state?.native);
+        await this.showOnboarding();
       } else {
         modal.classList.add('hidden');
         this.setBackgroundInert(false);
@@ -282,6 +303,181 @@ export class PopupController {
     } catch {
       modal.classList.add('hidden');
       this.setBackgroundInert(false);
+    }
+  }
+
+  private bindOnboardingEvents(): void {
+    if (this.onboardingListenerBound) return;
+    this.onboardingListenerBound = true;
+
+    document.getElementById('btn-onboarding-dismiss')?.addEventListener('click', () => {
+      void this.dismissOnboarding();
+    });
+
+    document.getElementById('btn-onboarding-skip')?.addEventListener('click', () => {
+      void this.dismissOnboarding();
+    });
+
+    document.getElementById('btn-onboarding-test')?.addEventListener('click', () => {
+      void this.testOnboardingConnection();
+    });
+
+    document.getElementById('link-onboarding-setup-ffmpeg')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      this.openCompanionSetup();
+    });
+
+    const copyIdBtn = document.getElementById('btn-onboarding-copy-id');
+    copyIdBtn?.addEventListener('click', async () => {
+      const extId = this.getExtensionId();
+      if (!extId) return;
+      try {
+        await navigator.clipboard?.writeText(extId);
+      } catch {}
+      copyIdBtn.textContent = 'Copied!';
+      this.scheduleTimer(() => {
+        copyIdBtn.textContent = 'Copy ID';
+      }, 1500);
+    });
+
+    const copyCmdBtn = document.getElementById('btn-onboarding-copy-cmd');
+    copyCmdBtn?.addEventListener('click', async () => {
+      const cmdEl = document.getElementById('onboarding-install-cmd');
+      const textToCopy = cmdEl?.textContent || '';
+      if (!textToCopy) return;
+      try {
+        await navigator.clipboard?.writeText(textToCopy);
+      } catch {}
+      copyCmdBtn.textContent = 'Copied!';
+      this.scheduleTimer(() => {
+        copyCmdBtn.textContent = 'Copy';
+      }, 1500);
+    });
+  }
+
+  renderOnboardingStatus(nativeStatus?: NativeStatus): void {
+    const native = nativeStatus ?? this.state?.native;
+    const hostEl = document.getElementById('onboarding-status-host');
+    const ffmpegEl = document.getElementById('onboarding-status-ffmpeg');
+    const ffprobeEl = document.getElementById('onboarding-status-ffprobe');
+    const offlineSetup = document.getElementById('onboarding-offline-setup');
+    const ffmpegWarning = document.getElementById('onboarding-ffmpeg-warning');
+    const feedbackEl = document.getElementById('onboarding-test-feedback');
+    const extIdEl = document.getElementById('onboarding-extension-id');
+    const installCmdEl = document.getElementById('onboarding-install-cmd');
+    const testBtn = document.getElementById('btn-onboarding-test');
+    const dismissBtn = document.getElementById('btn-onboarding-dismiss');
+    const skipBtn = document.getElementById('btn-onboarding-skip');
+
+    const extId = this.getExtensionId();
+    if (extIdEl) extIdEl.textContent = extId || '--';
+    if (installCmdEl) {
+      installCmdEl.textContent = `./scripts/install-macos.sh ${extId || '<EXTENSION_ID>'}`;
+    }
+
+    const connected = Boolean(native?.connected);
+    const hasFfmpeg = Boolean(native?.ffmpeg);
+    const hasFfprobe = Boolean(native?.ffprobe);
+    const isHealthy = connected && hasFfmpeg && hasFfprobe;
+
+    if (hostEl) {
+      hostEl.textContent = connected ? 'Connected' : 'Host Offline';
+      hostEl.className = `readiness-badge ${connected ? 'readiness-ok' : 'readiness-error'}`;
+    }
+    if (ffmpegEl) {
+      if (!connected) {
+        ffmpegEl.textContent = 'Unavailable';
+        ffmpegEl.className = 'readiness-badge readiness-warn';
+      } else if (hasFfmpeg) {
+        ffmpegEl.textContent = 'Ready';
+        ffmpegEl.className = 'readiness-badge readiness-ok';
+      } else {
+        ffmpegEl.textContent = 'Not found';
+        ffmpegEl.className = 'readiness-badge readiness-error';
+      }
+    }
+    if (ffprobeEl) {
+      if (!connected) {
+        ffprobeEl.textContent = 'Unavailable';
+        ffprobeEl.className = 'readiness-badge readiness-warn';
+      } else if (hasFfprobe) {
+        ffprobeEl.textContent = 'Ready';
+        ffprobeEl.className = 'readiness-badge readiness-ok';
+      } else {
+        ffprobeEl.textContent = 'Not found';
+        ffprobeEl.className = 'readiness-badge readiness-error';
+      }
+    }
+
+    offlineSetup?.classList.toggle('hidden', connected);
+    ffmpegWarning?.classList.toggle('hidden', !(connected && (!hasFfmpeg || !hasFfprobe)));
+
+    if (isHealthy && feedbackEl) {
+      feedbackEl.textContent = '';
+      feedbackEl.classList.add('hidden');
+    }
+
+    if (testBtn) {
+      testBtn.classList.toggle('hidden', isHealthy);
+      dismissBtn?.classList.toggle('hidden', !isHealthy);
+      skipBtn?.classList.toggle('hidden', isHealthy);
+    }
+  }
+
+  async testOnboardingConnection(): Promise<void> {
+    const testBtn = document.getElementById('btn-onboarding-test') as HTMLButtonElement | null;
+    const feedbackEl = document.getElementById('onboarding-test-feedback');
+    if (testBtn) {
+      testBtn.disabled = true;
+      testBtn.textContent = 'Testing…';
+    }
+    if (feedbackEl) {
+      feedbackEl.textContent = '';
+      feedbackEl.classList.add('hidden');
+    }
+
+    let diagError: string | null = null;
+    try {
+      const diagRes = await chrome.runtime.sendMessage<unknown, BgResponse<unknown>>({ type: 'diagnostics' });
+      if (!diagRes || !diagRes.ok) {
+        diagError = diagRes && !diagRes.ok ? diagRes.error : 'Could not reach the native companion.';
+      }
+    } catch (error) {
+      diagError = errorMessage(error);
+    }
+
+    let status: NativeStatus = this.state?.native ?? { connected: false, error: diagError ?? undefined };
+    try {
+      const statusRes = await chrome.runtime.sendMessage<unknown, BgResponse<NativeStatus>>({ type: 'nativeStatus' });
+      if (statusRes && statusRes.ok && statusRes.data) {
+        status = statusRes.data;
+      } else if (diagError) {
+        status = { connected: false, error: diagError };
+      }
+    } catch (error) {
+      status = { connected: false, error: diagError ?? errorMessage(error) };
+    }
+
+    if (this.state) {
+      this.state.native = status;
+    }
+    this.renderHostStatus(status);
+    this.renderOnboardingStatus(status);
+    this.renderMediaList();
+
+    const isHealthy = Boolean(status.connected && status.ffmpeg && status.ffprobe);
+    if (testBtn) {
+      testBtn.disabled = false;
+      testBtn.textContent = 'Test Connection';
+    }
+
+    if (isHealthy) {
+      this.focusOnboardingPrimary();
+    } else if (feedbackEl) {
+      feedbackEl.textContent = !status.connected
+        ? status.error || diagError || 'Companion host is still offline. Run the installer command and test again.'
+        : 'Companion connected, but FFmpeg or ffprobe was not found.';
+      feedbackEl.classList.remove('hidden');
     }
   }
 
@@ -310,6 +506,11 @@ export class PopupController {
   }
 
   private focusOnboardingPrimary(): void {
+    const testBtn = document.getElementById('btn-onboarding-test') as HTMLButtonElement | null;
+    if (testBtn && !testBtn.classList.contains('hidden') && !testBtn.disabled && typeof testBtn.focus === 'function') {
+      testBtn.focus();
+      return;
+    }
     const primary = document.getElementById('btn-onboarding-dismiss') as HTMLElement | null;
     if (primary && typeof primary.focus === 'function') {
       primary.focus();
@@ -378,9 +579,14 @@ export class PopupController {
       chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
     });
 
+    document.getElementById('link-setup-companion')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      this.openCompanionSetup();
+    });
+
     document.getElementById('link-setup-ffmpeg')?.addEventListener('click', (e) => {
       e.preventDefault();
-      chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+      this.openCompanionSetup();
     });
 
     document.getElementById('btn-refresh-media')?.addEventListener('click', () => {
@@ -440,7 +646,9 @@ export class PopupController {
                   modal.querySelectorAll<HTMLElement>(
                     'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
                   ),
-                ).filter((el) => !el.hasAttribute('disabled')) as HTMLElement[])
+                ).filter(
+                  (el) => !el.hasAttribute('disabled') && this.isElementVisibleInModal(el, modal),
+                ) as HTMLElement[])
               : [];
           if (focusables.length > 0) {
             const first = focusables[0];
@@ -584,8 +792,12 @@ export class PopupController {
       });
       if (this.disposed) return;
       if (res && res.ok && res.data) {
+        const prevConnected = this.state?.native?.connected;
         if (this.state) this.state.native = res.data;
         this.renderHostStatus(res.data);
+        if (this.state && prevConnected !== res.data.connected) {
+          this.renderMediaList();
+        }
       }
     } catch {
       // Keep the last known status; the next interval retries.
@@ -729,6 +941,7 @@ export class PopupController {
     const pill = document.getElementById('host-status-pill');
     const label = document.getElementById('host-status-text');
     const warningBanner = document.getElementById('ffmpeg-warning-banner');
+    const offlineBanner = document.getElementById('companion-offline-banner');
     const liveRegion = document.getElementById('host-status-live');
     if (!pill || !label) return;
 
@@ -739,6 +952,7 @@ export class PopupController {
     let announcement = 'Companion host status: Connecting.';
 
     if (native.connected) {
+      offlineBanner?.classList.add('hidden');
       if (!native.ffmpeg || !native.ffprobe) {
         pill.classList.add('status-warning');
         visibleText = 'FFmpeg Missing';
@@ -765,15 +979,13 @@ export class PopupController {
       accessibleName = 'Companion host: Offline. Click to open settings.';
       announcement = 'Companion host status: Offline.';
       pill.title = `Native Companion Disconnected: ${native.error}\nClick to view setup in Settings.`;
-      if (warningBanner) {
-        warningBanner.classList.remove('hidden');
-        const text = warningBanner.querySelector('.banner-text');
-        if (text) text.textContent = 'Install the VidDock companion to download HLS, DASH, and Mediasite streams.';
-      }
+      if (warningBanner) warningBanner.classList.add('hidden');
+      offlineBanner?.classList.remove('hidden');
     } else {
       pill.classList.add('status-connecting');
       pill.title = 'Checking native companion status...';
       if (warningBanner) warningBanner.classList.add('hidden');
+      offlineBanner?.classList.remove('hidden');
     }
 
     label.textContent = visibleText;
@@ -781,6 +993,11 @@ export class PopupController {
     if (liveRegion && announcement !== this.lastHostAnnouncement) {
       liveRegion.textContent = announcement;
       this.lastHostAnnouncement = announcement;
+    }
+
+    const modal = document.getElementById('onboarding-modal');
+    if (modal && !modal.classList.contains('hidden')) {
+      this.renderOnboardingStatus(native);
     }
   }
 
@@ -881,6 +1098,7 @@ export class PopupController {
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
       dualStreamLayout: settings?.dualStreamLayout,
+      nativeConnected: this.state.native?.connected,
       activeLiveTaskIds: (this.state.tasks || [])
         .filter((task) => task.isLive && isActive(task.state))
         .map((task) => task.id),
@@ -1486,11 +1704,7 @@ export class PopupController {
       btnDownload.textContent = 'Install companion to download';
       btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
       btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
+        this.openCompanionSetup();
       });
     } else {
       btnDownload.innerHTML = item.isLive
@@ -1785,11 +1999,7 @@ export class PopupController {
       btnDownload.textContent = 'Install companion to download';
       btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
       btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
+        this.openCompanionSetup();
       });
     } else {
       btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
@@ -2036,6 +2246,50 @@ export class PopupController {
     }
   }
 
+  private clearCardDownloadError(targetCard: HTMLElement | null): void {
+    if (!targetCard || typeof targetCard.querySelector !== 'function') return;
+    const existing = targetCard.querySelector('.card-download-error') as (HTMLElement & { remove?: () => void }) | null;
+    if (existing && typeof existing.remove === 'function') {
+      existing.remove();
+    }
+  }
+
+  private showCardDownloadError(
+    targetCard: HTMLElement | null,
+    message: string,
+    btnDownload: HTMLButtonElement | null,
+    defaultButtonLabel: string,
+  ): void {
+    if (btnDownload) {
+      btnDownload.textContent = defaultButtonLabel;
+      btnDownload.disabled = false;
+    }
+
+    if (!targetCard) return;
+    this.clearCardDownloadError(targetCard);
+
+    const errorBox = document.createElement('div');
+    errorBox.className = 'card-download-error';
+    errorBox.setAttribute('role', 'alert');
+
+    const errorText = document.createElement('span');
+    errorText.className = 'card-download-error-text';
+    errorText.textContent = message;
+
+    const setupBtn = document.createElement('button');
+    setupBtn.type = 'button';
+    setupBtn.className = 'btn-banner-action card-setup-btn';
+    setupBtn.textContent = 'Open Setup';
+    setupBtn.setAttribute('aria-label', 'Open companion setup in Settings');
+    setupBtn.addEventListener('click', () => {
+      this.openCompanionSetup();
+    });
+
+    errorBox.appendChild(errorText);
+    errorBox.appendChild(setupBtn);
+    targetCard.appendChild(errorBox);
+  }
+
   private async downloadMediaItem(item: MediaItem, card?: HTMLElement): Promise<void> {
     const targetCard =
       card ||
@@ -2046,6 +2300,8 @@ export class PopupController {
       ? (targetCard.querySelector('button.btn-primary:not(.btn-stop)') as HTMLButtonElement | null)
       : null;
 
+    this.clearCardDownloadError(targetCard);
+    const defaultLabel = item.isLive ? 'Record Live Stream' : 'Download Video';
     if (btnDownload) {
       btnDownload.disabled = true;
       btnDownload.textContent = item.isLive ? 'Starting stream capture...' : 'Starting...';
@@ -2134,17 +2390,11 @@ export class PopupController {
           }
         }
       } else {
-        const errorMessage = res?.error || 'Unable to start the download.';
-        if (btnDownload) {
-          btnDownload.textContent = errorMessage;
-          btnDownload.disabled = false;
-        }
+        const msg = res?.error || 'Unable to start the download.';
+        this.showCardDownloadError(targetCard, msg, btnDownload, defaultLabel);
       }
     } catch (err: unknown) {
-      if (btnDownload) {
-        btnDownload.textContent = err instanceof Error ? err.message : String(err);
-        btnDownload.disabled = false;
-      }
+      this.showCardDownloadError(targetCard, errorMessage(err), btnDownload, defaultLabel);
     }
   }
 
@@ -2162,6 +2412,7 @@ export class PopupController {
       ? (targetCard.querySelector('button.btn-primary') as HTMLButtonElement | null)
       : null;
 
+    this.clearCardDownloadError(targetCard);
     if (btnDownload) {
       btnDownload.disabled = true;
       btnDownload.textContent = 'Starting...';
@@ -2216,16 +2467,11 @@ export class PopupController {
       if (res && res.ok) {
         if (btnDownload) btnDownload.textContent = 'Queued in VidDock';
       } else {
-        if (btnDownload) {
-          btnDownload.textContent = 'Error starting download';
-          btnDownload.disabled = false;
-        }
+        const msg = res?.error || 'Unable to start the presentation download.';
+        this.showCardDownloadError(targetCard, msg, btnDownload, 'Download Presentation');
       }
-    } catch {
-      if (btnDownload) {
-        btnDownload.textContent = 'Download Failed';
-        btnDownload.disabled = false;
-      }
+    } catch (err: unknown) {
+      this.showCardDownloadError(targetCard, errorMessage(err), btnDownload, 'Download Presentation');
     }
   }
 }

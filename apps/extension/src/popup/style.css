@@ -503,13 +503,16 @@ body {
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: 20px;
+  padding: 16px;
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   width: 100%;
-  max-width: 320px;
+  max-width: 344px;
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  box-sizing: border-box;
 }
 
 .onboarding-header {
@@ -517,7 +520,7 @@ body {
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .onboarding-title {
@@ -534,45 +537,175 @@ body {
   margin: 0;
 }
 
-.onboarding-features {
+.onboarding-checklist {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
 }
 
-.feature-item {
+.readiness-row {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: var(--text-xs);
-  line-height: 1.4;
+}
+
+.readiness-label {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+.readiness-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.readiness-ok {
+  color: var(--status-green);
+  background: var(--status-green-bg);
+}
+
+.readiness-warn,
+.readiness-pending {
+  color: var(--status-orange);
+  background: var(--status-orange-bg);
+}
+
+.readiness-error {
+  color: var(--status-red);
+  background: var(--status-red-bg);
+}
+
+.onboarding-setup-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  min-width: 0;
+}
+
+.onboarding-setup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.onboarding-setup-label {
+  font-size: var(--text-2xs);
+  font-weight: var(--weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-caps);
   color: var(--text-secondary);
 }
 
-.feature-bullet {
-  flex-shrink: 0;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: white;
+.onboarding-copy-row {
   display: flex;
   align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-weight: var(--weight-bold);
+  gap: 6px;
+  min-width: 0;
 }
 
-.feature-desc strong {
+.onboarding-code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
   color: var(--text-primary);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 4px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.onboarding-cmd-pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 6px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.onboarding-copy-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.onboarding-warning {
+  margin-bottom: 0;
+}
+
+.onboarding-feedback {
+  margin: 0;
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+  color: var(--status-red);
+  overflow-wrap: anywhere;
+}
+
+.onboarding-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .onboarding-btn {
   width: 100%;
   justify-content: center;
-  padding: 8px 16px;
+  padding: 8px 14px;
   font-weight: var(--weight-semibold);
-  margin-top: 4px;
+}
+
+/* Inline Card Download Error */
+.card-download-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--status-red-bg);
+  border: 1px solid var(--status-red);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+}
+
+.card-download-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.card-setup-btn {
+  flex-shrink: 0;
+  margin-left: 0;
 }
 
 /* Live Stream UI */
