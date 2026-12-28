@@ -1,5 +1,5 @@
 import type { BgResponse, DualStreamLayout, NativeStatus, Settings } from '@viddock/shared';
-import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes } from '@viddock/shared';
+import { DEFAULT_SETTINGS, applyFilenameTemplate, formatBytes, parsePreferredSubtitleLanguages } from '@viddock/shared';
 
 /** Parse a numeric form value, returning null when it is outside the allowed range. */
 export function parseBoundedNumber(raw: string, min: number, max: number, integer = false): number | null {
@@ -243,6 +243,21 @@ export class SettingsController {
     const subtitleSelect = document.getElementById('pref-subtitle-mode') as HTMLSelectElement;
     subtitleSelect?.addEventListener('change', () => {
       this.savePartialSettings({ subtitleMode: subtitleSelect.value as Settings['subtitleMode'] });
+    });
+
+    // Preferred Subtitle Languages
+    const subtitleLangsInput = document.getElementById('pref-subtitle-languages') as HTMLInputElement;
+    subtitleLangsInput?.addEventListener('change', () => {
+      const normalized = parsePreferredSubtitleLanguages(subtitleLangsInput.value);
+      subtitleLangsInput.value = normalized.join(', ');
+      this.savePartialSettings({ preferredSubtitleLanguages: normalized });
+    });
+
+    // Subtitle Export Format
+    const subtitleExportSelect = document.getElementById('pref-subtitle-export-format') as HTMLSelectElement;
+    subtitleExportSelect?.addEventListener('change', () => {
+      const format: Settings['subtitleExportFormat'] = subtitleExportSelect.value === 'srt' ? 'srt' : 'vtt';
+      this.savePartialSettings({ subtitleExportFormat: format });
     });
 
     // Output Directory
@@ -690,6 +705,16 @@ export class SettingsController {
     // Output & subtitles
     const subtitleSelect = document.getElementById('pref-subtitle-mode') as HTMLSelectElement;
     if (subtitleSelect) subtitleSelect.value = this.settings.subtitleMode || 'separate';
+
+    const subtitleLangsInput = document.getElementById('pref-subtitle-languages') as HTMLInputElement;
+    if (subtitleLangsInput) {
+      subtitleLangsInput.value = parsePreferredSubtitleLanguages(this.settings.preferredSubtitleLanguages).join(', ');
+    }
+
+    const subtitleExportSelect = document.getElementById('pref-subtitle-export-format') as HTMLSelectElement;
+    if (subtitleExportSelect) {
+      subtitleExportSelect.value = this.settings.subtitleExportFormat === 'srt' ? 'srt' : 'vtt';
+    }
 
     const outputDir = document.getElementById('pref-output-dir') as HTMLInputElement;
     if (outputDir) outputDir.value = this.settings.outputDir || '';

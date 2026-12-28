@@ -248,6 +248,8 @@ export interface NativeDownloadRequest {
   layout?: DualStreamLayout;
 }
 
+export type SubtitleExportFormat = 'vtt' | 'srt';
+
 export interface Settings {
   preferredQuality: 'best' | 1080 | 720 | 480 | 360;
   container: Container;
@@ -259,6 +261,10 @@ export interface Settings {
   notifications: boolean;
   theme: 'system' | 'light' | 'dark';
   subtitleMode: 'none' | 'separate' | 'embed';
+  /** Ordered BCP-47 language preferences for automatic subtitle selection (e.g. ['en', 'es', 'ja']). */
+  preferredSubtitleLanguages: string[];
+  /** Output format for standalone browser-direct subtitle exports. */
+  subtitleExportFormat: SubtitleExportFormat;
   outputDir: string;
   /** Use Chrome's download manager for plain files instead of the companion. */
   directViaChrome: boolean;
@@ -280,6 +286,8 @@ export const DEFAULT_SETTINGS: Settings = {
   notifications: true,
   theme: 'system',
   subtitleMode: 'separate',
+  preferredSubtitleLanguages: [],
+  subtitleExportFormat: 'vtt',
   outputDir: '',
   directViaChrome: true,
   minDirectBytes: 262144,

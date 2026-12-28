@@ -263,6 +263,51 @@
 
           <div class="setting-row">
             <div class="setting-info">
+              <label for="pref-subtitle-languages" class="setting-label">Preferred Subtitle Languages</label>
+              <p id="pref-subtitle-languages-desc" class="setting-description">
+                Comma-separated BCP-47 language codes in priority order (e.g. en, es, ja). Auto-selects the first
+                matching track in the popup.
+              </p>
+            </div>
+            <div class="setting-control">
+              <input
+                id="pref-subtitle-languages"
+                type="text"
+                class="glass-input setting-text"
+                placeholder="en, es, ja"
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="pref-subtitle-languages-desc"
+              />
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="pref-subtitle-export-format" class="setting-label">Subtitle Export Format</label>
+              <p id="pref-subtitle-export-format-desc" class="setting-description">
+                File format used when exporting standalone subtitles directly in the browser.
+              </p>
+            </div>
+            <div class="select-wrapper setting-select">
+              <select
+                id="pref-subtitle-export-format"
+                class="select-apple"
+                aria-describedby="pref-subtitle-export-format-desc"
+              >
+                <option value="vtt">WebVTT (.vtt)</option>
+                <option value="srt">SubRip (.srt)</option>
+              </select>
+              <span class="select-chevron" aria-hidden="true">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
               <label for="pref-output-dir" class="setting-label">Output Directory</label>
               <p id="pref-output-dir-desc" class="setting-description">
                 Companion download folder for HLS/DASH/Mediasite captures. Leave empty for the host default. Direct

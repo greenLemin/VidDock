@@ -10,16 +10,22 @@ import type {
   Settings,
   StartDownloadParams,
   StorageStatus,
+  SubtitleExportFormat,
+  SubtitleTrack,
   TaskInfo,
 } from '@viddock/shared';
 import {
   DEFAULT_SETTINGS,
   applyFilenameTemplate,
   canTransition,
+  convertSubtitleContent,
   emptyProgress,
   isActive,
   isHttpUrl,
   isTerminal,
+  mergeVttSegments,
+  parseHls,
+  parsePreferredSubtitleLanguages,
   sanitizeFilename,
 } from '@viddock/shared';
 import { collectCookiesForRequest, hlsManifestUrlsForDownload, requestUrlsForDownload } from './cookies.ts';
@@ -50,6 +56,89 @@ const STORAGE_RETRY_DELAY_MS = 500;
 /** Heartbeat cadence while native work is active (keeps the MV3 service worker alive). */
 const NATIVE_KEEPALIVE_INTERVAL_MS = 20_000;
 const NATIVE_KEEPALIVE_TIMEOUT_MS = 10_000;
+/** Hard bounds for browser-direct subtitle fetching in the MV3 service worker. */
+const SUBTITLE_FETCH_TIMEOUT_MS = 10_000;
+const MAX_SUBTITLE_PLAYLIST_BYTES = 2 * 1024 * 1024;
+const MAX_SUBTITLE_SEGMENT_BYTES = 2 * 1024 * 1024;
+const MAX_SUBTITLE_TOTAL_BYTES = 10 * 1024 * 1024;
+const MAX_SUBTITLE_SEGMENTS = 500;
+
+interface SubtitleByteBudget {
+  remainingBytes: number;
+}
+
+function normalizeSettings(raw: Partial<Settings> | undefined): Settings {
+  const merged: Settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  merged.preferredSubtitleLanguages = parsePreferredSubtitleLanguages(merged.preferredSubtitleLanguages);
+  merged.subtitleExportFormat = merged.subtitleExportFormat === 'srt' ? 'srt' : 'vtt';
+  return merged;
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Bounded subtitle text fetch in the MV3 service worker, following the byte/timeout
+ * cap pattern in cookies.ts. Never includes signed URLs or cookies in thrown errors.
+ */
+async function fetchBoundedSubtitleText(
+  url: string,
+  maxBytes: number,
+  budget: SubtitleByteBudget,
+): Promise<{ text: string; bytes: number }> {
+  if (!isHttpUrl(url)) {
+    throw new Error('Unsupported subtitle URL protocol');
+  }
+  if (budget.remainingBytes <= 0) {
+    throw new Error('Subtitle download exceeded size limit');
+  }
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('Subtitle fetch timed out'));
+    }, SUBTITLE_FETCH_TIMEOUT_MS);
+  });
+
+  const read = (async () => {
+    const response = await fetch(url, { credentials: 'include', signal: controller.signal, redirect: 'follow' });
+    if (response.ok === false) {
+      throw new Error(`Subtitle download failed (HTTP ${response.status})`);
+    }
+
+    const declaredLength = Number(response.headers?.get?.('content-length') ?? 0);
+    const cap = Math.min(maxBytes, budget.remainingBytes);
+    if (cap <= 0 || (Number.isFinite(declaredLength) && declaredLength > cap)) {
+      throw new Error('Subtitle download exceeded size limit');
+    }
+
+    const reservedBytes = Number.isFinite(declaredLength) && declaredLength > 0 ? Math.min(declaredLength, cap) : cap;
+    budget.remainingBytes -= reservedBytes;
+
+    const text = await response.text();
+    const actualBytes = new TextEncoder().encode(text).length;
+    if (actualBytes > reservedBytes) {
+      throw new Error('Subtitle download exceeded size limit');
+    }
+    budget.remainingBytes += reservedBytes - actualBytes;
+    return { text, bytes: actualBytes };
+  })();
+
+  try {
+    return await Promise.race([read, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export interface TaskCoordinatorOptions {
   /** Maximum number of terminal (completed/failed/cancelled) task records retained. */
@@ -393,7 +482,7 @@ export class TaskCoordinator {
     try {
       const stored = await chrome.storage.local.get(['settings', 'tasks']);
       if (stored.settings && typeof stored.settings === 'object') {
-        this.settings = { ...DEFAULT_SETTINGS, ...(stored.settings as Partial<Settings>) };
+        this.settings = normalizeSettings(stored.settings as Partial<Settings>);
       }
       if (stored.tasks && typeof stored.tasks === 'object') {
         const entries: [string, DownloadTask][] = Array.isArray(stored.tasks)
@@ -487,7 +576,7 @@ export class TaskCoordinator {
 
   async setSettings(partial: Partial<Settings>): Promise<Settings> {
     await this.init();
-    this.settings = { ...this.settings, ...partial };
+    this.settings = normalizeSettings({ ...this.settings, ...partial });
     try {
       await this.writeStorage({ settings: this.settings });
     } catch {}
@@ -509,10 +598,35 @@ export class TaskCoordinator {
 
     const audioOnly =
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
-    const canUseChrome = item.kind === 'direct' && !audioOnly && this.settings.directViaChrome;
+    const subtitlesOnly =
+      (params as { selectedQuality?: string }).selectedQuality === 'subtitles-only' ||
+      params.qualityId === 'subtitles-only';
+    const canUseChrome = subtitlesOnly || (item.kind === 'direct' && !audioOnly && this.settings.directViaChrome);
     const nativeStatus = this.client.getStatus?.();
     if (!canUseChrome && !this.nativeConnected && nativeStatus?.error) {
       throw new HostNotInstalledError();
+    }
+
+    if (subtitlesOnly) {
+      let availableSubtitles: SubtitleTrack[] = item.subtitles ?? [];
+      if (item.groupId) {
+        const tabMedia = await mediaStore.getTabMedia(item.tabId);
+        const groupItems = tabMedia.filter((m) => m.groupId === item.groupId);
+        if (groupItems.length > 0) {
+          const deduped = new Map<string, SubtitleTrack>();
+          for (const gi of groupItems) {
+            for (const sub of gi.subtitles ?? []) {
+              if (!deduped.has(sub.url)) deduped.set(sub.url, sub);
+            }
+          }
+          if (deduped.size > 0) availableSubtitles = Array.from(deduped.values());
+        }
+      }
+      const selectedSubtitles = filterSubtitles(availableSubtitles, params.subtitleIds);
+      if (selectedSubtitles.length === 0) {
+        throw new Error('No subtitle tracks selected for export');
+      }
+      return this.startBrowserSubtitleExport(item, selectedSubtitles);
     }
 
     const layout = params.layout || item.layout || this.settings.dualStreamLayout || 'side-by-side';
@@ -738,6 +852,168 @@ export class TaskCoordinator {
     }).finally(() => this.provisioningTasks.delete(taskId));
 
     return { taskId };
+  }
+
+  private async startBrowserSubtitleExport(item: MediaItem, subtitles: SubtitleTrack[]): Promise<{ taskId: string }> {
+    if (typeof chrome === 'undefined' || !chrome.downloads) {
+      throw new Error('Browser downloads API is unavailable');
+    }
+
+    const format: SubtitleExportFormat = this.settings.subtitleExportFormat === 'srt' ? 'srt' : 'vtt';
+    const mimeType = format === 'vtt' ? 'text/vtt' : 'application/x-subrip';
+    const baseTitle = item.groupId
+      ? item.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
+        item.title
+      : item.title;
+
+    const usedLangSuffixes = new Map<string, number>();
+    let firstTaskId = '';
+
+    for (const sub of subtitles) {
+      const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      if (!firstTaskId) firstTaskId = taskId;
+
+      const baseName = applyFilenameTemplate(this.settings.filenameTemplate, {
+        title: baseTitle,
+        quality: 'Subtitles',
+        id: taskId,
+        site: siteFromPageUrl(item.pageUrl),
+      });
+      const rawLang = sanitizeFilename(sub.language || sub.label || 'sub', 20);
+      const seenCount = usedLangSuffixes.get(rawLang) ?? 0;
+      usedLangSuffixes.set(rawLang, seenCount + 1);
+      const langSuffix = seenCount === 0 ? rawLang : `${rawLang}-${seenCount + 1}`;
+      const fileName = `${baseName}.${langSuffix}.${format}`;
+
+      const taskTitle = subtitles.length > 1 ? `${baseTitle} (${sub.label || sub.language || 'Subtitles'})` : baseTitle;
+      const task: DownloadTask = {
+        id: taskId,
+        engine: 'chrome',
+        kind: item.kind,
+        title: taskTitle,
+        sourceUrl: sub.url,
+        pageUrl: item.pageUrl,
+        qualityLabel: `Subtitles (${format.toUpperCase()})`,
+        thumbnail: item.thumbnail,
+        state: 'preparing',
+        progress: emptyProgress(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+
+      this.tasks.set(taskId, task);
+      const generation = this.taskGeneration(taskId);
+      this.broadcastTaskUpdate(task);
+      this.syncActiveBadges();
+
+      await this.queueTaskOperation(taskId, async () => {
+        await this.persistTasks();
+        if (this.startInvalidated(taskId, generation)) return;
+
+        try {
+          const budget: SubtitleByteBudget = { remainingBytes: MAX_SUBTITLE_TOTAL_BYTES };
+          const initial = await fetchBoundedSubtitleText(sub.url, MAX_SUBTITLE_PLAYLIST_BYTES, budget);
+          if (this.startInvalidated(taskId, generation)) return;
+
+          let rawSubtitleText = initial.text;
+
+          if (/^\s*#EXTM3U/.test(initial.text)) {
+            let parsed = parseHls(initial.text, sub.url);
+            if (parsed.type === 'master') {
+              const firstVariant = parsed.variants[0];
+              if (!firstVariant) {
+                throw new Error('Subtitle playlist has no media segments');
+              }
+              const mediaRes = await fetchBoundedSubtitleText(firstVariant.url, MAX_SUBTITLE_PLAYLIST_BYTES, budget);
+              if (this.startInvalidated(taskId, generation)) return;
+              parsed = parseHls(mediaRes.text, firstVariant.url);
+            }
+
+            if (parsed.type !== 'media') {
+              throw new Error('Subtitle playlist is not a valid HLS media playlist');
+            }
+            if (parsed.drm || parsed.segments.some((seg) => seg.key)) {
+              throw new Error('Encrypted subtitle playlists cannot be exported directly from the browser.');
+            }
+            if (parsed.segments.length === 0) {
+              throw new Error('Subtitle playlist contains no segments');
+            }
+            if (parsed.segments.length > MAX_SUBTITLE_SEGMENTS) {
+              throw new Error('Subtitle playlist exceeds segment limit');
+            }
+
+            task.state = 'downloading';
+            task.progress.segmentsTotal = parsed.segments.length;
+            task.progress.segmentsDone = 0;
+            task.progress.stage = 'Downloading subtitles';
+            task.updatedAt = Date.now();
+            this.broadcastTaskUpdate(task);
+
+            const segmentTexts: string[] = [];
+            let downloadedBytes = 0;
+            for (let i = 0; i < parsed.segments.length; i++) {
+              if (this.startInvalidated(taskId, generation)) return;
+              const seg = parsed.segments[i]!;
+              const segRes = await fetchBoundedSubtitleText(seg.url, MAX_SUBTITLE_SEGMENT_BYTES, budget);
+              if (this.startInvalidated(taskId, generation)) return;
+              segmentTexts.push(segRes.text);
+              downloadedBytes += segRes.bytes;
+              task.progress.segmentsDone = i + 1;
+              task.progress.bytesDownloaded = downloadedBytes;
+              task.progress.percent = Math.min(90, Math.round(((i + 1) / parsed.segments.length) * 90));
+              task.updatedAt = Date.now();
+              this.broadcastTaskUpdate(task);
+            }
+
+            rawSubtitleText = mergeVttSegments(segmentTexts);
+          }
+
+          const outputText = convertSubtitleContent(rawSubtitleText, format);
+          const outputBytes = new TextEncoder().encode(outputText).length;
+          const dataUrl = `data:${mimeType};charset=utf-8;base64,${utf8ToBase64(outputText)}`;
+
+          if (this.startInvalidated(taskId, generation)) return;
+
+          const downloadId = await chrome.downloads.download({
+            url: dataUrl,
+            filename: fileName,
+            saveAs: false,
+          });
+          if (this.startInvalidated(taskId, generation)) {
+            await chrome.downloads.cancel(downloadId).catch(() => {});
+            return;
+          }
+
+          task.chromeDownloadId = downloadId;
+          task.state = 'downloading';
+          task.outputBytes = outputBytes;
+          task.progress.bytesDownloaded = outputBytes;
+          task.progress.totalBytes = outputBytes;
+          task.progress.percent = 95;
+          task.progress.stage = 'Saving subtitles';
+          task.updatedAt = Date.now();
+          this.flushChromeDeltas(task);
+          await this.persistTasks();
+          if (this.startInvalidated(taskId, generation)) return;
+          this.broadcastTaskUpdate(task);
+          this.updateChromePolling();
+        } catch (err: unknown) {
+          if (!this.startInvalidated(taskId, generation)) {
+            task.state = 'failed';
+            task.error = err instanceof Error ? err.message : String(err);
+          }
+          task.progress.bytesPerSec = 0;
+          task.progress.etaMs = undefined;
+          task.updatedAt = Date.now();
+          await this.persistTasks();
+          this.broadcastTaskUpdate(task);
+          this.syncActiveBadges();
+          this.updateChromePolling();
+        }
+      });
+    }
+
+    return { taskId: firstTaskId };
   }
 
   private async startSingleStreamDownload(

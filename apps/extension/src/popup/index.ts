@@ -9,8 +9,9 @@ import type {
   Quality,
   Settings,
   StartDownloadParams,
+  SubtitleTrack,
 } from '@viddock/shared';
-import { isActive } from '@viddock/shared';
+import { isActive, matchPreferredSubtitleTrack } from '@viddock/shared';
 import { computeReconnectDelay, formatBytes, formatDuration, formatSpeed } from '../ui/formatters.ts';
 
 /**
@@ -33,9 +34,18 @@ export function selectPreferredQuality(qualities: readonly Quality[], preferred:
   return lower ?? qualities[0];
 }
 
-/** Default subtitle choice for an item, honoring Settings.subtitleMode. */
-export function defaultSubtitleSelection(subtitleMode: Settings['subtitleMode'] | undefined): 'all' | 'none' {
-  return subtitleMode === 'none' ? 'none' : 'all';
+/** Default subtitle choice for an item, honoring Settings.subtitleMode and preferredSubtitleLanguages. */
+export function defaultSubtitleSelection(
+  subtitleMode: Settings['subtitleMode'] | undefined,
+  subtitles?: readonly SubtitleTrack[],
+  preferredLanguages?: readonly string[],
+): string {
+  if (subtitleMode === 'none') return 'none';
+  if (subtitles && subtitles.length > 0 && preferredLanguages && preferredLanguages.length > 0) {
+    const matched = matchPreferredSubtitleTrack(subtitles, preferredLanguages);
+    if (matched) return matched.id;
+  }
+  return 'all';
 }
 
 /** Escape a value before interpolating it into a quoted attribute selector. */
@@ -905,6 +915,8 @@ export class PopupController {
       items: this.state.items,
       preferredQuality: settings?.preferredQuality,
       subtitleMode: settings?.subtitleMode,
+      preferredSubtitleLanguages: settings?.preferredSubtitleLanguages,
+      subtitleExportFormat: settings?.subtitleExportFormat,
       dualStreamLayout: settings?.dualStreamLayout,
       directViaChrome: settings?.directViaChrome,
       nativeConnected: this.state.native?.connected,
@@ -1218,12 +1230,14 @@ export class PopupController {
       !item.isLive &&
       (item as unknown as { type?: string }).type !== 'audio' &&
       (item.audioTracks.length > 0 || !item.hasVideo);
+    const canOfferSubtitlesOnly = Boolean(item.subtitles && item.subtitles.length > 0);
 
     const rememberedQuality = this.selectedQualities.get(item.id);
     const selectedQ =
       rememberedQuality !== undefined &&
       (qualities.some((quality) => quality.id === rememberedQuality) ||
-        (rememberedQuality === 'audio-only' && canOfferAudioOnly))
+        (rememberedQuality === 'audio-only' && canOfferAudioOnly) ||
+        (rememberedQuality === 'subtitles-only' && canOfferSubtitlesOnly))
         ? rememberedQuality
         : preferredQuality?.id || qualities[0]?.id || 'q0';
 
@@ -1243,8 +1257,26 @@ export class PopupController {
       select.appendChild(audioOpt);
     }
 
+    if (canOfferSubtitlesOnly) {
+      const subOnlyOpt = document.createElement('option');
+      subOnlyOpt.value = 'subtitles-only';
+      subOnlyOpt.textContent = 'Subtitles Only';
+      if (selectedQ === 'subtitles-only') subOnlyOpt.selected = true;
+      select.appendChild(subOnlyOpt);
+    }
+
+    let syncPrimaryButton: (() => void) | null = null;
+    let subSelectRef: HTMLSelectElement | null = null;
+
     select.addEventListener('change', () => {
       this.selectedQualities.set(item.id, select.value);
+      if (select.value === 'subtitles-only' && subSelectRef && subSelectRef.value === 'none') {
+        const autoSub =
+          matchPreferredSubtitleTrack(item.subtitles, this.state?.settings?.preferredSubtitleLanguages)?.id || 'all';
+        subSelectRef.value = autoSub;
+        this.selectedSubtitles.set(item.id, autoSub);
+      }
+      syncPrimaryButton?.();
     });
     select.setAttribute(FOCUS_KEY_ATTR, 'quality');
     select.setAttribute(FOCUS_ITEM_ATTR, item.id);
@@ -1257,8 +1289,8 @@ export class PopupController {
     selectWrapper.appendChild(chevron);
     // A single-choice quality control is noise: hide it and keep the implicit
     // preference. (It stays in the DOM so existing harness/controller lookups
-    // and the audio-only edge case keep working.)
-    if (qualities.length <= 1 && !canOfferAudioOnly) {
+    // and the audio-only / subtitles-only edge cases keep working.)
+    if (qualities.length <= 1 && !canOfferAudioOnly && !canOfferSubtitlesOnly) {
       selectWrapper.classList.add('hidden');
     }
     controlsRow.appendChild(selectWrapper);
@@ -1274,6 +1306,7 @@ export class PopupController {
       const subSelect = document.createElement('select');
       subSelect.className = 'select-apple subtitle-select';
       subSelect.setAttribute('aria-label', `Subtitles for ${item.title}`);
+      subSelectRef = subSelect;
 
       const optAll = document.createElement('option');
       optAll.value = 'all';
@@ -1286,7 +1319,12 @@ export class PopupController {
       subSelect.appendChild(optNone);
 
       const currentSub =
-        this.selectedSubtitles.get(item.id) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+        this.selectedSubtitles.get(item.id) ||
+        defaultSubtitleSelection(
+          this.state?.settings?.subtitleMode,
+          item.subtitles,
+          this.state?.settings?.preferredSubtitleLanguages,
+        );
 
       for (const sub of item.subtitles) {
         const optSub = document.createElement('option');
@@ -1501,33 +1539,52 @@ export class PopupController {
     btnDownload.className = 'btn-primary';
     btnDownload.style.width = '100%';
 
-    const needsCompanion = this.itemNeedsCompanion(item);
-    if (item.unsupportedReason) {
-      btnDownload.disabled = true;
-      btnDownload.style.opacity = '0.6';
-      btnDownload.textContent = item.unsupportedReason;
-    } else if (needsCompanion) {
-      btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
-      btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
-      });
-    } else {
-      btnDownload.innerHTML = item.isLive
-        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
-        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
-      btnDownload.setAttribute(
-        'aria-label',
-        item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
-      );
-      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
-      btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+    const baseNeedsCompanion = this.itemNeedsCompanion(item);
 
+    const isSubtitlesOnlySelected = () => select.value === 'subtitles-only';
+
+    syncPrimaryButton = () => {
+      if (item.unsupportedReason) {
+        btnDownload.disabled = true;
+        btnDownload.style.opacity = '0.6';
+        btnDownload.textContent = item.unsupportedReason;
+        return;
+      }
+      btnDownload.disabled = false;
+      btnDownload.style.opacity = '';
+      if (isSubtitlesOnlySelected()) {
+        btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Subtitles`;
+        btnDownload.setAttribute('aria-label', `Download subtitles: ${item.title}`);
+        btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+        btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+      } else if (baseNeedsCompanion) {
+        btnDownload.textContent = 'Install companion to download';
+        btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
+      } else {
+        btnDownload.innerHTML = item.isLive
+          ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> Record Live Stream`
+          : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Video`;
+        btnDownload.setAttribute(
+          'aria-label',
+          item.isLive ? `Record live stream: ${item.title}` : `Download: ${item.title}`,
+        );
+        btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+        btnDownload.setAttribute(FOCUS_ITEM_ATTR, item.id);
+      }
+    };
+
+    syncPrimaryButton();
+
+    if (!item.unsupportedReason) {
       btnDownload.addEventListener('click', async () => {
+        if (!isSubtitlesOnlySelected() && baseNeedsCompanion) {
+          if (typeof chrome.runtime.openOptionsPage === 'function') {
+            void chrome.runtime.openOptionsPage();
+          } else {
+            void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+          }
+          return;
+        }
         await this.downloadMediaItem(item, card);
         this.scheduleTimer(() => {
           void this.refreshState();
@@ -1670,7 +1727,14 @@ export class PopupController {
       primaryItem.qualities ?? [],
       this.state?.settings?.preferredQuality ?? 'best',
     );
-    const selectedQ = this.selectedQualities.get(groupId) || preferredQuality?.id || qualities[0]?.id || 'q0';
+    const canOfferSubtitlesOnly = Boolean(primaryItem.subtitles && primaryItem.subtitles.length > 0);
+    const rememberedQuality = this.selectedQualities.get(groupId);
+    const selectedQ =
+      rememberedQuality !== undefined &&
+      (qualities.some((quality) => quality.id === rememberedQuality) ||
+        (rememberedQuality === 'subtitles-only' && canOfferSubtitlesOnly))
+        ? rememberedQuality
+        : preferredQuality?.id || qualities[0]?.id || 'q0';
 
     for (const q of qualities) {
       const opt = document.createElement('option');
@@ -1680,8 +1744,27 @@ export class PopupController {
       select.appendChild(opt);
     }
 
+    if (canOfferSubtitlesOnly) {
+      const subOnlyOpt = document.createElement('option');
+      subOnlyOpt.value = 'subtitles-only';
+      subOnlyOpt.textContent = 'Subtitles Only';
+      if (selectedQ === 'subtitles-only') subOnlyOpt.selected = true;
+      select.appendChild(subOnlyOpt);
+    }
+
+    let syncPrimaryButton: (() => void) | null = null;
+    let subSelectRef: HTMLSelectElement | null = null;
+
     select.addEventListener('change', () => {
       this.selectedQualities.set(groupId, select.value);
+      if (select.value === 'subtitles-only' && subSelectRef && subSelectRef.value === 'none') {
+        const autoSub =
+          matchPreferredSubtitleTrack(primaryItem.subtitles, this.state?.settings?.preferredSubtitleLanguages)?.id ||
+          'all';
+        subSelectRef.value = autoSub;
+        this.selectedSubtitles.set(groupId, autoSub);
+      }
+      syncPrimaryButton?.();
     });
     select.setAttribute(FOCUS_KEY_ATTR, 'quality');
     select.setAttribute(FOCUS_ITEM_ATTR, groupId);
@@ -1692,7 +1775,7 @@ export class PopupController {
 
     selectWrapper.appendChild(select);
     selectWrapper.appendChild(chevron);
-    if (qualities.length <= 1) {
+    if (qualities.length <= 1 && !canOfferSubtitlesOnly) {
       selectWrapper.classList.add('hidden');
     }
     controlsRow.appendChild(selectWrapper);
@@ -1705,6 +1788,7 @@ export class PopupController {
       const subSelect = document.createElement('select');
       subSelect.className = 'select-apple subtitle-select';
       subSelect.setAttribute('aria-label', `Subtitles for ${titleText}`);
+      subSelectRef = subSelect;
 
       const optAll = document.createElement('option');
       optAll.value = 'all';
@@ -1717,7 +1801,12 @@ export class PopupController {
       subSelect.appendChild(optNone);
 
       const currentSub =
-        this.selectedSubtitles.get(groupId) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+        this.selectedSubtitles.get(groupId) ||
+        defaultSubtitleSelection(
+          this.state?.settings?.subtitleMode,
+          primaryItem.subtitles,
+          this.state?.settings?.preferredSubtitleLanguages,
+        );
 
       for (const sub of primaryItem.subtitles) {
         const optSub = document.createElement('option');
@@ -1801,27 +1890,46 @@ export class PopupController {
     btnDownload.style.width = '100%';
 
     const unsupported = items.find((i) => i.unsupportedReason)?.unsupportedReason;
-    const needsCompanion = items.some((i) => this.itemNeedsCompanion(i));
-    if (unsupported) {
-      btnDownload.disabled = true;
-      btnDownload.style.opacity = '0.6';
-      btnDownload.textContent = unsupported;
-    } else if (needsCompanion) {
-      btnDownload.textContent = 'Install companion to download';
-      btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
-      btnDownload.addEventListener('click', () => {
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
-          void chrome.runtime.openOptionsPage();
-        } else {
-          void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
-        }
-      });
-    } else {
-      btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
-      btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
-      btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
-      btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
+    const baseNeedsCompanion = items.some((i) => this.itemNeedsCompanion(i));
+    const isSubtitlesOnlySelected = () => select.value === 'subtitles-only';
+
+    syncPrimaryButton = () => {
+      if (unsupported) {
+        btnDownload.disabled = true;
+        btnDownload.style.opacity = '0.6';
+        btnDownload.textContent = unsupported;
+        return;
+      }
+      btnDownload.disabled = false;
+      btnDownload.style.opacity = '';
+      if (isSubtitlesOnlySelected()) {
+        btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Subtitles`;
+        btnDownload.setAttribute('aria-label', `Download subtitles: ${titleText}`);
+        btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+        btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
+      } else if (baseNeedsCompanion) {
+        btnDownload.textContent = 'Install companion to download';
+        btnDownload.setAttribute('aria-label', 'Install VidDock companion in Settings');
+      } else {
+        btnDownload.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg> Download Presentation`;
+        btnDownload.setAttribute('aria-label', `Download presentation: ${titleText}`);
+        btnDownload.setAttribute(FOCUS_KEY_ATTR, 'download');
+        btnDownload.setAttribute(FOCUS_ITEM_ATTR, groupId);
+      }
+    };
+
+    syncPrimaryButton();
+
+    if (!unsupported) {
       btnDownload.addEventListener('click', async () => {
+        if (!isSubtitlesOnlySelected() && baseNeedsCompanion) {
+          if (typeof chrome.runtime.openOptionsPage === 'function') {
+            void chrome.runtime.openOptionsPage();
+          } else {
+            void chrome.tabs.create({ url: chrome.runtime.getURL('settings/index.html') });
+          }
+          return;
+        }
         await this.downloadMediasiteGroup(groupId, items, card);
         this.scheduleTimer(() => {
           void this.refreshState();
@@ -2094,7 +2202,12 @@ export class PopupController {
     const liveDurationSeconds = liveMode === 'duration' ? this.selectedLiveDurations.get(item.id) || 900 : undefined;
 
     const selectedSubtitle =
-      this.selectedSubtitles.get(item.id) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+      this.selectedSubtitles.get(item.id) ||
+      defaultSubtitleSelection(
+        this.state?.settings?.subtitleMode,
+        item.subtitles,
+        this.state?.settings?.preferredSubtitleLanguages,
+      );
     const subtitleIds = selectedSubtitle === 'none' ? [] : selectedSubtitle === 'all' ? undefined : [selectedSubtitle];
 
     const preferredQuality = selectPreferredQuality(
@@ -2241,7 +2354,12 @@ export class PopupController {
     );
     const chosenQuality = this.selectedQualities.get(presentationId) || preferredQuality?.id || qualities[0]?.id;
     const chosenMediasiteSub =
-      this.selectedSubtitles.get(presentationId) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+      this.selectedSubtitles.get(presentationId) ||
+      defaultSubtitleSelection(
+        this.state?.settings?.subtitleMode,
+        primaryItem.subtitles,
+        this.state?.settings?.preferredSubtitleLanguages,
+      );
     const mediasiteSubtitleIds =
       chosenMediasiteSub === 'none' ? [] : chosenMediasiteSub === 'all' ? undefined : [chosenMediasiteSub];
 
