@@ -168,7 +168,16 @@ function createEncryptedFmp4Fixture(): EncryptedHlsFixture {
   return { dir, playlistPath, playlistText, plainFmp4, iv };
 }
 
-describe('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
+const hasFfmpeg = (() => {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+describe.skipIf(!hasFfmpeg)('RECON-B-1: AES-128 HLS EXT-X-MAP decryption', () => {
   let fixture: EncryptedHlsFixture;
   beforeAll(() => {
     fixture = createEncryptedFmp4Fixture();
