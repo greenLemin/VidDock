@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeStatus, Settings } from '@viddock/shared';
 import { DEFAULT_SETTINGS } from '@viddock/shared';
-import { SettingsController, parseBoundedNumber } from '../src/settings/index.ts';
+import { SettingsController, ffmpegInstallCommand, parseBoundedNumber } from '../src/settings/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -32,6 +32,7 @@ interface MockElement {
   hasAttribute: (name: string) => boolean;
   addEventListener: (event: string, fn: (e?: unknown) => void) => void;
   dispatchEvent: (event: { type: string }) => void;
+  scrollIntoView?: (opts?: ScrollIntoViewOptions) => void;
 }
 
 function createMockElement(id = '', tagName = 'div'): MockElement {
@@ -104,6 +105,7 @@ describe('Settings Controller & Diagnostics Tests', () => {
     mockClipboardText = '';
 
     const ids = [
+      'companion',
       'companion-badge',
       'companion-status-text',
       'companion-test-error',
@@ -117,11 +119,18 @@ describe('Settings Controller & Diagnostics Tests', () => {
       'btn-settings-retry',
       'diag-host-version',
       'diag-output-dir',
+      'diag-item-ffmpeg',
       'diag-ffmpeg',
+      'diag-item-ffprobe',
       'diag-ffprobe',
       'companion-help-box',
       'companion-platform-text',
       'ffmpeg-warning-banner',
+      'ffmpeg-warning-text',
+      'ffmpeg-recovery-box',
+      'ffmpeg-recovery-desc',
+      'ffmpeg-install-cmd',
+      'btn-copy-ffmpeg-cmd',
       'diag-extension-id',
       'companion-help-ext-id',
       'companion-install-cmd',
@@ -223,14 +232,100 @@ describe('Settings Controller & Diagnostics Tests', () => {
     const badge = elements.get('companion-badge')!;
     const statusText = elements.get('companion-status-text')!;
     const ffmpegWarning = elements.get('ffmpeg-warning-banner')!;
+    const ffmpegWarningText = elements.get('ffmpeg-warning-text')!;
+    const ffmpegRecoveryBox = elements.get('ffmpeg-recovery-box')!;
+    const ffmpegInstallCmd = elements.get('ffmpeg-install-cmd')!;
     const ffmpegDiag = elements.get('diag-ffmpeg')!;
     const ffprobeDiag = elements.get('diag-ffprobe')!;
 
     expect(badge.classList.contains('status-warning')).toBe(true);
-    expect(statusText.textContent).toBe('FFmpeg Missing - Remuxing Disabled');
+    expect(statusText.textContent).toBe('FFmpeg & ffprobe Missing — Remuxing Disabled');
     expect(ffmpegWarning.classList.contains('hidden')).toBe(false);
+    expect(ffmpegWarningText.textContent).toContain('FFmpeg and ffprobe were not detected');
+    expect(ffmpegRecoveryBox.classList.contains('hidden')).toBe(false);
+    expect(ffmpegInstallCmd.textContent).toBe('brew install ffmpeg');
     expect(ffmpegDiag.textContent).toBe('Not found');
     expect(ffprobeDiag.textContent).toBe('Not found');
+  });
+
+  it('distinguishes missing ffprobe only and missing ffmpeg only with OS-specific recovery commands and Copy button', async () => {
+    const controller = new SettingsController();
+    (controller as unknown as { bindEvents: () => void }).bindEvents();
+
+    // Case 1: ffmpeg present, ffprobe missing on macOS
+    controller.renderNativeStatus({
+      connected: true,
+      version: '1.0.0',
+      platform: 'darwin',
+      defaultOutputDir: '/Users/test/Downloads',
+      ffmpeg: 'ffmpeg version 7.1',
+      ffprobe: undefined,
+    });
+
+    expect(elements.get('companion-status-text')!.textContent).toBe('ffprobe Missing — Remuxing Disabled');
+    expect(elements.get('ffmpeg-warning-text')!.textContent).toContain('ffprobe was not detected');
+    expect(elements.get('ffmpeg-recovery-box')!.classList.contains('hidden')).toBe(false);
+    expect(elements.get('ffmpeg-install-cmd')!.textContent).toBe('brew install ffmpeg');
+    expect(elements.get('diag-item-ffmpeg')!.classList.contains('diag-item-warning')).toBe(false);
+    expect(elements.get('diag-item-ffprobe')!.classList.contains('diag-item-warning')).toBe(true);
+
+    // Copy button copies OS command
+    const copyFfmpegBtn = elements.get('btn-copy-ffmpeg-cmd')!;
+    copyFfmpegBtn.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mockClipboardText).toBe('brew install ffmpeg');
+    expect(copyFfmpegBtn.textContent).toBe('Copied!');
+
+    // Case 2: ffmpeg missing, ffprobe present on Windows
+    controller.renderNativeStatus({
+      connected: true,
+      version: '1.0.0',
+      platform: 'win32',
+      defaultOutputDir: 'C:\\Users\\test\\Downloads',
+      ffmpeg: undefined,
+      ffprobe: 'ffprobe version 7.1',
+    });
+
+    expect(elements.get('companion-status-text')!.textContent).toBe('FFmpeg Missing — Remuxing Disabled');
+    expect(elements.get('ffmpeg-warning-text')!.textContent).toContain('FFmpeg was not detected');
+    expect(elements.get('ffmpeg-install-cmd')!.textContent).toBe('winget install Gyan.FFmpeg');
+    expect(elements.get('diag-item-ffmpeg')!.classList.contains('diag-item-warning')).toBe(true);
+    expect(elements.get('diag-item-ffprobe')!.classList.contains('diag-item-warning')).toBe(false);
+
+    // Case 3: Linux command
+    expect(ffmpegInstallCommand('linux').command).toBe('sudo apt install ffmpeg');
+    expect(ffmpegInstallCommand('windows').command).toBe('winget install Gyan.FFmpeg');
+    expect(ffmpegInstallCommand('macos').command).toBe('brew install ffmpeg');
+  });
+
+  it('scrolls #companion into view after init when window.location.hash is #companion', async () => {
+    const companionEl = elements.get('companion')!;
+    const scrollIntoView = vi.fn();
+    companionEl.scrollIntoView = scrollIntoView;
+
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = {
+      location: { hash: '#companion' },
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: false }),
+    };
+
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(async (msg: unknown) => {
+      const type = (msg as { type?: string }).type;
+      if (type === 'getSettings') return { ok: true, data: { ...DEFAULT_SETTINGS } };
+      if (type === 'nativeStatus') return { ok: true, data: { connected: false, error: 'Host not found' } };
+      if (type === 'cacheInfo') return { ok: true, data: { bytes: 0 } };
+      return { ok: true };
+    });
+
+    try {
+      const controller = new SettingsController();
+      await controller.init();
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+      expect(companionEl.classList.contains('section-focused')).toBe(true);
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
   });
 
   it('renders Connected badge and hides warning banner when FFmpeg and ffprobe are present', () => {
@@ -294,6 +389,12 @@ describe('Settings Controller & Diagnostics Tests', () => {
     // TASK-P2-02 check: Cache elements
     expect(htmlContent).toContain('diag-cache-size');
     expect(htmlContent).toContain('btn-clear-cache');
+
+    // Companion setup copy & GitHub Releases link
+    expect(htmlContent).toContain('https://github.com/greenLemin/VidDock/releases');
+    expect(htmlContent).not.toContain('when prompted');
+    expect(htmlContent).toContain('id="ffmpeg-recovery-box"');
+    expect(htmlContent).toContain('id="btn-copy-ffmpeg-cmd"');
   });
 
   it('exposes and persists every supported download setting in the settings page', () => {

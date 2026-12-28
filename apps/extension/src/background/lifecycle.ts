@@ -70,7 +70,17 @@ export const lifecycle = {
       }
       if (details?.reason === 'install') {
         await chrome.storage.local.set({ hasSeenOnboarding: false });
-        if (typeof chrome.runtime.openOptionsPage === 'function') {
+        const companionUrl =
+          typeof chrome.runtime.getURL === 'function' ? chrome.runtime.getURL('settings/index.html#companion') : '';
+        if (companionUrl && typeof chrome.tabs?.create === 'function') {
+          try {
+            await chrome.tabs.create({ url: companionUrl });
+          } catch {
+            if (typeof chrome.runtime.openOptionsPage === 'function') {
+              await chrome.runtime.openOptionsPage();
+            }
+          }
+        } else if (typeof chrome.runtime.openOptionsPage === 'function') {
           await chrome.runtime.openOptionsPage();
         }
       }

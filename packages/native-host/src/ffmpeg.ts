@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { appHome } from './framing.ts';
 
 const execFileP = promisify(execFile);
 
 export function getCandidateDirs(): string[] {
   const dirs: string[] = [];
-  dirs.push(path.join(os.homedir(), 'Library', 'Application Support', 'VidDock', 'bin'));
+  dirs.push(path.join(appHome(), 'bin'));
   if (process.platform === 'win32') {
     if (process.env.LOCALAPPDATA) {
       dirs.push(path.join(process.env.LOCALAPPDATA, 'VidDock', 'bin'));
@@ -117,9 +118,26 @@ function warnUnsupportedOverride(envKey: string, value: string): void {
   );
 }
 
+function warnNonExecutableOverride(source: string, value: string): void {
+  process.stderr.write(
+    `[viddock-host] Ignoring ${source}=${value}: file does not exist or is not executable; ` +
+      'falling back to candidate directories.\n',
+  );
+}
+
 function isFile(p: string): boolean {
   try {
     return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function isExecutableFile(p: string): boolean {
+  if (!isFile(p)) return false;
+  try {
+    fs.accessSync(p, process.platform === 'win32' ? fs.constants.R_OK : fs.constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -133,10 +151,19 @@ export function findBinary(name: 'ffmpeg' | 'ffprobe'): string | undefined {
       warnUnsupportedOverride(envKey, fromEnv);
       return undefined;
     }
-    if (isFile(fromEnv)) return fromEnv;
+    if (isExecutableFile(fromEnv)) return fromEnv;
+    warnNonExecutableOverride(envKey, fromEnv);
   }
   const fromConfig = readHostConfig()[name];
-  if (fromConfig && !isWindowsBatchBinary(fromConfig) && isFile(fromConfig)) return fromConfig;
+  if (fromConfig) {
+    if (isWindowsBatchBinary(fromConfig)) {
+      warnUnsupportedOverride(`host.json:${name}`, fromConfig);
+    } else if (isExecutableFile(fromConfig)) {
+      return fromConfig;
+    } else {
+      warnNonExecutableOverride(`host.json:${name}`, fromConfig);
+    }
+  }
   // Windows only accepts real executables (or an exact, non-batch file name).
   const exes = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
   const dirs = getCandidateDirs();
@@ -145,17 +172,7 @@ export function findBinary(name: 'ffmpeg' | 'ffprobe'): string | undefined {
     for (const exe of exes) {
       if (isWindowsBatchBinary(exe)) continue;
       const p = path.join(d, exe);
-      try {
-        if (!isFile(p)) continue;
-        if (process.platform === 'win32') {
-          fs.accessSync(p, fs.constants.R_OK);
-        } else {
-          fs.accessSync(p, fs.constants.X_OK);
-        }
-        return p;
-      } catch {
-        /* keep looking */
-      }
+      if (isExecutableFile(p)) return p;
     }
   }
   return undefined;

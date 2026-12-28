@@ -35,6 +35,39 @@ export function companionInstallCommand(platform: CompanionPlatform, extensionId
   return `./scripts/install-macos.sh ${id}`;
 }
 
+export interface MediaToolsInstallGuide {
+  command: string;
+  description: string;
+}
+
+/** Platform-appropriate FFmpeg & ffprobe installation command and hint. */
+export function ffmpegInstallCommand(platform: CompanionPlatform): MediaToolsInstallGuide {
+  switch (platform) {
+    case 'macos':
+      return {
+        command: 'brew install ffmpeg',
+        description: 'Install FFmpeg (includes ffprobe) on macOS using Homebrew, then click Test Connection.',
+      };
+    case 'windows':
+      return {
+        command: 'winget install Gyan.FFmpeg',
+        description: 'Install FFmpeg (includes ffprobe) on Windows using WinGet, then click Test Connection.',
+      };
+    case 'linux':
+      return {
+        command: 'sudo apt install ffmpeg',
+        description:
+          'Install FFmpeg (includes ffprobe) on Linux using your package manager (e.g. apt, dnf, or pacman), then click Test Connection.',
+      };
+    default:
+      return {
+        command: 'brew install ffmpeg',
+        description:
+          'Install FFmpeg (includes ffprobe) using your platform package manager, then click Test Connection.',
+      };
+  }
+}
+
 export function companionPlatformLabel(platform: CompanionPlatform): string {
   switch (platform) {
     case 'windows':
@@ -108,6 +141,21 @@ export class SettingsController {
     await this.loadCacheInfo();
     this.setLoading(false);
     this.updateStatusPanels();
+    this.scrollToHashTarget();
+  }
+
+  private scrollToHashTarget(): void {
+    if (typeof window === 'undefined') return;
+    const isCompanionHash = window.location?.hash === '#companion';
+    const target = document.getElementById('companion');
+    if (!target) return;
+    target.classList.toggle('section-focused', isCompanionHash);
+    if (!isCompanionHash) return;
+    if (typeof target.scrollIntoView === 'function') {
+      const prefersReducedMotion =
+        typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' });
+    }
   }
 
   private bindEvents(): void {
@@ -348,6 +396,7 @@ export class SettingsController {
     });
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => this.flushTemplateSave(), { once: true });
+      window.addEventListener('hashchange', () => this.scrollToHashTarget());
     }
 
     // Token Chips Click & Keyboard Activation
@@ -402,6 +451,23 @@ export class SettingsController {
         copyCmdBtn.textContent = 'Copied!';
         setTimeout(() => {
           copyCmdBtn.textContent = 'Copy';
+        }, 1500);
+      });
+    }
+
+    // Copy FFmpeg / ffprobe Install Command Button
+    const copyFfmpegCmdBtn = document.getElementById('btn-copy-ffmpeg-cmd');
+    if (copyFfmpegCmdBtn && !copyFfmpegCmdBtn.hasAttribute('data-bound')) {
+      copyFfmpegCmdBtn.setAttribute('data-bound', 'true');
+      copyFfmpegCmdBtn.addEventListener('click', async () => {
+        const cmdEl = document.getElementById('ffmpeg-install-cmd');
+        const textToCopy = cmdEl?.textContent || '';
+        try {
+          await navigator.clipboard.writeText(textToCopy);
+        } catch {}
+        copyFfmpegCmdBtn.textContent = 'Copied!';
+        setTimeout(() => {
+          copyFfmpegCmdBtn.textContent = 'Copy';
         }, 1500);
       });
     }
@@ -587,13 +653,19 @@ export class SettingsController {
     return fromHost !== 'unknown' ? fromHost : detectClientPlatform();
   }
 
-  /** Keep the install command and platform label in sync with the host. */
+  /** Keep the install commands and platform label in sync with the host. */
   private renderCompanionCommand(extensionId: string): void {
     this.hostPlatform = this.resolveHostPlatform();
     const cmdEl = document.getElementById('companion-install-cmd');
     if (cmdEl) cmdEl.textContent = companionInstallCommand(this.hostPlatform, extensionId);
     const platformEl = document.getElementById('companion-platform-text');
     if (platformEl) platformEl.textContent = companionPlatformLabel(this.hostPlatform);
+
+    const mediaGuide = ffmpegInstallCommand(this.hostPlatform);
+    const ffmpegCmdEl = document.getElementById('ffmpeg-install-cmd');
+    if (ffmpegCmdEl) ffmpegCmdEl.textContent = mediaGuide.command;
+    const ffmpegDescEl = document.getElementById('ffmpeg-recovery-desc');
+    if (ffmpegDescEl) ffmpegDescEl.textContent = mediaGuide.description;
   }
 
   private async loadSettings(): Promise<void> {
@@ -866,33 +938,66 @@ export class SettingsController {
     const ffmpegEl = document.getElementById('diag-ffmpeg');
     const ffprobeEl = document.getElementById('diag-ffprobe');
     const helpBox = document.getElementById('companion-help-box');
+    const ffmpegRecoveryBox = document.getElementById('ffmpeg-recovery-box');
     const ffmpegWarning = document.getElementById('ffmpeg-warning-banner');
+    const ffmpegWarningText = document.getElementById('ffmpeg-warning-text');
+    const ffmpegDiagItem = document.getElementById('diag-item-ffmpeg');
+    const ffprobeDiagItem = document.getElementById('diag-item-ffprobe');
 
     if (!badge || !statusText) return;
 
+    const missingFfmpeg = !this.nativeStatus.ffmpeg;
+    const missingFfprobe = !this.nativeStatus.ffprobe;
+    const missingAnyTool = missingFfmpeg || missingFfprobe;
+
     badge.className = 'status-pill';
     if (this.nativeStatus.connected) {
-      if (!this.nativeStatus.ffmpeg || !this.nativeStatus.ffprobe) {
+      if (missingAnyTool) {
         badge.className = 'status-pill status-warning';
-        statusText.textContent = 'FFmpeg Missing - Remuxing Disabled';
+        if (missingFfmpeg && missingFfprobe) {
+          statusText.textContent = 'FFmpeg & ffprobe Missing — Remuxing Disabled';
+          if (ffmpegWarningText) {
+            ffmpegWarningText.textContent =
+              'FFmpeg and ffprobe were not detected. Stream remuxing (HLS/DASH/Mediasite) requires both FFmpeg and ffprobe.';
+          }
+        } else if (missingFfmpeg) {
+          statusText.textContent = 'FFmpeg Missing — Remuxing Disabled';
+          if (ffmpegWarningText) {
+            ffmpegWarningText.textContent =
+              'FFmpeg was not detected. Stream remuxing (HLS/DASH/Mediasite) requires both FFmpeg and ffprobe.';
+          }
+        } else {
+          statusText.textContent = 'ffprobe Missing — Remuxing Disabled';
+          if (ffmpegWarningText) {
+            ffmpegWarningText.textContent =
+              'ffprobe was not detected. Stream remuxing (HLS/DASH/Mediasite) requires both FFmpeg and ffprobe.';
+          }
+        }
         if (ffmpegWarning) ffmpegWarning.classList.remove('hidden');
+        if (ffmpegRecoveryBox) ffmpegRecoveryBox.classList.remove('hidden');
       } else {
         badge.className = 'status-pill status-connected';
         statusText.textContent = 'Connected';
         if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
+        if (ffmpegRecoveryBox) ffmpegRecoveryBox.classList.add('hidden');
       }
       if (helpBox) helpBox.classList.add('hidden');
     } else if (this.nativeStatus.error) {
       badge.className = 'status-pill status-disconnected';
       statusText.textContent = 'Disconnected';
       if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
+      if (ffmpegRecoveryBox) ffmpegRecoveryBox.classList.add('hidden');
       if (helpBox) helpBox.classList.remove('hidden');
     } else {
       badge.className = 'status-pill status-connecting';
       statusText.textContent = 'Connecting...';
       if (ffmpegWarning) ffmpegWarning.classList.add('hidden');
+      if (ffmpegRecoveryBox) ffmpegRecoveryBox.classList.add('hidden');
       if (helpBox) helpBox.classList.add('hidden');
     }
+
+    ffmpegDiagItem?.classList.toggle('diag-item-warning', Boolean(this.nativeStatus.connected && missingFfmpeg));
+    ffprobeDiagItem?.classList.toggle('diag-item-warning', Boolean(this.nativeStatus.connected && missingFfprobe));
 
     const extId = typeof chrome !== 'undefined' && chrome.runtime?.id ? chrome.runtime.id : '';
     this.renderCompanionCommand(extId);

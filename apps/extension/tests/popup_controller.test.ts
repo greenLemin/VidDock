@@ -374,6 +374,27 @@ describe('Popup Controller & Host Warning Tests', () => {
     expect(htmlContent).toContain('FFmpeg not found');
   });
 
+  it('deep-links host-status-pill and link-setup-ffmpeg to settings#companion while btn-open-settings opens top of settings', () => {
+    const controller = new PopupController();
+    (controller as unknown as { bindStaticEvents: () => void }).bindStaticEvents();
+    const createSpy = vi.spyOn(chrome.tabs, 'create');
+
+    elements.get('host-status-pill')!.dispatchEvent({ type: 'click' });
+    expect(createSpy).toHaveBeenLastCalledWith({
+      url: 'chrome-extension://viddock-extension/settings/index.html#companion',
+    });
+
+    elements.get('link-setup-ffmpeg')!.dispatchEvent({ type: 'click', preventDefault: () => {} });
+    expect(createSpy).toHaveBeenLastCalledWith({
+      url: 'chrome-extension://viddock-extension/settings/index.html#companion',
+    });
+
+    elements.get('btn-open-settings')!.dispatchEvent({ type: 'click' });
+    expect(createSpy).toHaveBeenLastCalledWith({
+      url: 'chrome-extension://viddock-extension/settings/index.html',
+    });
+  });
+
   it('shows a loading state then an accessible error banner with Retry when getState fails', async () => {
     const htmlPath = path.resolve(__dirname, '../src/popup/index.html');
     const htmlContent = fs.readFileSync(htmlPath, 'utf8');

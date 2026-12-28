@@ -423,17 +423,63 @@ input:checked + .slider:before {
   font-size: var(--text-xs);
 }
 
+.companion-help-box h3,
 .companion-help-box h4 {
   margin: 0 0 6px 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
 }
 
 .companion-help-box pre {
   margin: 8px 0 0 0;
   padding: 8px;
   background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
   font-family: var(--font-mono);
   overflow-x: auto;
+}
+
+.settings-section.section-focused,
+#companion:target {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px var(--accent-subtle);
+}
+
+.diag-item-warning {
+  background: var(--status-orange-bg);
+  border: 1px solid rgba(154, 52, 18, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.diag-item-warning .diag-label,
+.diag-item-warning .diag-val {
+  color: var(--status-orange);
+}
+
+.companion-releases-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 10px;
+}
+
+.companion-releases-row .companion-hint {
+  margin: 0;
+}
+
+.companion-releases-link {
+  color: var(--text-accent);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+}
+
+.companion-releases-link:hover {
+  text-decoration: underline;
 }
 
 .diag-item-id,

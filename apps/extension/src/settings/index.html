@@ -410,9 +410,8 @@
 
             <div id="ffmpeg-warning-banner" class="banner banner-warning hidden" role="alert">
               <span class="banner-icon">⚠️</span>
-              <span class="banner-text"
-                >FFmpeg was not detected. Stream remuxing (HLS/DASH/Mediasite) is disabled until FFmpeg is
-                installed.</span
+              <span id="ffmpeg-warning-text" class="banner-text"
+                >FFmpeg was not detected. Stream remuxing (HLS/DASH/Mediasite) requires both FFmpeg and ffprobe.</span
               >
             </div>
 
@@ -432,11 +431,11 @@
                 <span class="diag-label">Default Directory:</span>
                 <span id="diag-output-dir" class="diag-val">~/Downloads</span>
               </div>
-              <div class="diag-item">
+              <div id="diag-item-ffmpeg" class="diag-item">
                 <span class="diag-label">FFmpeg Status:</span>
                 <span id="diag-ffmpeg" class="diag-val">--</span>
               </div>
-              <div class="diag-item">
+              <div id="diag-item-ffprobe" class="diag-item">
                 <span class="diag-label">ffprobe Status:</span>
                 <span id="diag-ffprobe" class="diag-val">--</span>
               </div>
@@ -449,19 +448,51 @@
               </div>
             </div>
 
+            <div id="ffmpeg-recovery-box" class="companion-help-box ffmpeg-recovery-box hidden">
+              <h3>Install Missing Media Tools</h3>
+              <p id="ffmpeg-recovery-desc" class="companion-instructions">
+                Install FFmpeg (includes ffprobe) on macOS using Homebrew, then click Test Connection.
+              </p>
+              <div class="extension-id-row">
+                <pre style="margin: 0; flex: 1"><code id="ffmpeg-install-cmd">brew install ffmpeg</code></pre>
+                <button id="btn-copy-ffmpeg-cmd" class="btn-secondary btn-sm" type="button">Copy</button>
+              </div>
+              <div class="companion-releases-row">
+                <a
+                  href="https://github.com/greenLemin/VidDock/releases"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="companion-releases-link"
+                >
+                  Need the companion bundle? Download from GitHub Releases ↗
+                </a>
+                <span class="companion-hint">Extension ID is already included in the installer command.</span>
+              </div>
+            </div>
+
             <div id="companion-help-box" class="companion-help-box hidden">
               <h3>Native Companion Setup</h3>
               <p>
                 The VidDock native companion is required for downloading HLS/DASH streams, decrypting segments, and
                 dual-track lecture remuxing.
               </p>
-              <p class="companion-instructions">Run the native companion installer script from your terminal:</p>
+              <p class="companion-instructions">
+                Download the companion bundle from
+                <a
+                  href="https://github.com/greenLemin/VidDock/releases"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="companion-releases-link"
+                  >GitHub Releases</a
+                >, then run the installer script from your terminal:
+              </p>
               <div class="extension-id-row">
                 <pre style="margin: 0; flex: 1"><code id="companion-install-cmd">./scripts/install-macos.sh</code></pre>
                 <button id="btn-copy-install-cmd" class="btn-secondary btn-sm" type="button">Copy</button>
               </div>
               <p class="companion-hint">
-                Pass your Extension ID (<span id="companion-help-ext-id">--</span>) when prompted.
+                Your Extension ID (<span id="companion-help-ext-id">--</span>) is already included in the installer
+                command.
               </p>
             </div>
           </div>

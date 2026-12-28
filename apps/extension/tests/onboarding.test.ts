@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { lifecycle } from '../src/background/lifecycle.ts';
 import { PopupController } from '../src/popup/index.ts';
 import { setupChromeMock } from './mocks/chrome.ts';
@@ -119,13 +119,29 @@ describe('First-Run Onboarding Modal Workflow', () => {
     (globalThis as unknown as { document: unknown }).document = mockDocument;
   });
 
-  it('initializes hasSeenOnboarding: false on first install', async () => {
+  it('initializes hasSeenOnboarding: false and opens settings#companion on first install', async () => {
+    const createSpy = vi.spyOn(chrome.tabs, 'create');
     await lifecycle.onInstalled({
       reason: 'install',
     } as chrome.runtime.InstalledDetails);
 
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(false);
+    expect(createSpy).toHaveBeenCalledWith({
+      url: 'chrome-extension://viddock-extension/settings/index.html#companion',
+    });
+  });
+
+  it('falls back to chrome.runtime.openOptionsPage when chrome.tabs.create fails on install', async () => {
+    const openOptionsPage = vi.fn(async () => {});
+    (chrome.runtime as unknown as { openOptionsPage?: () => Promise<void> }).openOptionsPage = openOptionsPage;
+    vi.spyOn(chrome.tabs, 'create').mockRejectedValueOnce(new Error('Tabs unavailable'));
+
+    await lifecycle.onInstalled({
+      reason: 'install',
+    } as chrome.runtime.InstalledDetails);
+
+    expect(openOptionsPage).toHaveBeenCalledTimes(1);
   });
 
   it('renders onboarding modal on first install and dismisses on Get Started', async () => {
