@@ -275,6 +275,11 @@ body {
   color: var(--status-orange);
 }
 
+.status-badge-interrupted {
+  background: var(--status-orange-bg);
+  color: var(--status-orange);
+}
+
 .task-progress-section {
   display: flex;
   flex-direction: column;
@@ -305,12 +310,22 @@ body {
   position: relative;
 }
 
-.progress-track.indeterminate .progress-fill {
+.progress-track.indeterminate .progress-fill:not(.paused):not(.queued):not(.cancelled) {
   width: 100%;
   background-image: none;
   background-color: var(--accent);
   opacity: 0.55;
   animation: dashboard-indeterminate 1.4s ease-in-out infinite;
+}
+
+.progress-track.indeterminate .progress-fill.paused,
+.progress-track.indeterminate .progress-fill.queued,
+.progress-track.indeterminate .progress-fill.cancelled {
+  width: 100%;
+  background-image: none;
+  opacity: 0.5;
+  animation: none;
+  transform: none;
 }
 
 @keyframes dashboard-indeterminate {
@@ -404,8 +419,52 @@ body {
   flex-wrap: wrap;
 }
 
+.task-interrupted-notice {
+  background: var(--status-orange-bg);
+  color: var(--text-primary);
+  border: 1px solid rgba(255, 149, 0, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
 .task-error-text {
   flex: 1 1 auto;
+}
+
+.task-warning-banner {
+  background: var(--status-orange-bg);
+  color: var(--status-orange);
+  border: 1px solid color-mix(in srgb, var(--status-orange) 25%, transparent);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.task-warning-label {
+  font-weight: var(--weight-semibold);
+  flex-shrink: 0;
+}
+
+.task-warning-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-warning-list {
+  margin: 0;
+  padding-left: 18px;
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .btn-error-action {
