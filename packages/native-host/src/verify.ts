@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { runFfmpeg, probe } from './ffmpeg.ts';
+import { isRealVideoStream, runFfmpeg, probe } from './ffmpeg.ts';
 import type { ProbeResult } from './ffmpeg.ts';
 import { UserFacingError } from './plans.ts';
 
@@ -25,7 +25,7 @@ export function durationTolerance(expected: number): number {
 export function analyzeProbe(p: ProbeResult, expect: VerifyExpectations): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const videos = p.streams.filter((s) => s.codec_type === 'video');
+  const videos = p.streams.filter(isRealVideoStream);
   const audios = p.streams.filter((s) => s.codec_type === 'audio');
   if (expect.video && videos.length === 0) errors.push('Output has no video stream');
   if (expect.audio && audios.length === 0) errors.push('Output has no audio stream');
