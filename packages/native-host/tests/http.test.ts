@@ -598,12 +598,12 @@ describe('packages/native-host: http.ts', () => {
 
     // Cache hit matches the same URL via urlHash without making another HTTP request.
     const before = seen.length;
-    expect(verifiedDownloadedSize(dest, signedUrl)).toBe(DOWNLOAD_DATA.length);
+    expect(await verifiedDownloadedSize(dest, signedUrl)).toBe(DOWNLOAD_DATA.length);
     await expect(client.downloadToFile({ url: signedUrl }, dest, signal)).resolves.toBe(DOWNLOAD_DATA.length);
     expect(seen.length).toBe(before);
 
     // A different URL must not match the cached file.
-    expect(verifiedDownloadedSize(dest, `${serverUrl}/download-file?access_token=OTHER`)).toBeUndefined();
+    expect(await verifiedDownloadedSize(dest, `${serverUrl}/download-file?access_token=OTHER`)).toBeUndefined();
     expect(fs.existsSync(dest)).toBe(false);
     expect(fs.existsSync(`${dest}.meta`)).toBe(false);
   });
@@ -617,7 +617,7 @@ describe('packages/native-host: http.ts', () => {
     const legacyDest = path.join(tmpDir, 'legacy-dest.bin');
     fs.writeFileSync(legacyDest, DOWNLOAD_DATA);
     fs.writeFileSync(`${legacyDest}.meta`, JSON.stringify({ size: DOWNLOAD_DATA.length, url }));
-    expect(verifiedDownloadedSize(legacyDest, url)).toBeUndefined();
+    expect(await verifiedDownloadedSize(legacyDest, url)).toBeUndefined();
     expect(fs.existsSync(legacyDest)).toBe(false);
     expect(fs.existsSync(`${legacyDest}.meta`)).toBe(false);
 

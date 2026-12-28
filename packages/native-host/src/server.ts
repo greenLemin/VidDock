@@ -76,6 +76,8 @@ export class HostServer {
   readonly manager: TaskManager;
   private readonly workRoot: string;
   private inFlight = new Set<Promise<void>>();
+  private startupPrunePromise?: Promise<void>;
+  private activePrunePromise?: Promise<void>;
   private closed = false;
   private closePromise?: Promise<void>;
   private fatalProtocolError?: Error;
@@ -111,25 +113,34 @@ export class HostServer {
       shutdownGraceMs: opts.shutdownGraceMs,
       shutdownAbortWaitMs: opts.shutdownAbortWaitMs,
     });
-    this.pruneStaleWorkDirs();
     this.pruneTimer = setInterval(() => {
-      if (this.closed) return;
-      this.pruneStaleWorkDirs();
+      if (this.closed || this.activePrunePromise) return;
+      const sweep = this.runPruneSweep('periodic prune error').finally(() => {
+        if (this.activePrunePromise === sweep) this.activePrunePromise = undefined;
+      });
+      this.activePrunePromise = sweep;
     }, pruneIntervalMs);
     this.pruneTimer.unref?.();
   }
 
-  private pruneStaleWorkDirs(): number {
+  private runPruneSweep(errorPrefix: string): Promise<void> {
     const keep = new Set<string>();
     for (const task of this.manager.list()) {
       if (!isTerminal(task.state)) {
         keep.add(task.id);
       }
     }
-    return pruneWorkDirs(this.workRoot, keep, this.workDirMaxAgeMs);
+    return pruneWorkDirs(this.workRoot, keep, this.workDirMaxAgeMs)
+      .then(() => undefined)
+      .catch((err) => {
+        this.log(`${errorPrefix}: ${(err as Error).message}`);
+      });
   }
 
   start(): Promise<void> {
+    if (!this.startupPrunePromise) {
+      this.startupPrunePromise = this.runPruneSweep('startup prune error');
+    }
     return new Promise((resolve) => {
       let settled = false;
       const finishStart = () => {
@@ -219,7 +230,14 @@ export class HostServer {
       }, this.shutdownFallbackMs);
     });
     try {
-      await Promise.race([this.manager.shutdown(), timeout]);
+      const pendingPrunes = [this.startupPrunePromise, this.activePrunePromise].filter(
+        (p): p is Promise<void> => p !== undefined,
+      );
+      const shutdownWork =
+        pendingPrunes.length > 0
+          ? Promise.allSettled([this.manager.shutdown(), ...pendingPrunes]).then(() => undefined)
+          : this.manager.shutdown();
+      await Promise.race([shutdownWork, timeout]);
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -352,10 +370,10 @@ export class HostServer {
           this.reply(id, { ...(await this.hello()), tasks: this.manager.list().length, node: process.version });
           break;
         case 'cache.info':
-          this.reply(id, this.manager.getCacheInfo());
+          this.reply(id, await this.manager.getCacheInfo());
           break;
         case 'cache.clear':
-          this.reply(id, this.manager.clearCache());
+          this.reply(id, await this.manager.clearCache());
           break;
         default:
           throw new Error(`Unknown message type: ${String(m.type)}`);

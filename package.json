@@ -52,7 +52,6 @@
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "vite": "^6.4.6",
     "esbuild": "^0.25.0"
   }
 }

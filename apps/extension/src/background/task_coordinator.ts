@@ -453,6 +453,7 @@ export class TaskCoordinator {
         tasks: this.getTasks(),
         settings: { ...this.settings },
         storage: this.getStorageStatus(),
+        native: this.client.getStatus(),
       });
     } catch {
       this.uiPorts.delete(port);
@@ -2101,13 +2102,26 @@ export class TaskCoordinator {
         this.persistTasks().catch(() => {});
         this.syncActiveBadges();
       }
+      this.broadcastNativeStatus(status);
       this.emitWorkStateChange();
       return;
     }
 
     this.nativeConnected = true;
+    this.broadcastNativeStatus(status);
     this.emitWorkStateChange();
     void this.onNativeConnected().catch(() => {});
+  }
+
+  private broadcastNativeStatus(status: NativeStatus): void {
+    for (const port of this.uiPorts) {
+      try {
+        port.postMessage({ type: 'native.status', native: status });
+      } catch {
+        this.uiPorts.delete(port);
+        this.updateChromePolling();
+      }
+    }
   }
 
   private async onNativeConnected(): Promise<void> {
