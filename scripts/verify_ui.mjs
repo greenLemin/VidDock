@@ -720,11 +720,20 @@ async function verifyPopupDefaults(page) {
 }
 
 async function verifyFailedProgress(page) {
+  const dock = page.locator('#tasks-summary-dock');
+  const indicator = page.locator('#tasks-summary-dock .pulse-indicator');
+  const speedEl = page.locator('#dock-task-speed');
   const track = page.locator('#tasks-summary-dock .progress-track');
   const valueNow = await track.getAttribute('aria-valuenow');
   const valueText = await track.getAttribute('aria-valuetext');
   const width = await page.locator('#dock-progress-fill').evaluate((el) => el.style.width);
-  const speed = (await page.locator('#dock-task-speed').textContent())?.trim();
+  const speed = (await speedEl.textContent())?.trim();
+  const indicatorState = await indicator.evaluate((el) => ({
+    failed: el.classList.contains('failed'),
+    animationName: getComputedStyle(el).animationName,
+  }));
+  const speedFailed = await speedEl.evaluate((el) => el.classList.contains('failed'));
+  const hasLiveAction = await dock.evaluate((el) => el.classList.contains('has-live-action'));
 
   record(
     'popup: failed task progress reports the real 37% stopping point',
@@ -740,6 +749,11 @@ async function verifyFailedProgress(page) {
     'popup: failed progress exposes a truthful aria-valuetext label',
     valueText === 'Failed at 37%',
     `aria-valuetext="${valueText}"`,
+  );
+  record(
+    'popup: failed dock uses non-pulsing red indicator and failed status text',
+    indicatorState.failed && indicatorState.animationName === 'none' && speedFailed && !hasLiveAction,
+    `indicator=${JSON.stringify(indicatorState)} speedFailed=${speedFailed} hasLiveAction=${hasLiveAction}`,
   );
 }
 

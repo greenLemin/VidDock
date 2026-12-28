@@ -1835,6 +1835,8 @@ export class PopupController {
     this.lastDockSignature = signature;
 
     const detailEl = document.getElementById('dock-task-detail');
+    const indicatorEl = (document.getElementById('dock-status-indicator') ||
+      dock.querySelector('.pulse-indicator')) as HTMLElement | null;
     const progressTrack = dock.querySelector('.progress-track') as HTMLElement | null;
     const activeTasks = this.state.tasks.filter((t) => isActive(t.state));
     const queuedTasks = this.state.tasks.filter((t) => t.state === 'queued');
@@ -1842,6 +1844,7 @@ export class PopupController {
 
     if (activeTasks.length === 0 && queuedTasks.length === 0 && failedTasks.length === 0) {
       dock.classList.add('hidden');
+      dock.classList.remove('has-live-action');
       const stopBtn = dock.querySelector('.dock-stop-btn') as HTMLButtonElement | null;
       if (stopBtn) {
         if (this.isActiveElement(stopBtn)) {
@@ -1856,6 +1859,10 @@ export class PopupController {
     dock.title = '';
     detailEl?.classList.add('hidden');
     if (detailEl) detailEl.textContent = '';
+    indicatorEl?.classList.remove('failed');
+    indicatorEl?.classList.remove('queued');
+    speedEl.classList.remove('failed');
+    speedEl.classList.remove('queued');
 
     if (progressTrack) {
       progressTrack.setAttribute('role', 'progressbar');
@@ -1866,6 +1873,11 @@ export class PopupController {
     }
 
     const activeLiveTask = activeTasks.find((t) => t.isLive);
+    if (activeLiveTask) {
+      dock.classList.add('has-live-action');
+    } else {
+      dock.classList.remove('has-live-action');
+    }
     let dockStopBtn = dock.querySelector('.dock-stop-btn') as HTMLButtonElement | null;
     if (activeLiveTask) {
       if (!dockStopBtn) {
@@ -1909,7 +1921,6 @@ export class PopupController {
       taskCountEl.textContent = label;
 
       const totalSpeed = activeTasks.reduce((sum, t) => sum + (t.progress?.bytesPerSec || 0), 0);
-      speedEl.textContent = formatSpeed(totalSpeed);
 
       // Per-task truth is available on hover/tooltip rather than as a third row.
       dock.title = activeTasks
@@ -1925,6 +1936,7 @@ export class PopupController {
       if (indeterminateTasks.length > 0) {
         // Never average a numeric percent when a live/unknown-total capture is
         // active: 0% + 42% would render a false "21% complete".
+        speedEl.textContent = formatSpeed(totalSpeed);
         const capturedBytes = indeterminateTasks.reduce((sum, task) => sum + (task.progress?.bytesDownloaded || 0), 0);
         const detail =
           indeterminateTasks.length === 1
@@ -1948,6 +1960,7 @@ export class PopupController {
         const avgPercent =
           activeTasks.reduce((sum, t) => sum + clampPercent(t.progress?.percent), 0) / activeTasks.length;
         const rounded = Math.round(avgPercent);
+        speedEl.textContent = `${rounded}% • ${formatSpeed(totalSpeed)}`;
         progressFill.className = 'progress-fill';
         progressFill.style.width = `${avgPercent}%`;
         progressTrack?.setAttribute('aria-valuenow', String(rounded));
@@ -1959,6 +1972,8 @@ export class PopupController {
       const failedPercent =
         failedTasks.reduce((sum, t) => sum + clampPercent(t.progress?.percent), 0) / failedTasks.length;
       const rounded = Math.round(failedPercent);
+      indicatorEl?.classList.add('failed');
+      speedEl.classList.add('failed');
       taskCountEl.textContent = `${failedTasks.length} Failed Download${failedTasks.length > 1 ? 's' : ''}`;
       speedEl.textContent = `Action Required • ${rounded}%`;
       progressFill.className = 'progress-fill failed';
@@ -1966,7 +1981,9 @@ export class PopupController {
       progressTrack?.setAttribute('aria-valuenow', String(rounded));
       progressTrack?.setAttribute('aria-valuetext', `Failed at ${rounded}%`);
     } else {
-      taskCountEl.textContent = `${queuedTasks.length} Queued Task${queuedTasks.length > 1 ? 's' : ''}`;
+      indicatorEl?.classList.add('queued');
+      speedEl.classList.add('queued');
+      taskCountEl.textContent = `${queuedTasks.length} Queued Download${queuedTasks.length > 1 ? 's' : ''}`;
       speedEl.textContent = 'Queued';
       progressFill.className = 'progress-fill';
       progressFill.style.width = '0%';

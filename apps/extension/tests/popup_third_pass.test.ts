@@ -382,10 +382,13 @@ function buildPage(): Page {
 
   const dockHeader = createElementWithClass(doc, 'dock-header');
   const dockTitle = createElementWithClass(doc, 'dock-title');
+  const dockIndicator = doc.register(new MockElement(doc, 'dock-status-indicator', 'span'));
+  dockIndicator.className = 'pulse-indicator';
   const dockCount = doc.register(new MockElement(doc, 'dock-task-count', 'span'));
   const dockDetail = doc.register(new MockElement(doc, 'dock-task-detail', 'span'));
   dockDetail.className = 'dock-detail hidden';
   const dockSpeed = doc.register(new MockElement(doc, 'dock-task-speed', 'span'));
+  dockTitle.appendChild(dockIndicator);
   dockTitle.appendChild(dockCount);
   dockTitle.appendChild(dockDetail);
   dockTitle.appendChild(dockSpeed);
@@ -720,7 +723,9 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       api.state = popupState({ tasks: [live, vod] });
       api.renderTasksDock(true);
 
+      expect(page.dock.classList.contains('has-live-action')).toBe(true);
       expect(page.doc.getElementById('dock-task-count')!.textContent).toContain('2 Active Downloads');
+      expect(page.doc.getElementById('dock-task-speed')!.textContent).not.toContain('%');
       expect(page.progressTrack.getAttribute('aria-valuenow')).toBeNull();
       expect(page.progressTrack.getAttribute('aria-valuetext')).toContain('MB');
       expect(page.progressTrack.classList.contains('indeterminate')).toBe(true);
@@ -730,7 +735,7 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       expect(page.dock.title).toContain('Live Campus Broadcast');
     });
 
-    it('keeps determinate VOD progress semantics (aria-valuenow present)', () => {
+    it('keeps determinate VOD progress semantics (aria-valuenow present) and shows rounded percentage with speed', () => {
       const controller = new PopupController();
       const api = internals(controller);
       api.state = popupState({
@@ -738,6 +743,7 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
           downloadTask({
             id: 'task-vod',
             state: 'downloading',
+            title: 'Lecture 3',
             progress: {
               bytesDownloaded: 420,
               totalBytes: 1000,
@@ -752,10 +758,69 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       });
       api.renderTasksDock(true);
 
+      const indicator = page.doc.getElementById('dock-status-indicator')!;
+      const speed = page.doc.getElementById('dock-task-speed')!;
+      expect(page.dock.classList.contains('has-live-action')).toBe(false);
+      expect(indicator.classList.contains('failed')).toBe(false);
+      expect(indicator.classList.contains('queued')).toBe(false);
+      expect(speed.classList.contains('failed')).toBe(false);
+      expect(speed.classList.contains('queued')).toBe(false);
+      expect(speed.textContent).toMatch(/^42% • /);
+      expect(page.dock.title).toContain('Lecture 3: 42%');
       expect(page.progressTrack.getAttribute('aria-valuenow')).toBe('42');
       expect(page.progressTrack.getAttribute('aria-valuetext')).toBe('42% complete');
       expect(page.progressTrack.classList.contains('indeterminate')).toBe(false);
       expect(page.doc.getElementById('dock-task-detail')!.classList.contains('hidden')).toBe(true);
+    });
+
+    it('keeps active indicator state on mixed active + failed downloads and clears stale failure classes', () => {
+      const controller = new PopupController();
+      const api = internals(controller);
+      const failed = downloadTask({
+        id: 'task-failed',
+        state: 'failed',
+        title: 'Broken Stream',
+        progress: {
+          bytesDownloaded: 370,
+          totalBytes: 1000,
+          bytesPerSec: 0,
+          segmentsDone: 3,
+          segmentsTotal: 10,
+          percent: 37,
+          elapsedMs: 1000,
+        },
+      });
+      api.state = popupState({ tasks: [failed] });
+      api.renderTasksDock(true);
+
+      const indicator = page.doc.getElementById('dock-status-indicator')!;
+      const speed = page.doc.getElementById('dock-task-speed')!;
+      expect(indicator.classList.contains('failed')).toBe(true);
+      expect(speed.classList.contains('failed')).toBe(true);
+
+      const active = downloadTask({
+        id: 'task-active',
+        state: 'downloading',
+        title: 'Lecture 4',
+        progress: {
+          bytesDownloaded: 684,
+          totalBytes: 1000,
+          bytesPerSec: 2 * 1024 * 1024,
+          segmentsDone: 7,
+          segmentsTotal: 10,
+          percent: 68.4,
+          elapsedMs: 1000,
+        },
+      });
+      api.state = popupState({ tasks: [active, failed] });
+      api.renderTasksDock(true);
+
+      expect(page.doc.getElementById('dock-task-count')!.textContent).toBe('1 Active Download • 1 Failed');
+      expect(indicator.classList.contains('failed')).toBe(false);
+      expect(indicator.classList.contains('queued')).toBe(false);
+      expect(speed.classList.contains('failed')).toBe(false);
+      expect(speed.textContent).toMatch(/^68% • /);
+      expect(page.dock.classList.contains('has-live-action')).toBe(false);
     });
 
     it('classifies live and unknown-total tasks as indeterminate', () => {
@@ -795,15 +860,28 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
       ).toBe(false);
     });
 
-    it('uses a two-row dock structure with tabular status + reserved height', () => {
+    it('uses a compact single-row default dock and reserves two-row height only for .has-live-action', () => {
       const html = readSource('../src/popup/index.html');
       expect(html).toContain('id="dock-task-detail"');
+      expect(html).toContain('id="dock-status-indicator"');
       const css = readSource('../src/popup/style.css');
-      expect(css).toMatch(/\.dock-header\s*\{[^}]*flex-wrap:\s*wrap;/);
-      expect(css).toMatch(/\.dock-title\s*\{[^}]*flex:\s*1 0 100%;/);
+      expect(css).not.toMatch(/\.tasks-summary-dock\s*\{[^}]*min-height:\s*84px;/);
+      expect(css).toMatch(/\.tasks-summary-dock\.has-live-action\s*\{[^}]*min-height:\s*84px;/);
+      expect(css).toMatch(/\.dock-header\s*\{[^}]*flex-wrap:\s*nowrap;/);
+      expect(css).toMatch(/\.tasks-summary-dock\.has-live-action\s+\.dock-header\s*\{[^}]*flex-wrap:\s*wrap;/);
+      expect(css).toMatch(/\.dock-title\s*\{[^}]*flex:\s*1 1 auto;/);
       expect(css).toMatch(/\.dock-title\s*\{[^}]*white-space:\s*nowrap;/);
       expect(css).toMatch(/\.dock-title\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
-      expect(css).toMatch(/\.tasks-summary-dock\s*\{[^}]*min-height:\s*84px;/);
+      expect(css).toMatch(/\.tasks-summary-dock\.has-live-action\s+\.dock-title\s*\{[^}]*flex:\s*1 0 100%;/);
+      expect(css).toMatch(/\.dock-speed\s*\{[^}]*color:\s*var\(--text-secondary\);/);
+      expect(css).toMatch(/\.dock-speed\.failed\s*\{[^}]*color:\s*var\(--status-red\);/);
+      expect(css).toMatch(/\.dock-speed\.queued\s*\{[^}]*color:\s*var\(--text-secondary\);/);
+
+      const componentsCss = readSource('../src/styles/components.css');
+      expect(componentsCss).toMatch(/\.pulse-indicator\.failed\s*\{[^}]*background:\s*var\(--status-red\);/);
+      expect(componentsCss).toMatch(/\.pulse-indicator\.failed\s*\{[^}]*animation:\s*none;/);
+      expect(componentsCss).toMatch(/\.pulse-indicator\.queued\s*\{[^}]*background:\s*var\(--status-orange\);/);
+      expect(componentsCss).toMatch(/\.pulse-indicator\.queued\s*\{[^}]*animation:\s*none;/);
     });
   });
 
