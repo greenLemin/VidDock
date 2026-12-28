@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   isActive,
+  isTerminal,
   PROTOCOL_VERSION,
   redactHomePaths,
   sanitizeDiagnosticText,
@@ -182,6 +183,7 @@ export class HostServer {
   readonly manager: TaskManager;
   private readonly workRoot: string;
   private inFlight = new Set<Promise<void>>();
+  private startupPrunePromise?: Promise<void>;
   private closed = false;
   private closePromise?: Promise<void>;
   private fatalProtocolError?: Error;
@@ -225,10 +227,22 @@ export class HostServer {
       shutdownGraceMs: opts.shutdownGraceMs,
       shutdownAbortWaitMs: opts.shutdownAbortWaitMs,
     });
-    pruneWorkDirs(this.workRoot, new Set());
   }
 
   start(): Promise<void> {
+    if (!this.startupPrunePromise) {
+      const keep = new Set(
+        this.manager
+          .list()
+          .filter((task) => !isTerminal(task.state))
+          .map((task) => task.id),
+      );
+      this.startupPrunePromise = pruneWorkDirs(this.workRoot, keep)
+        .then(() => undefined)
+        .catch((err) => {
+          this.log(`startup prune error: ${(err as Error).message}`);
+        });
+    }
     return new Promise((resolve) => {
       let settled = false;
       const finishStart = () => {
@@ -314,7 +328,10 @@ export class HostServer {
       }, this.shutdownFallbackMs);
     });
     try {
-      await Promise.race([this.manager.shutdown(), timeout]);
+      const shutdownWork = this.startupPrunePromise
+        ? Promise.allSettled([this.manager.shutdown(), this.startupPrunePromise]).then(() => undefined)
+        : this.manager.shutdown();
+      await Promise.race([shutdownWork, timeout]);
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -463,10 +480,10 @@ export class HostServer {
           this.reply(id, await this.buildDiagnostics());
           break;
         case 'cache.info':
-          this.reply(id, this.manager.getCacheInfo());
+          this.reply(id, await this.manager.getCacheInfo());
           break;
         case 'cache.clear':
-          this.reply(id, this.manager.clearCache());
+          this.reply(id, await this.manager.clearCache());
           break;
         default:
           throw new Error(`Unknown message type: ${String(m.type)}`);
@@ -544,7 +561,7 @@ export class HostServer {
       ...(hello.ffprobe ? { ffprobe: redactHomePaths(hello.ffprobe, this.homeDir) } : {}),
       tasks: tasks.length,
       taskCounts,
-      cache: this.manager.getCacheInfo(),
+      cache: await this.manager.getCacheInfo(),
       logs,
       logBuffer: stats,
     };
