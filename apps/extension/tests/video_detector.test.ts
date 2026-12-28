@@ -427,7 +427,7 @@ describe('apps/extension: video_detector.ts', () => {
         observe: vi.fn(),
         disconnect: vi.fn(),
       };
-      (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(function () {
+      (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
         return mockObserver;
       });
 
@@ -483,7 +483,7 @@ describe('apps/extension: video_detector.ts', () => {
           observe: vi.fn(),
           disconnect: vi.fn(),
         };
-        (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(function () {
+        (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
           return mockObserver;
         });
 
@@ -606,7 +606,7 @@ describe('apps/extension: video_detector.ts', () => {
         observe: vi.fn(),
         disconnect: vi.fn(),
       };
-      (globalThis as Record<string, unknown>).MutationObserver = vi.fn().mockImplementation(function () {
+      (globalThis as Record<string, unknown>).MutationObserver = vi.fn(function () {
         return mockObserver;
       });
 

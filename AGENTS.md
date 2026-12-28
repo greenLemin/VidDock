@@ -7,15 +7,20 @@ Guidance for contributors and coding agents working in the **VidDock** repositor
 Install the following tools before running the full local verification suite:
 
 - **Node.js `>=22.18.0`** (enforced by `engines.node` in `package.json`; CI uses Node 22) and **npm** (`>=10`).
-- **FFmpeg & `ffprobe`**: Required for remuxing/probing media streams in integration tests, E2E tests, and native-host execution.
+- **FFmpeg & `ffprobe`**: Both `ffmpeg` and `ffprobe` must be installed and available on `PATH` (or in standard OS package-manager locations such as Homebrew on macOS or Chocolatey `C:\ProgramData\chocolatey\bin` on Windows). Required for remuxing/probing media streams in unit tests, integration tests, E2E tests, and native-host execution.
   - macOS: `brew install ffmpeg`
   - Ubuntu/Debian: `sudo apt-get update && sudo apt-get install -y ffmpeg`
+  - Verify with:
+    ```bash
+    ffmpeg -version
+    ffprobe -version
+    ```
 - **Playwright Chromium**: Required for browser-based extension, UI, and empirical checks (`test:extension`, `test:ui`, `test:empirical`).
   - Install with: `npx playwright install --with-deps chromium`
 
 ## Setup & Automatic Git Hooks
 
-Run `npm install` after cloning. The `prepare` script automatically configures **Husky** git hooks on macOS, Linux, and Windows (and skips cleanly when `CI` is set or `.git` is absent so `npm ci` succeeds in CI containers).
+Run `npm install` after cloning (or `npm ci` in CI / clean environments). The `prepare` script automatically configures **Husky** git hooks on macOS, Linux, and Windows (and skips cleanly when `CI` is set or `.git` is absent so `npm ci` succeeds in CI containers).
 
 - **Pre-commit (`.husky/pre-commit`)**: Runs `npx lint-staged` on staged files only:
   - `eslint` on staged `.ts`, `.js`, and `.mjs` files.
@@ -51,16 +56,23 @@ These commands match `.github/workflows/ci.yml` and `package.json`:
 
 ### Testing
 
-| Command                    | Description                                                                                       | Prerequisites                         |
-| -------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `npm test`                 | Run both `unit` and `integration` Vitest projects (`pretest` runs `npm run build`).               | Node `>=22.18.0`, FFmpeg              |
-| `npm run test:unit`        | Run fast unit tests only (`vitest run --project unit`).                                           | Node `>=22.18.0`, FFmpeg              |
-| `npm run test:integration` | Run integration tests (`vitest run --project integration`).                                       | Node `>=22.18.0`, FFmpeg              |
-| `npm run test:coverage`    | Run unit tests with V8 coverage reporting.                                                        | Node `>=22.18.0`, FFmpeg              |
-| `npm run test:e2e`         | Run the synthetic HLS/DASH and native-host E2E harness (`node tests/e2e/run.mjs`).                | Node `>=22.18.0`, FFmpeg              |
-| `npm run test:extension`   | Run real unpacked-extension Chromium checks (`scripts/verify_extension_e2e.mjs`).                 | Node `>=22.18.0`, Playwright Chromium |
-| `npm run test:ui`          | Run rendered light/dark UI audit (`scripts/verify_ui.mjs`).                                       | Node `>=22.18.0`, Playwright Chromium |
-| `npm run test:empirical`   | Run empirical Chromium accessibility and stress checks (`scripts/test_m2_empirical_browser.mjs`). | Node `>=22.18.0`, Playwright Chromium |
+| Command                    | Description                                                                                       | Prerequisites                             |
+| -------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `npm test`                 | Run both `unit` and `integration` Vitest projects (`pretest` runs `npm run build`).               | Node `>=22.18.0`, FFmpeg                  |
+| `npm run test:unit`        | Run fast unit tests only (`vitest run --project unit`).                                           | Node `>=22.18.0`, `npm run build`, FFmpeg |
+| `npm run test:integration` | Run integration tests (`vitest run --project integration`).                                       | Node `>=22.18.0`, FFmpeg                  |
+| `npm run test:coverage`    | Run unit tests with V8 coverage reporting.                                                        | Node `>=22.18.0`, `npm run build`, FFmpeg |
+| `npm run test:e2e`         | Run the synthetic HLS/DASH and native-host E2E harness (`node tests/e2e/run.mjs`).                | Node `>=22.18.0`, FFmpeg                  |
+| `npm run test:extension`   | Run real unpacked-extension Chromium checks (`scripts/verify_extension_e2e.mjs`).                 | Node `>=22.18.0`, Playwright Chromium     |
+| `npm run test:ui`          | Run rendered light/dark UI audit (`scripts/verify_ui.mjs`).                                       | Node `>=22.18.0`, Playwright Chromium     |
+| `npm run test:empirical`   | Run empirical Chromium accessibility and stress checks (`scripts/test_m2_empirical_browser.mjs`). | Node `>=22.18.0`, Playwright Chromium     |
+
+### Important Prerequisite for `npm run test:unit`
+
+Both `npm run build` and the FFmpeg binaries (`ffmpeg` and `ffprobe`) are required **before** running `npm run test:unit`:
+
+- Unlike `npm test`, which triggers the `pretest` script (`npm run build`) in `package.json`, `npm run test:unit` bypasses `pretest`. Without a prior `npm run build`, `apps/extension/tests/challenger_m2.test.ts` fails because `apps/extension/dist` does not contain the built extension HTML files.
+- Without `ffmpeg` and `ffprobe`, `packages/native-host/tests/job.test.ts` fails with `NO_FFMPEG` errors and skips FFmpeg-dependent tests.
 
 ### Full Local Quality Gate
 
