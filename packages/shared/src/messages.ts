@@ -70,6 +70,11 @@ export interface PopupState {
   storage?: StorageStatus;
 }
 
+export interface RefreshResult {
+  injected: boolean;
+  error?: string;
+}
+
 export type BgResponse<T = unknown> = { ok: true; data: T } | { ok: false; error: string };
 
 export interface DomMediaItem {

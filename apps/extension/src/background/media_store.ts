@@ -1,4 +1,4 @@
-import type { AudioTrack, MediaItem, Quality, SubtitleTrack } from '@viddock/shared';
+import type { AudioTrack, MediaItem, MediaSource, Quality, SubtitleTrack } from '@viddock/shared';
 import { dedupeKey, routeKey } from '@viddock/shared';
 import { taskCoordinator } from './task_coordinator.ts';
 
@@ -429,6 +429,41 @@ export class TabMediaStore {
         await chrome.action.setBadgeText({ tabId, text: '' });
       } catch {}
       taskCoordinator.broadcastMediaClear(tabId);
+    });
+  }
+
+  /**
+   * Clears only media items matching the supplied sources (e.g. `['dom']` on manual rescan),
+   * preserving items from other sources such as network-sniffed HLS/DASH and Mediasite streams.
+   */
+  async clearTabMediaBySource(tabId: number, sources: Iterable<MediaSource>): Promise<number> {
+    if (tabId <= 0) return 0;
+    const sourceSet = new Set<MediaSource>(sources);
+    if (sourceSet.size === 0) return 0;
+
+    const generation = this.generation(tabId);
+    return this.enqueue(tabId, async () => {
+      if (this.generation(tabId) !== generation) return 0;
+      const tabItems = await this.ensureTabLoaded(tabId);
+      if (this.generation(tabId) !== generation) return 0;
+
+      let removed = 0;
+      for (const [key, item] of Array.from(tabItems.entries())) {
+        if (sourceSet.has(item.source)) {
+          tabItems.delete(key);
+          removed++;
+        }
+      }
+
+      if (removed > 0) {
+        await this.persistTab(tabId);
+        await this.updateTabBadge(tabId);
+        taskCoordinator.broadcastMediaClear(tabId);
+        for (const item of tabItems.values()) {
+          taskCoordinator.broadcastMediaUpdate(tabId, item);
+        }
+      }
+      return removed;
     });
   }
 

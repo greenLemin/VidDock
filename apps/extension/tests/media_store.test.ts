@@ -172,4 +172,98 @@ describe('TabMediaStore Deduplication & Badge Sync Tests', () => {
     const badge = mockEnv.mockChrome.action.getBadge(5);
     expect(badge?.text).toBe('');
   });
+
+  it('clearTabMediaBySource preserves network and mediasite items while removing dom items', async () => {
+    const networkItem: MediaItem = {
+      id: 'net_1',
+      tabId: 7,
+      kind: 'hls',
+      url: 'https://cdn.example.com/live/master.m3u8',
+      title: 'Network HLS Stream',
+      pageUrl: 'https://example.com/watch',
+      qualities: [{ id: 'q1', label: '1080p', ref: 'https://cdn.example.com/live/1080.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      source: 'network',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+    const mediasiteItem: MediaItem = {
+      id: 'ms_1',
+      tabId: 7,
+      kind: 'hls',
+      url: 'https://mediasite.university.edu/stream.m3u8',
+      title: 'Mediasite Lecture',
+      pageUrl: 'https://mediasite.university.edu/play/123',
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      source: 'mediasite',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+    const domItem: MediaItem = {
+      id: 'dom_1',
+      tabId: 7,
+      kind: 'direct',
+      url: 'https://example.com/video.mp4',
+      title: 'DOM Video',
+      pageUrl: 'https://example.com/watch',
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      source: 'dom',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    await store.addMediaItem(networkItem);
+    await store.addMediaItem(mediasiteItem);
+    await store.addMediaItem(domItem);
+    expect((await store.getTabMedia(7)).length).toBe(3);
+    expect(mockEnv.mockChrome.action.getBadge(7)?.text).toBe('3');
+
+    const removed = await store.clearTabMediaBySource(7, ['dom']);
+    expect(removed).toBe(1);
+
+    const remaining = await store.getTabMedia(7);
+    expect(remaining.map((i) => i.id).sort()).toEqual(['ms_1', 'net_1']);
+
+    // Persisted session storage also reflects only surviving items
+    const stored = await chrome.storage.session.get('media_tab_7');
+    const persistedIds = ((stored['media_tab_7'] as MediaItem[]) ?? []).map((i) => i.id).sort();
+    expect(persistedIds).toEqual(['ms_1', 'net_1']);
+
+    // Badge count updated to reflect remaining items
+    expect(mockEnv.mockChrome.action.getBadge(7)?.text).toBe('2');
+  });
+
+  it('clearTabMediaBySource clears badge when all items match removed source', async () => {
+    const domItem: MediaItem = {
+      id: 'dom_only',
+      tabId: 8,
+      kind: 'direct',
+      url: 'https://example.com/only-dom.mp4',
+      title: 'Only DOM',
+      pageUrl: 'https://example.com/watch',
+      qualities: [],
+      audioTracks: [],
+      subtitles: [],
+      source: 'dom',
+      hasVideo: true,
+      hasAudio: true,
+      detectedAt: Date.now(),
+    };
+
+    await store.addMediaItem(domItem);
+    expect(mockEnv.mockChrome.action.getBadge(8)?.text).toBe('1');
+
+    const removed = await store.clearTabMediaBySource(8, ['dom']);
+    expect(removed).toBe(1);
+    expect(await store.getTabMedia(8)).toEqual([]);
+    expect(mockEnv.mockChrome.action.getBadge(8)?.text).toBe('');
+  });
 });
