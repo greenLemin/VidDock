@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EXTENSION_ID_REGEX, detectExtensionId, writeNativeHostManifest } from './lib/installer-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -24,9 +25,14 @@ Options:
   --extension-id <ID>  Chrome extension ID (32 lowercase letters a-p)
   --launcher <PATH>    Path to viddock-host-launcher script (.cmd or .sh)
   --all-browsers       Register for Chrome, Edge, Brave, Chromium, etc.
+  --replace-origins    Replace existing allowed_origins instead of merging
   --dry-run            Simulate installation without writing any files or registry keys
   --force              Overwrite existing manifest files silently
   -h, --help           Show this help message
+
+By default, reinstalling merges the target Extension ID into existing
+allowed_origins entries in com.viddock.host.json. Pass --replace-origins to
+reset allowed_origins to only the target Extension ID.
 
 Examples:
   node scripts/install-host.mjs
@@ -40,6 +46,7 @@ const args = process.argv.slice(2);
 let extensionId = '';
 let customLauncher = '';
 let allBrowsers = false;
+let replaceOrigins = false;
 let dryRun = false;
 let _force = false;
 
@@ -51,6 +58,8 @@ for (let i = 0; i < args.length; i++) {
     process.exit(0);
   } else if (arg === '--all-browsers') {
     allBrowsers = true;
+  } else if (arg === '--replace-origins') {
+    replaceOrigins = true;
   } else if (arg === '--dry-run') {
     dryRun = true;
   } else if (arg === '--force') {
@@ -161,52 +170,10 @@ function findExecutable(name) {
 }
 
 // 3. Resolve Extension ID
-const ID_REGEX = /^[a-p]{32}$/;
 let targetExtensionId = extensionId;
 
 if (!targetExtensionId) {
-  // Attempt auto-detection in user preferences
-  const prefDirs = [];
-  if (isWin) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    prefDirs.push(
-      path.join(localAppData, 'Google', 'Chrome', 'User Data'),
-      path.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
-      path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
-    );
-  } else if (process.platform === 'darwin') {
-    const appSupport = path.join(os.homedir(), 'Library', 'Application Support');
-    prefDirs.push(
-      path.join(appSupport, 'Google', 'Chrome'),
-      path.join(appSupport, 'Google', 'Chrome Canary'),
-      path.join(appSupport, 'Chromium'),
-      path.join(appSupport, 'BraveSoftware', 'Brave-Browser'),
-      path.join(appSupport, 'Microsoft Edge'),
-    );
-  } else {
-    const config = path.join(os.homedir(), '.config');
-    prefDirs.push(path.join(config, 'google-chrome'), path.join(config, 'chromium'));
-  }
-
-  for (const pDir of prefDirs) {
-    if (!fs.existsSync(pDir)) continue;
-    try {
-      const entries = fs.readdirSync(pDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const prefFile = path.join(pDir, entry.name, 'Preferences');
-        if (fs.existsSync(prefFile)) {
-          const content = fs.readFileSync(prefFile, 'utf8');
-          const match = content.match(/"([a-p]{32})":\{[^}]*"name":\s*"VidDock"/);
-          if (match && match[1]) {
-            targetExtensionId = match[1];
-            break;
-          }
-        }
-      }
-      if (targetExtensionId) break;
-    } catch {}
-  }
+  targetExtensionId = detectExtensionId() || '';
 }
 
 if (!targetExtensionId) {
@@ -220,7 +187,7 @@ if (!targetExtensionId) {
     process.exit(1);
   }
 } else {
-  if (!ID_REGEX.test(targetExtensionId)) {
+  if (!EXTENSION_ID_REGEX.test(targetExtensionId)) {
     console.error(
       `Error: Extension ID '${targetExtensionId}' is invalid. Must be exactly 32 lowercase letters matching [a-p].`,
     );
@@ -262,6 +229,22 @@ const handshakeResult = await new Promise((resolveResult) => {
     const probeCommand = isCmd ? process.execPath : launcherPath;
     const probeArgs = isCmd ? [path.join(path.dirname(launcherPath), 'viddock-host.mjs')] : [];
     const proc = spawn(probeCommand, probeArgs, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveResult(value);
+    };
+
+    const timer = setTimeout(() => {
+      proc.kill();
+      finish(null);
+    }, 3000);
+
+    proc.on('error', () => finish(null));
+    proc.on('close', () => finish(null));
+    proc.stdin.on('error', () => {});
     const payload = Buffer.from(JSON.stringify({ id: 'install-probe', type: 'hello' }));
     const header = Buffer.alloc(4);
     header.writeUInt32LE(payload.length, 0);
@@ -277,15 +260,10 @@ const handshakeResult = await new Promise((resolveResult) => {
         if (stdoutBuf.length >= 4 + len) {
           const resp = JSON.parse(stdoutBuf.slice(4, 4 + len).toString('utf8'));
           proc.kill();
-          resolveResult(resp);
+          finish(resp);
         }
       }
     });
-
-    setTimeout(() => {
-      proc.kill();
-      resolveResult(null);
-    }, 3000);
   } catch {
     resolveResult(null);
   }
@@ -333,15 +311,6 @@ if (!dryRun) {
   fs.writeFileSync(path.join(installHostDir, 'host.json'), JSON.stringify(hostConfig, null, 2) + '\n', 'utf8');
 }
 
-const manifestContent = {
-  name: 'com.viddock.host',
-  description: 'VidDock Native Companion Host',
-  path: installedLauncherPath,
-  type: 'stdio',
-  allowed_origins: [`chrome-extension://${targetExtensionId}/`],
-};
-
-const manifestJson = JSON.stringify(manifestContent, null, 2) + '\n';
 let installedCount = 0;
 
 if (isWin) {
@@ -350,11 +319,11 @@ if (isWin) {
   if (dryRun) {
     console.log(`      [DRY-RUN] Would write manifest: ${manifestFilePath}`);
   } else {
-    if (fs.existsSync(manifestFilePath) && !_force) {
-      console.error(`Error: Manifest already exists at ${manifestFilePath}; use --force to overwrite.`);
-      process.exit(1);
-    }
-    fs.writeFileSync(manifestFilePath, manifestJson, 'utf8');
+    writeNativeHostManifest(manifestFilePath, {
+      launcherPath: installedLauncherPath,
+      extensionId: targetExtensionId,
+      replaceOrigins,
+    });
     console.log(`      [✓] Manifest written: ${manifestFilePath}`);
   }
 
@@ -417,8 +386,12 @@ if (isWin) {
       installedCount++;
     } else {
       try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(manifestFile, manifestJson, { mode: 0o644 });
+        writeNativeHostManifest(manifestFile, {
+          launcherPath: installedLauncherPath,
+          extensionId: targetExtensionId,
+          replaceOrigins,
+          mode: 0o644,
+        });
         console.log(`      [✓] Installed: ${manifestFile}`);
         installedCount++;
       } catch (err) {
