@@ -1,9 +1,19 @@
-import type { BgRequest, BgResponse, ContentReport, PopupState } from '@viddock/shared';
-import { lifecycle } from './lifecycle.ts';
+import type {
+  BgRequest,
+  BgResponse,
+  ContentReport,
+  MediaItem,
+  PopupState,
+  Quality,
+  Settings,
+  StartDownloadParams,
+} from '@viddock/shared';
+import { dedupeKey, deriveHlsFromSmooth, isHttpUrl } from '@viddock/shared';
+import { CONTEXT_MENU_MEDIA_ID, CONTEXT_MENU_PAGE_ID, lifecycle } from './lifecycle.ts';
 import { mediaStore } from './media_store.ts';
 import { nativeClient } from './native_client.ts';
-import { sniffer } from './sniffer.ts';
-import { taskCoordinator } from './task_coordinator.ts';
+import { IS_SMOOTH, sniffer } from './sniffer.ts';
+import { HostNotInstalledError, taskCoordinator } from './task_coordinator.ts';
 
 // 0. Resource gating: re-evaluate the watchdog alarm whenever persisted native work changes.
 // (The host port state is intentionally not a gate: NativeClient connects on every SW wake.)
@@ -119,6 +129,12 @@ if (typeof chrome !== 'undefined') {
     });
   }
 
+  if (chrome.contextMenus?.onClicked) {
+    chrome.contextMenus.onClicked.addListener((info, tab) => {
+      void handleContextMenuClick(info, tab);
+    });
+  }
+
   if (chrome.runtime?.onConnect) {
     chrome.runtime.onConnect.addListener(handleUiPortConnection);
   }
@@ -189,6 +205,189 @@ export async function handleNotificationButtonClick(notificationId: string, butt
   try {
     await taskCoordinator.handleTaskAction(target.taskId, target.action);
   } catch {}
+}
+
+function selectPreferredQualityForSettings(
+  qualities: readonly Quality[],
+  preferred: Settings['preferredQuality'],
+): Quality | undefined {
+  if (qualities.length === 0) return undefined;
+  if (preferred === 'best') return qualities[0];
+
+  const exact = qualities.find((q) => q.height === preferred);
+  if (exact) return exact;
+
+  const lower = qualities
+    .filter((q) => typeof q.height === 'number' && q.height <= preferred)
+    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
+
+  return lower ?? qualities[0];
+}
+
+function buildContextMenuDownloadParams(item: MediaItem, settings: Settings): StartDownloadParams {
+  const preferredQuality = selectPreferredQualityForSettings(item.qualities ?? [], settings.preferredQuality);
+  const params: StartDownloadParams = {
+    itemId: item.id,
+    qualityId: preferredQuality?.id ?? item.qualities?.[0]?.id,
+    container: settings.container,
+  };
+  if (item.groupId) {
+    params.layout = settings.dualStreamLayout || item.layout || 'side-by-side';
+  }
+  if (settings.subtitleMode === 'none') {
+    params.subtitleIds = [];
+  }
+  if (item.isLive) {
+    params.liveMode = 'dvr';
+  }
+  return params;
+}
+
+async function notifyContextMenuStatus(title: string, message: string): Promise<void> {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.notifications?.create) return;
+    await chrome.notifications.create(`viddock_ctx_${Date.now()}`, {
+      type: 'basic',
+      iconUrl: 'icons/icon-128.png',
+      title,
+      message,
+    });
+  } catch {}
+}
+
+async function startContextMenuDownload(item: MediaItem): Promise<void> {
+  if (item.unsupportedReason) {
+    await notifyContextMenuStatus('VidDock Cannot Download Stream', item.unsupportedReason);
+    return;
+  }
+  if (!isHttpUrl(item.url)) {
+    await notifyContextMenuStatus(
+      'VidDock Cannot Download Media',
+      'Only HTTP(S) media URLs can be downloaded from the context menu.',
+    );
+    return;
+  }
+
+  try {
+    const settings = await taskCoordinator.getSettings();
+    const params = buildContextMenuDownloadParams(item, settings);
+    await taskCoordinator.startDownload(params);
+  } catch (err: unknown) {
+    if (err instanceof HostNotInstalledError) {
+      await notifyContextMenuStatus('VidDock Companion Required', err.message);
+      await handleNotificationClick();
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    await notifyContextMenuStatus('VidDock Download Failed', message || 'Failed to start download.');
+  }
+}
+
+function findMatchingTabMedia(tabItems: readonly MediaItem[], rawUrl: string): MediaItem | undefined {
+  const targetKey = dedupeKey(rawUrl);
+  const derivedKey = IS_SMOOTH.test(rawUrl) ? dedupeKey(deriveHlsFromSmooth(rawUrl)) : undefined;
+  return tabItems.find((item) => {
+    const itemKey = dedupeKey(item.url);
+    return itemKey === targetKey || (derivedKey !== undefined && itemKey === derivedKey);
+  });
+}
+
+function pickSinglePageTarget(downloadable: readonly MediaItem[]): { target?: MediaItem; distinctCount: number } {
+  if (downloadable.length === 0) return { distinctCount: 0 };
+  if (downloadable.length === 1) return { target: downloadable[0], distinctCount: 1 };
+
+  const groupIds = new Set<string>();
+  let ungroupedCount = 0;
+  for (const item of downloadable) {
+    if (item.groupId) {
+      groupIds.add(item.groupId);
+    } else {
+      ungroupedCount++;
+    }
+  }
+
+  const distinctCount = groupIds.size + ungroupedCount;
+  if (distinctCount === 1 && groupIds.size === 1) {
+    const primary = downloadable.find((item) => item.hasVideo) ?? downloadable[0];
+    return { target: primary, distinctCount: 1 };
+  }
+
+  return { distinctCount };
+}
+
+/** Handle right-click context menu clicks for direct media/link or page-level downloads. */
+export async function handleContextMenuClick(
+  info: chrome.contextMenus.OnClickData,
+  tab?: chrome.tabs.Tab,
+): Promise<void> {
+  if (info.menuItemId !== CONTEXT_MENU_MEDIA_ID && info.menuItemId !== CONTEXT_MENU_PAGE_ID) {
+    return;
+  }
+
+  let tabId = tab?.id ?? -1;
+  if (tabId <= 0 && typeof chrome !== 'undefined' && chrome.tabs?.query) {
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      tabId = activeTab?.id ?? -1;
+    } catch {}
+  }
+  if (tabId <= 0) {
+    await notifyContextMenuStatus('VidDock', 'No active tab available for download.');
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_MENU_MEDIA_ID) {
+    const rawUrl = info.srcUrl || info.linkUrl;
+    if (!rawUrl || !isHttpUrl(rawUrl)) {
+      await notifyContextMenuStatus(
+        'VidDock Cannot Download Link',
+        'Only HTTP(S) media URLs can be downloaded directly.',
+      );
+      return;
+    }
+
+    const tabItems = await mediaStore.getTabMedia(tabId);
+    const matched = findMatchingTabMedia(tabItems, rawUrl);
+    if (matched) {
+      await startContextMenuDownload(matched);
+      return;
+    }
+
+    const ingested = await sniffer.ingestMediaUrl(tabId, rawUrl);
+    if (!ingested) {
+      await notifyContextMenuStatus('VidDock', 'No downloadable media found at the selected URL.');
+      return;
+    }
+
+    await startContextMenuDownload(ingested);
+    return;
+  }
+
+  // Page-level capture (`viddock-download-page`)
+  const tabItems = await mediaStore.getTabMedia(tabId);
+  const downloadable = tabItems.filter((item) => !item.unsupportedReason && isHttpUrl(item.url));
+
+  if (downloadable.length === 0) {
+    const unsupported = tabItems.find((item) => Boolean(item.unsupportedReason));
+    if (unsupported?.unsupportedReason) {
+      await notifyContextMenuStatus('VidDock Cannot Download Stream', unsupported.unsupportedReason);
+    } else {
+      await notifyContextMenuStatus('VidDock', 'No downloadable streams detected on this page yet.');
+    }
+    return;
+  }
+
+  const { target, distinctCount } = pickSinglePageTarget(downloadable);
+  if (target) {
+    await startContextMenuDownload(target);
+    return;
+  }
+
+  await notifyContextMenuStatus(
+    'Multiple Streams Detected',
+    `${distinctCount} streams detected on this page. Open VidDock to choose which stream to download.`,
+  );
+  await handleNotificationClick();
 }
 
 export function handleUiPortConnection(port: chrome.runtime.Port): void {

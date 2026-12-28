@@ -3,6 +3,63 @@ import { nativeClient } from './native_client.ts';
 import { isWatchdogRelevantTask, taskCoordinator } from './task_coordinator.ts';
 
 export const WATCHDOG_ALARM = 'viddock-watchdog';
+export const CONTEXT_MENU_MEDIA_ID = 'viddock-download-media';
+export const CONTEXT_MENU_PAGE_ID = 'viddock-download-page';
+
+/**
+ * Idempotently register VidDock's right-click context menu items. Clears any existing items first
+ * so repeated install/update/startup calls never fail with duplicate-ID errors.
+ */
+export async function registerContextMenus(): Promise<void> {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
+
+    if (typeof chrome.contextMenus.removeAll === 'function') {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        try {
+          const maybePromise = chrome.contextMenus.removeAll(finish) as unknown;
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+            (maybePromise as Promise<unknown>).then(finish, finish);
+          } else if (chrome.contextMenus.removeAll.length === 0) {
+            finish();
+          }
+        } catch {
+          finish();
+        }
+      });
+    }
+
+    if (typeof chrome.contextMenus.create !== 'function') return;
+
+    const ignoreLastError = () => {
+      void chrome.runtime?.lastError;
+    };
+
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_MEDIA_ID,
+        title: 'Download with VidDock',
+        contexts: ['video', 'audio', 'link'],
+      },
+      ignoreLastError,
+    );
+
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_PAGE_ID,
+        title: 'Download video from this page',
+        contexts: ['page'],
+      },
+      ignoreLastError,
+    );
+  } catch {}
+}
 
 /**
  * Persisted native work that justifies the periodic watchdog (queued/paused included as recovery
@@ -60,6 +117,7 @@ export async function pruneOrphanedSessionMedia(): Promise<void> {
 }
 
 export const lifecycle = {
+  registerContextMenus,
   updateWatchdogAlarm,
   pruneOrphanedSessionMedia,
   onInstalled: async (details: chrome.runtime.InstalledDetails): Promise<void> => {
@@ -76,6 +134,7 @@ export const lifecycle = {
       }
     } catch {}
 
+    await registerContextMenus();
     // Do not create the watchdog unconditionally: arm it only if work already exists.
     await pruneOrphanedSessionMedia();
     await updateWatchdogAlarm();
@@ -84,6 +143,7 @@ export const lifecycle = {
   onStartup: async (): Promise<void> => {
     nativeClient.connect();
     await taskCoordinator.init();
+    await registerContextMenus();
     await pruneOrphanedSessionMedia();
     await updateWatchdogAlarm();
   },

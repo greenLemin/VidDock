@@ -15,6 +15,7 @@ import {
   describeHls,
   deriveHlsFromSmooth,
   isAudioUrlOrMime,
+  isHttpUrl,
   kindFromMime,
   parseHls,
   parsePlayerOptions,
@@ -135,6 +136,14 @@ export function isInitOrSegmentUrl(url: string, options: SegmentFilterOptions = 
     (!options.directMediaEvidence && IS_NUMBERED_FRAGMENT.test(url)) ||
     /[?&](?:bytestart|byteend)=/i.test(url)
   );
+}
+
+/** True for HTTP(S) URLs matching supported direct, HLS, DASH, or Smooth Streaming media patterns. */
+export function isSupportedMediaUrl(url: string): boolean {
+  if (!isHttpUrl(url)) return false;
+  if (CHUNK_OR_IGNORABLE.test(url) || IS_AAC_SEGMENT.test(url)) return false;
+  if (isInitOrSegmentUrl(url, { directMediaEvidence: true })) return false;
+  return IS_HLS.test(url) || IS_DASH.test(url) || IS_SMOOTH.test(url) || IS_DIRECT.test(url);
 }
 
 export function parseContentRangeTotal(header: string | null | undefined): number | undefined {
@@ -332,6 +341,26 @@ export class MediaSniffer {
     } else if (report.type === 'MEDIA_DETECTED') {
       await this.handleMediaDetectedReport(tabId, report, sender);
     }
+  }
+
+  /**
+   * Public wrapper around `processMediaUrl` for explicit user-initiated capture (e.g. context menu).
+   * Accepts only supported HTTP(S) direct, HLS, DASH, or Smooth Streaming URLs and returns the
+   * resulting stored `MediaItem`, or `undefined` when unsupported or unparseable.
+   */
+  async ingestMediaUrl(
+    tabId: number,
+    rawUrl: string,
+    mimeType?: string,
+    sizeBytes?: number,
+    frameId?: number,
+  ): Promise<MediaItem | undefined> {
+    if (tabId <= 0 || !isSupportedMediaUrl(rawUrl)) return undefined;
+    await this.processMediaUrl(tabId, rawUrl, mimeType, sizeBytes, frameId);
+    const targetUrl = IS_SMOOTH.test(rawUrl) ? deriveHlsFromSmooth(rawUrl) : rawUrl;
+    const targetKey = dedupeKey(targetUrl);
+    const items = await mediaStore.getTabMedia(tabId);
+    return items.find((item) => dedupeKey(item.url) === targetKey);
   }
 
   private async processMediaUrl(
