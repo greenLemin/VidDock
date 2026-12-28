@@ -118,95 +118,43 @@
 
           <div class="setting-row">
             <div class="setting-info">
-              <label for="pref-concurrency" class="setting-label"
-                >Segment Concurrency: <span id="concurrency-val">6</span></label
-              >
-              <p id="pref-concurrency-desc" class="setting-description">
-                Number of parallel segment download workers per HLS/DASH stream (1–16).
+              <label for="pref-output-dir" class="setting-label">Output Directory</label>
+              <p id="pref-output-dir-desc" class="setting-description">
+                Companion download folder for HLS/DASH/Mediasite captures. Leave empty for the host default. Direct
+                MP4/WebM downloads use Chrome's download folder instead.
               </p>
             </div>
             <div class="setting-control">
               <input
-                id="pref-concurrency"
-                type="range"
-                min="1"
-                max="16"
-                step="1"
-                value="6"
-                class="range-slider"
-                aria-describedby="pref-concurrency-desc error-pref-concurrency"
+                id="pref-output-dir"
+                type="text"
+                class="glass-input setting-text"
+                placeholder="~/Downloads"
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="pref-output-dir-desc"
               />
-              <p id="error-pref-concurrency" class="field-error" role="alert" aria-live="polite"></p>
             </div>
           </div>
 
           <div class="setting-row">
             <div class="setting-info">
-              <label for="pref-max-simultaneous" class="setting-label">Max Simultaneous Downloads</label>
-              <p id="pref-max-simultaneous-desc" class="setting-description">
-                Maximum number of downloads the companion processes at once (1–10).
+              <label for="pref-subtitle-mode" class="setting-label">Subtitle Handling</label>
+              <p class="setting-description">
+                Default subtitle selection for new downloads. Per-item choices in the popup still take precedence.
               </p>
             </div>
-            <div class="setting-control">
-              <input
-                id="pref-max-simultaneous"
-                type="number"
-                min="1"
-                max="10"
-                step="1"
-                value="3"
-                inputmode="numeric"
-                class="glass-input setting-number"
-                aria-describedby="pref-max-simultaneous-desc error-pref-max-simultaneous"
-              />
-              <p id="error-pref-max-simultaneous" class="field-error" role="alert" aria-live="polite"></p>
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <label for="pref-max-retries" class="setting-label">Max Retries per Segment</label>
-              <p id="pref-max-retries-desc" class="setting-description">
-                Retry attempts for failed network requests before a task fails (0–20).
-              </p>
-            </div>
-            <div class="setting-control">
-              <input
-                id="pref-max-retries"
-                type="number"
-                min="0"
-                max="20"
-                step="1"
-                value="5"
-                inputmode="numeric"
-                class="glass-input setting-number"
-                aria-describedby="pref-max-retries-desc error-pref-max-retries"
-              />
-              <p id="error-pref-max-retries" class="field-error" role="alert" aria-live="polite"></p>
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <label for="pref-tolerance" class="setting-label">Segment Tolerance</label>
-              <p id="pref-tolerance-desc" class="setting-description">Allowed segment duration mismatch (0–10%).</p>
-            </div>
-            <div class="setting-control">
-              <div class="setting-number-with-unit">
-                <input
-                  id="pref-tolerance"
-                  type="number"
-                  min="0"
-                  max="10"
-                  step="0.1"
-                  value="2"
-                  inputmode="decimal"
-                  class="glass-input setting-number"
-                  aria-describedby="pref-tolerance-desc error-pref-tolerance"
-                />
-                <span class="setting-unit" aria-hidden="true">%</span>
-              </div>
-              <p id="error-pref-tolerance" class="field-error" role="alert" aria-live="polite"></p>
+            <div class="select-wrapper setting-select">
+              <select id="pref-subtitle-mode" class="select-apple">
+                <option value="separate">Download as separate files</option>
+                <option value="embed">Embed in the video file</option>
+                <option value="none">Do not download subtitles</option>
+              </select>
+              <span class="select-chevron" aria-hidden="true">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
             </div>
           </div>
 
@@ -233,79 +181,6 @@
               <input id="pref-notifications" type="checkbox" />
               <span class="slider"></span>
             </label>
-          </div>
-        </section>
-
-        <!-- Section: Output & Subtitles -->
-        <section class="settings-section glass-card">
-          <h2 class="section-heading">Output &amp; Subtitles</h2>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <label for="pref-subtitle-mode" class="setting-label">Subtitle Handling</label>
-              <p class="setting-description">
-                Default subtitle selection for new downloads. Per-item choices in the popup still take precedence.
-              </p>
-            </div>
-            <div class="select-wrapper setting-select">
-              <select id="pref-subtitle-mode" class="select-apple">
-                <option value="separate">Download as separate files</option>
-                <option value="embed">Embed in the video file</option>
-                <option value="none">Do not download subtitles</option>
-              </select>
-              <span class="select-chevron" aria-hidden="true">
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </span>
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <label for="pref-output-dir" class="setting-label">Output Directory</label>
-              <p id="pref-output-dir-desc" class="setting-description">
-                Companion download folder for HLS/DASH/Mediasite captures. Leave empty for the host default. Direct
-                MP4/WebM downloads use Chrome's download folder instead.
-              </p>
-            </div>
-            <div class="setting-control">
-              <input
-                id="pref-output-dir"
-                type="text"
-                class="glass-input setting-text"
-                placeholder="~/Downloads"
-                autocomplete="off"
-                spellcheck="false"
-                aria-describedby="pref-output-dir-desc"
-              />
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <label for="pref-min-direct-bytes" class="setting-label">Minimum Direct File Size</label>
-              <p id="pref-min-direct-bytes-desc" class="setting-description">
-                Ignore network-detected plain media files smaller than this size (in KB).
-              </p>
-            </div>
-            <div class="setting-control">
-              <div class="setting-number-with-unit">
-                <input
-                  id="pref-min-direct-bytes"
-                  type="number"
-                  min="0"
-                  max="1048576"
-                  step="1"
-                  value="256"
-                  inputmode="numeric"
-                  class="glass-input setting-number"
-                  aria-describedby="pref-min-direct-bytes-desc error-pref-min-direct-bytes"
-                />
-                <span class="setting-unit" aria-hidden="true">KB</span>
-              </div>
-              <p id="error-pref-min-direct-bytes" class="field-error" role="alert" aria-live="polite"></p>
-            </div>
           </div>
         </section>
 
@@ -345,8 +220,8 @@
         <section class="settings-section glass-card">
           <h2 class="section-heading">Filename Template Builder</h2>
           <p class="setting-description template-description">
-            Applied to companion downloads (HLS, DASH and Mediasite). Direct MP4/WebM files downloaded by Chrome keep
-            their original filename.
+            Applied to both companion downloads (HLS, DASH, and Mediasite) and direct MP4/WebM downloads handled by
+            Chrome.
           </p>
           <div class="template-builder">
             <div class="template-input-row">
@@ -384,6 +259,175 @@
             <div class="template-preview-box">
               <span class="preview-label">Live Preview:</span>
               <span id="template-preview-text" class="preview-result">Video Title - 1080p - 2026-10-21.mp4</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section: Advanced & Stream Tuning (Collapsed by default) -->
+        <details id="advanced-tuning-details" class="settings-section glass-card advanced-details">
+          <summary id="advanced-tuning-summary" class="advanced-summary">
+            <div class="advanced-summary-title">
+              <h2 class="section-heading">Advanced &amp; Stream Tuning</h2>
+              <p class="setting-description">
+                Concurrency, retry limits, missing-segment tolerance, and direct stream size filtering.
+              </p>
+            </div>
+            <div class="advanced-summary-meta">
+              <span
+                id="advanced-modified-badge"
+                class="badge-count advanced-modified-badge hidden"
+                data-count="0"
+                aria-live="polite"
+              ></span>
+              <span class="advanced-chevron" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
+            </div>
+          </summary>
+
+          <div class="advanced-content">
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="pref-concurrency" class="setting-label"
+                  >Segment Concurrency: <span id="concurrency-val">6</span></label
+                >
+                <p id="pref-concurrency-desc" class="setting-description">
+                  Number of parallel segment download workers per HLS/DASH stream (1–16).
+                </p>
+              </div>
+              <div class="setting-control">
+                <input
+                  id="pref-concurrency"
+                  type="range"
+                  min="1"
+                  max="16"
+                  step="1"
+                  value="6"
+                  class="range-slider"
+                  aria-describedby="pref-concurrency-desc error-pref-concurrency"
+                />
+                <p id="error-pref-concurrency" class="field-error" role="alert" aria-live="polite"></p>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="pref-max-simultaneous" class="setting-label">Max Simultaneous Downloads</label>
+                <p id="pref-max-simultaneous-desc" class="setting-description">
+                  Maximum number of downloads the companion processes at once (1–10).
+                </p>
+              </div>
+              <div class="setting-control">
+                <input
+                  id="pref-max-simultaneous"
+                  type="number"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value="3"
+                  inputmode="numeric"
+                  class="glass-input setting-number"
+                  aria-describedby="pref-max-simultaneous-desc error-pref-max-simultaneous"
+                />
+                <p id="error-pref-max-simultaneous" class="field-error" role="alert" aria-live="polite"></p>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="pref-max-retries" class="setting-label">Max Retries per Segment</label>
+                <p id="pref-max-retries-desc" class="setting-description">
+                  Retry attempts for failed network requests before a task fails (0–20).
+                </p>
+              </div>
+              <div class="setting-control">
+                <input
+                  id="pref-max-retries"
+                  type="number"
+                  min="0"
+                  max="20"
+                  step="1"
+                  value="5"
+                  inputmode="numeric"
+                  class="glass-input setting-number"
+                  aria-describedby="pref-max-retries-desc error-pref-max-retries"
+                />
+                <p id="error-pref-max-retries" class="field-error" role="alert" aria-live="polite"></p>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="pref-tolerance" class="setting-label">Segment Tolerance</label>
+                <p id="pref-tolerance-desc" class="setting-description">
+                  Maximum percentage of missing (HTTP 404) media segments to skip before failing a download (0–10%).
+                </p>
+              </div>
+              <div class="setting-control">
+                <div class="setting-number-with-unit">
+                  <input
+                    id="pref-tolerance"
+                    type="number"
+                    min="0"
+                    max="10"
+                    step="0.1"
+                    value="2"
+                    inputmode="decimal"
+                    class="glass-input setting-number"
+                    aria-describedby="pref-tolerance-desc error-pref-tolerance"
+                  />
+                  <span class="setting-unit" aria-hidden="true">%</span>
+                </div>
+                <p id="error-pref-tolerance" class="field-error" role="alert" aria-live="polite"></p>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="pref-min-direct-bytes" class="setting-label">Minimum Direct File Size</label>
+                <p id="pref-min-direct-bytes-desc" class="setting-description">
+                  Ignore network-detected plain media files smaller than this size (in KB).
+                </p>
+              </div>
+              <div class="setting-control">
+                <div class="setting-number-with-unit">
+                  <input
+                    id="pref-min-direct-bytes"
+                    type="number"
+                    min="0"
+                    max="1048576"
+                    step="1"
+                    value="256"
+                    inputmode="numeric"
+                    class="glass-input setting-number"
+                    aria-describedby="pref-min-direct-bytes-desc error-pref-min-direct-bytes"
+                  />
+                  <span class="setting-unit" aria-hidden="true">KB</span>
+                </div>
+                <p id="error-pref-min-direct-bytes" class="field-error" role="alert" aria-live="polite"></p>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- Section: Reset Preferences -->
+        <section class="settings-section glass-card reset-section">
+          <div class="setting-row reset-row">
+            <div class="setting-info">
+              <span class="setting-label">Reset Preferences</span>
+              <p class="setting-description">
+                Restore all download, filename template, and advanced tuning settings to their default values.
+              </p>
+            </div>
+            <div class="reset-actions">
+              <button id="btn-reset-defaults" type="button" class="btn-secondary btn-sm">Reset to defaults</button>
+              <div id="reset-confirm-group" class="reset-confirm-group hidden" role="group" aria-label="Confirm reset">
+                <span class="reset-confirm-prompt">Reset all settings?</span>
+                <button id="btn-confirm-reset" type="button" class="btn-danger btn-sm">Confirm Reset</button>
+                <button id="btn-cancel-reset" type="button" class="btn-secondary btn-sm">Cancel</button>
+              </div>
             </div>
           </div>
         </section>
