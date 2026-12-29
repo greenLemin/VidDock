@@ -655,6 +655,9 @@ describe('Dashboard third pass: re-download, accessible names, empty states', ()
     expect(css).toMatch(/\.task-header\s*{[^}]*flex-wrap:\s*wrap/);
     expect(css).toMatch(/\.dashboard-header\s*{[^}]*flex-wrap:\s*wrap/);
     expect(css).toContain('.progress-track.indeterminate');
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.progress-track\.indeterminate \.progress-fill:not\(\.paused\):not\(\.queued\):not\(\.cancelled\)\s*\{[^}]*animation:\s*none;/,
+    );
     expect(css).toContain('@media (max-width: 720px)');
   });
 });

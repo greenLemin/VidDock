@@ -971,7 +971,7 @@ describe('POPUP-THIRD-PASS: focus preservation, dock truth, dialog a11y, simplif
         /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.pulse-indicator\s*\{[^}]*animation:\s*none;/,
       );
       expect(componentsCss).toMatch(
-        /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.progress-track\.indeterminate \.progress-fill\s*\{[^}]*animation:\s*none;/,
+        /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.progress-track\.indeterminate \.progress-fill:not\(\.paused\):not\(\.queued\):not\(\.cancelled\)\s*\{[^}]*animation:\s*none;/,
       );
     });
   });
