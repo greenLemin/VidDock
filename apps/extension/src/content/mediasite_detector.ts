@@ -55,6 +55,11 @@ export class MediasiteDetector {
 
   private boundRouteListener = () => this.handleRouteChange();
   private boundLoadListener = () => this.scan();
+  private boundRuntimeMessageListener = (message: unknown) => {
+    if (message && typeof message === 'object' && (message as { type?: unknown }).type === 'mediasiteRouteChanged') {
+      this.handleRouteChange();
+    }
+  };
 
   constructor(
     private readonly onReport?: (report: MediasiteReport) => void,
@@ -81,11 +86,23 @@ export class MediasiteDetector {
    */
   private attachRouteListeners(): void {
     if (this.routeListenersAttached) return;
-    if (typeof this.win?.addEventListener !== 'function') return;
-    this.win.addEventListener('popstate', this.boundRouteListener);
-    this.win.addEventListener('hashchange', this.boundRouteListener);
-    this.win.addEventListener('load', this.boundLoadListener, { once: true });
-    this.routeListenersAttached = true;
+    let attachedAny = false;
+    if (typeof this.win?.addEventListener === 'function') {
+      this.win.addEventListener('popstate', this.boundRouteListener);
+      this.win.addEventListener('hashchange', this.boundRouteListener);
+      this.win.addEventListener('load', this.boundLoadListener, { once: true });
+      attachedAny = true;
+    }
+    const nav = (this.win as unknown as { navigation?: EventTarget })?.navigation;
+    if (typeof nav?.addEventListener === 'function') {
+      nav.addEventListener('currententrychange', this.boundRouteListener);
+      attachedAny = true;
+    }
+    if (typeof chrome !== 'undefined' && typeof chrome.runtime?.onMessage?.addListener === 'function') {
+      chrome.runtime.onMessage.addListener(this.boundRuntimeMessageListener);
+      attachedAny = true;
+    }
+    if (attachedAny) this.routeListenersAttached = true;
   }
 
   private detachRouteListeners(): void {
@@ -94,6 +111,13 @@ export class MediasiteDetector {
       this.win.removeEventListener('popstate', this.boundRouteListener);
       this.win.removeEventListener('hashchange', this.boundRouteListener);
       this.win.removeEventListener('load', this.boundLoadListener);
+    }
+    const nav = (this.win as unknown as { navigation?: EventTarget })?.navigation;
+    if (typeof nav?.removeEventListener === 'function') {
+      nav.removeEventListener('currententrychange', this.boundRouteListener);
+    }
+    if (typeof chrome !== 'undefined' && typeof chrome.runtime?.onMessage?.removeListener === 'function') {
+      chrome.runtime.onMessage.removeListener(this.boundRuntimeMessageListener);
     }
     this.routeListenersAttached = false;
   }
@@ -325,6 +349,10 @@ export class MediasiteDetector {
     this.reported = false;
     this.lastProvisionalKey = '';
     this.rescanAttempts = 0;
+    if (!this.isMediasitePage()) {
+      this.stopObservation();
+      return;
+    }
     if (this.active) {
       this.startObservation();
       this.scheduleScan();

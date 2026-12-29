@@ -2,8 +2,8 @@ import type { AudioTrack, MediaItem, Quality, SubtitleTrack } from '@viddock/sha
 import { dedupeKey, routeKey } from '@viddock/shared';
 import { taskCoordinator } from './task_coordinator.ts';
 
-/** Media item as persisted by the extension. `frameId` is optional for backwards compatibility. */
-export type StoredMediaItem = MediaItem & { frameId?: number };
+/** Media item as persisted by the extension. `frameId` and `tabUrl` are optional for backwards compatibility. */
+export type StoredMediaItem = MediaItem & { frameId?: number; tabUrl?: string };
 
 export function deterministicHash(str: string): string {
   let h1 = 0xdeadbeef;
@@ -262,6 +262,12 @@ export class TabMediaStore {
     }
     sanitizeGroupId(item);
 
+    const incomingTabUrl = ((item as StoredMediaItem).tabUrl || '').trim();
+    if (incomingTabUrl && !this.tabRoutes.has(tabId)) {
+      const tabRoute = routeKey(incomingTabUrl);
+      if (tabRoute) this.tabRoutes.set(tabId, tabRoute);
+    }
+
     const existing = tabItems.get(key);
     if (existing) {
       this.mergeItem(existing, item);
@@ -319,6 +325,11 @@ export class TabMediaStore {
     rewriteRefs(incoming, oldUrl, chosenUrl);
 
     if (incoming.pageUrl && incomingIsNewer) existing.pageUrl = incoming.pageUrl;
+
+    const incomingTabUrl = (incoming as StoredMediaItem).tabUrl;
+    if (incomingTabUrl && (incomingIsNewer || !(existing as StoredMediaItem).tabUrl)) {
+      (existing as StoredMediaItem).tabUrl = incomingTabUrl;
+    }
 
     const incomingFrameId = (incoming as StoredMediaItem).frameId;
     if (incomingFrameId !== undefined) {
@@ -489,19 +500,18 @@ export class TabMediaStore {
 
       let changed = false;
       for (const [key, item] of Array.from(tabItems.entries())) {
-        const pageUrl = (item.pageUrl || '').trim();
-        if (!pageUrl) {
+        const stored = item as StoredMediaItem;
+        const owningUrl = (stored.tabUrl || item.pageUrl || '').trim();
+        if (!owningUrl) {
           tabItems.delete(key);
           changed = true;
           continue;
         }
         if (noOpRouteEvent) continue;
 
-        const oldRoute = routeKey(pageUrl);
+        const oldRoute = routeKey(owningUrl);
         const sameRoute = Boolean(route && oldRoute === route);
-        const frameId = (item as StoredMediaItem).frameId;
-        const isSubframe = frameId !== undefined && frameId !== 0;
-        if (!sameRoute && (isSubframe || Boolean(pageUrl))) {
+        if (!sameRoute) {
           tabItems.delete(key);
           changed = true;
         }

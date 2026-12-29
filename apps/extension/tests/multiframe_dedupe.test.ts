@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DomMediaReport, MediaDetectedReport, MediaItem } from '@viddock/shared';
+import type { DomMediaReport, MediaDetectedReport, MediaItem, MediasiteReport } from '@viddock/shared';
 import { dedupeKey } from '@viddock/shared';
-import { deterministicHash, mediaStore, TabMediaStore } from '../src/background/media_store.ts';
-import { sniffer } from '../src/background/sniffer.ts';
+import { deterministicHash, mediaStore, TabMediaStore, type StoredMediaItem } from '../src/background/media_store.ts';
+import { MediaSniffer, sniffer } from '../src/background/sniffer.ts';
 import { taskCoordinator } from '../src/background/task_coordinator.ts';
 
 describe('Multiframe Deduplication & TabMediaStore', () => {
@@ -34,6 +34,7 @@ describe('Multiframe Deduplication & TabMediaStore', () => {
       },
       tabs: {
         get: vi.fn(),
+        sendMessage: vi.fn().mockResolvedValue(undefined),
       },
     };
 
@@ -474,6 +475,125 @@ describe('Multiframe Deduplication & TabMediaStore', () => {
 
       expect(broadcastClearSpy).toHaveBeenCalledWith(30);
       expect(broadcastUpdateSpy).toHaveBeenCalledWith(30, items[0]);
+    });
+
+    it('preserves two-stream Mediasite subframe items on parent LMS hash/tracking updates and prunes on course route change', async () => {
+      const tabId = 77;
+      await mediaStore.clearTabMedia(tabId);
+      const localSniffer = new MediaSniffer();
+      const sendMessageMock = chrome.tabs.sendMessage as ReturnType<typeof vi.fn>;
+      sendMessageMock.mockRejectedValueOnce(new Error('Could not establish connection. Receiving end does not exist.'));
+
+      const canvasUrl = 'https://canvas.university.edu/courses/101/modules/items/501';
+      const iframeUrl = 'https://mediasite.university.edu/Mediasite/Play/11112222333344445555666677778888';
+      const report: MediasiteReport = {
+        type: 'mediasiteOptions',
+        pageUrl: iframeUrl,
+        payload: {
+          Presentation: {
+            Id: '11112222333344445555666677778888',
+            Title: 'Embedded Biology Lecture',
+            Duration: 1800000,
+            Streams: [
+              {
+                StreamType: 0,
+                VideoUrls: [{ Location: 'https://cdn.mediasite.university.edu/bio/camera.m3u8' }],
+              },
+              {
+                StreamType: 1,
+                VideoUrls: [{ Location: 'https://cdn.mediasite.university.edu/bio/slides.m3u8' }],
+              },
+            ],
+          },
+        },
+      };
+
+      const sender = {
+        frameId: 5,
+        tab: {
+          id: tabId,
+          url: canvasUrl,
+          title: 'BIO 101 - Week 5',
+        },
+      } as chrome.runtime.MessageSender;
+
+      await localSniffer.handleContentReport(tabId, report, sender);
+
+      const stored = (await mediaStore.getTabMedia(tabId)) as StoredMediaItem[];
+      expect(stored).toHaveLength(2);
+      for (const item of stored) {
+        expect(item.pageUrl).toBe(iframeUrl);
+        expect(item.tabUrl).toBe(canvasUrl);
+        expect(item.frameId).toBe(5);
+      }
+
+      // Parent LMS page updates hash fragment and tracking query on the same route: both items survive.
+      await localSniffer.onTabUpdated(tabId, { url: `${canvasUrl}#transcript` }, {
+        url: `${canvasUrl}#transcript`,
+      } as chrome.tabs.Tab);
+      expect(await mediaStore.getTabMedia(tabId)).toHaveLength(2);
+      expect(sendMessageMock).not.toHaveBeenCalled();
+
+      await localSniffer.onTabUpdated(tabId, { url: `${canvasUrl}?utm_source=canvas_nav#transcript` }, {
+        url: `${canvasUrl}?utm_source=canvas_nav#transcript`,
+      } as chrome.tabs.Tab);
+      expect(await mediaStore.getTabMedia(tabId)).toHaveLength(2);
+      expect(sendMessageMock).not.toHaveBeenCalled();
+
+      // Navigating the parent LMS tab to a different course page prunes old embedded items and notifies content scripts.
+      const nextCanvasUrl = 'https://canvas.university.edu/courses/101/modules/items/502';
+      await localSniffer.onTabUpdated(tabId, { url: nextCanvasUrl }, { url: nextCanvasUrl } as chrome.tabs.Tab);
+      expect(await mediaStore.getTabMedia(tabId)).toHaveLength(0);
+      expect(sendMessageMock).toHaveBeenCalledWith(tabId, {
+        type: 'mediasiteRouteChanged',
+        url: nextCanvasUrl,
+      });
+
+      await mediaStore.clearTabMedia(tabId);
+    });
+
+    it('falls back to chrome.tabs.get(tabId) to populate tabUrl when sender.tab.url is absent', async () => {
+      const tabId = 78;
+      await mediaStore.clearTabMedia(tabId);
+      const localSniffer = new MediaSniffer();
+      const canvasUrl = 'https://canvas.university.edu/courses/202/pages/week-1';
+      const iframeUrl = 'https://mediasite.university.edu/Mediasite/Play/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+      (chrome.tabs.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: tabId,
+        url: canvasUrl,
+        title: 'CS 202',
+      });
+
+      await localSniffer.handleContentReport(
+        tabId,
+        {
+          type: 'mediasiteOptions',
+          pageUrl: iframeUrl,
+          payload: {
+            Presentation: {
+              Id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              Title: 'CS 202 Lecture 1',
+              Streams: [
+                { StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.university.edu/cs202/cam.m3u8' }] },
+              ],
+            },
+          },
+        },
+        { frameId: 3 } as chrome.runtime.MessageSender,
+      );
+
+      const stored = (await mediaStore.getTabMedia(tabId)) as StoredMediaItem[];
+      expect(stored).toHaveLength(1);
+      expect(stored[0]?.pageUrl).toBe(iframeUrl);
+      expect(stored[0]?.tabUrl).toBe(canvasUrl);
+
+      await localSniffer.onTabUpdated(tabId, { url: `${canvasUrl}#notes` }, {
+        url: `${canvasUrl}#notes`,
+      } as chrome.tabs.Tab);
+      expect(await mediaStore.getTabMedia(tabId)).toHaveLength(1);
+
+      await mediaStore.clearTabMedia(tabId);
     });
   });
 
