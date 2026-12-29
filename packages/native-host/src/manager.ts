@@ -223,9 +223,20 @@ export class TaskManager {
       const id = job.req.taskId;
       if (job.state !== 'queued' || this.running.has(id)) continue;
       const pendingCleanup = this.taskCleanups.get(id);
-      const startRun = pendingCleanup ? pendingCleanup.catch(() => {}).then(() => job.run()) : job.run();
-      const run = startRun.finally(() => {
-        this.running.delete(id);
+      const startRun = pendingCleanup
+        ? pendingCleanup
+            .catch(() => {})
+            .then(() => {
+              if (this.shuttingDown || this.jobs.get(id) !== job || job.state !== 'queued') {
+                return;
+              }
+              return job.run();
+            })
+        : job.run();
+      const run: Promise<void> = startRun.finally(() => {
+        if (this.running.get(id) === run) {
+          this.running.delete(id);
+        }
         this.schedule();
       });
       // DownloadJob.run never rejects by contract; keep an unexpected rejection from becoming unhandled.

@@ -313,6 +313,7 @@ export class DownloadJob {
 
   /** Runs the whole pipeline. Never rejects; outcome is reflected in `info.state`. */
   async run(): Promise<void> {
+    if (this.state === 'cancelled') return;
     // A queued job may run again after pause/stop; never carry stale lifecycle flags into a new run.
     this.abortReason = undefined;
     this.stopped = false;

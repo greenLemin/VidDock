@@ -544,6 +544,11 @@ seg_init_0.ts
       await run;
       expect(job.state).toBe('cancelled');
       expect(downloadSpy).not.toHaveBeenCalled();
+
+      // Re-invoking run() on a cancelled job must remain a no-op.
+      await job.run();
+      expect(job.state).toBe('cancelled');
+      expect(downloadSpy).not.toHaveBeenCalled();
     } finally {
       downloadSpy.mockRestore();
       fs.rmSync(tmpDir, { recursive: true, force: true });
