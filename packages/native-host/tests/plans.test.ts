@@ -582,4 +582,55 @@ video_1080p.m3u8`;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('planTrack keeps single-rendition HLS media playlists and direct MP4 tracks as muxed when labels contain mic, audio, or sound', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viddock-label-regex-'));
+    const mediaPlaylist = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+seg0.ts
+#EXT-X-ENDLIST`;
+    const mockClient = {
+      getText: async (url: string) => ({ text: mediaPlaylist, finalUrl: url }),
+    } as unknown as HttpClient;
+    const ctx: PlanContext = {
+      client: mockClient,
+      workDir: tmpDir,
+      signal: new AbortController().signal,
+      trackIndex: 0,
+    };
+
+    try {
+      const labels = [
+        'Economics 101 - Slides',
+        'Audio Engineering 101 - Slides',
+        'Sound Design Lecture',
+        'Academic Writing Seminar',
+      ];
+      for (const label of labels) {
+        const hlsPlan = await planTrack({ type: 'hls', url: 'https://example.com/slides.m3u8', label }, ctx);
+        expect(hlsPlan.streams).toHaveLength(1);
+        expect(hlsPlan.streams[0]!.kind, `HLS label: ${label}`).toBe('muxed');
+
+        const directPlan = await planTrack({ type: 'direct', url: 'https://example.com/slides.mp4', label }, ctx);
+        expect(directPlan.streams).toHaveLength(1);
+        expect(directPlan.streams[0]!.kind, `Direct label: ${label}`).toBe('muxed');
+      }
+
+      // Explicit audioOnly still classifies as audio
+      const explicitHlsAudio = await planTrack(
+        { type: 'hls', url: 'https://example.com/slides.m3u8', label: 'Economics 101 - Slides', audioOnly: true },
+        ctx,
+      );
+      expect(explicitHlsAudio.streams[0]!.kind).toBe('audio');
+
+      const explicitDirectAudio = await planTrack(
+        { type: 'direct', url: 'https://example.com/slides.mp4', label: 'Economics 101 - Slides', audioOnly: true },
+        ctx,
+      );
+      expect(explicitDirectAudio.streams[0]!.kind).toBe('audio');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
