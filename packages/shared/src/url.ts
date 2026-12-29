@@ -33,6 +33,7 @@ const ALWAYS_VOLATILE_PARAMS = new Set([
   'policy',
   'key-pair-id',
   '__gda__',
+  'playbackticket',
   'range',
   'bytestart',
   'byteend',

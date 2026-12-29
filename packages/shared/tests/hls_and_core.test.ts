@@ -514,6 +514,24 @@ describe('URL and Classification helpers (packages/shared/src/url.ts)', () => {
     expect(dedupeKey('https://example.com/video.mp4?b=2&a=2&a=1')).toBe('https://example.com/video.mp4?a=1&a=2&b=2');
   });
 
+  it('dedupeKey strips rotating PlaybackTicket across case variants while keeping semantic params', () => {
+    const u1 = 'https://media.university.edu/Mediasite/Media/cam.m3u8?PlaybackTicket=ticket-aaa-111&stream=0';
+    const u2 = 'https://media.university.edu/Mediasite/Media/cam.m3u8?stream=0&playbackticket=ticket-bbb-222';
+    const u3 = 'https://media.university.edu/Mediasite/Media/cam.m3u8?PLAYBACKTICKET=ticket-ccc-333&stream=1';
+    expect(dedupeKey(u1)).toBe(dedupeKey(u2));
+    expect(dedupeKey(u1)).toBe('https://media.university.edu/Mediasite/Media/cam.m3u8?stream=0');
+    expect(dedupeKey(u1)).not.toBe(dedupeKey(u3));
+  });
+
+  it('routeKey strips rotating PlaybackTicket across case variants while keeping meaningful params', () => {
+    const r1 = 'https://portal.edu/Mediasite/Play/abc123?PlaybackTicket=ticket-aaa-111&catalog=fall';
+    const r2 = 'https://portal.edu/Mediasite/Play/abc123?catalog=fall&playbackticket=ticket-bbb-222';
+    const r3 = 'https://portal.edu/Mediasite/Play/abc123?catalog=spring&PLAYBACKTICKET=ticket-ccc-333';
+    expect(routeKey(r1)).toBe(routeKey(r2));
+    expect(routeKey(r1)).toBe('https://portal.edu/Mediasite/Play/abc123?catalog=fall');
+    expect(routeKey(r1)).not.toBe(routeKey(r3));
+  });
+
   it('routeKey normalizes query-only SPA mutations and ignores tracking params', () => {
     expect(routeKey('https://portal.edu/watch/video-new?t=10')).toBe(
       routeKey('https://portal.edu/watch/video-new?t=30'),

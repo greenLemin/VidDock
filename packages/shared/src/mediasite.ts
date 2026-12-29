@@ -68,6 +68,30 @@ export function deriveHlsFromSmooth(url: string): string {
   return `${base}(format=m3u8-aapl)`;
 }
 
+function resolveMediaUrl(raw: unknown, pageUrl: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const base = pageUrl.trim() || undefined;
+  const parsed = parseUrl(trimmed) ?? (base ? parseUrl(trimmed, base) : undefined);
+  if (!parsed) return undefined;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  return parsed.toString();
+}
+
+function parseStreamType(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || !/^-?\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function streamLabel(index: number, total: number, streamType: number | undefined, slides: boolean): string {
   if (slides) return 'Slides';
   if (total <= 1) return 'Presentation video';
@@ -138,8 +162,9 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
     ];
 
     for (const v of candidateUrls) {
-      const loc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
-      if (!loc || !parseUrl(loc)) continue;
+      const rawLoc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
+      const loc = resolveMediaUrl(rawLoc, pageUrl);
+      if (!loc) continue;
       let mime = typeof v === 'object' && v ? String(v.MimeType ?? '') : '';
       if (!mime && isAudioUrlOrMime(undefined, loc)) {
         mime = 'audio/mp4';
@@ -169,7 +194,7 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
     const slidesOnly = urls.length === 0 && hasSlides;
     if (urls.length === 0 && !slidesOnly) return;
 
-    let streamType = typeof s?.StreamType === 'number' ? s.StreamType : undefined;
+    let streamType = parseStreamType(s?.StreamType);
     if (
       streamType === undefined &&
       (urls.some((u) => isAudioUrlOrMime(u.mimeType, u.url)) || (s?.AudioUrls && s.AudioUrls.length > 0))
@@ -195,8 +220,9 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
   if (candidatePresAudio.length > 0) {
     const presAudioUrls: MediasiteMediaUrl[] = [];
     for (const v of candidatePresAudio) {
-      const loc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
-      if (!loc || !parseUrl(loc)) continue;
+      const rawLoc = typeof v === 'string' ? v : typeof v?.Location === 'string' ? v.Location : undefined;
+      const loc = resolveMediaUrl(rawLoc, pageUrl);
+      if (!loc) continue;
       const mime = typeof v === 'object' && v ? String(v.MimeType ?? 'audio/mp4') : 'audio/mp4';
       const kind = kindFromMime(mime, loc) ?? 'direct';
       presAudioUrls.push({
@@ -258,8 +284,9 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
 
   const captions: MediasiteCaption[] = [];
   for (const t of Array.isArray(pres.Transcripts) ? pres.Transcripts : []) {
-    const url = typeof t?.Url === 'string' ? t.Url : typeof t?.Location === 'string' ? t.Location : undefined;
-    if (url && parseUrl(url)) {
+    const rawUrl = typeof t?.Url === 'string' ? t.Url : typeof t?.Location === 'string' ? t.Location : undefined;
+    const url = resolveMediaUrl(rawUrl, pageUrl);
+    if (url) {
       captions.push({ url, language: t?.Language ?? t?.LanguageCode, label: t?.Name ?? t?.Language ?? 'Captions' });
     }
   }
