@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MediasiteReport } from '@viddock/shared';
 import { extractBalancedJson, initMediasiteDetector, MediasiteDetector } from '../src/content/mediasite_detector.ts';
 
 describe('apps/extension: mediasite_detector.ts', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (globalThis as Record<string, unknown>).chrome;
+  });
   describe('extractBalancedJson', () => {
     it('extracts balanced JSON objects with nested braces and escaped quotes', () => {
       const text =
@@ -204,6 +208,209 @@ describe('apps/extension: mediasite_detector.ts', () => {
 
       const second = initMediasiteDetector(mockWin);
       expect(second).toBe(first);
+    });
+
+    it('resets and reports Lecture 2 on SPA history.pushState after Lecture 1 was reported', () => {
+      vi.useFakeTimers();
+
+      const navListeners = new Map<string, Set<() => void>>();
+      const runtimeListeners = new Set<(msg: unknown) => void>();
+      (globalThis as Record<string, unknown>).chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn: (msg: unknown) => void) => runtimeListeners.add(fn),
+            removeListener: (fn: (msg: unknown) => void) => runtimeListeners.delete(fn),
+          },
+        },
+      };
+
+      const locationState = { href: 'https://university.edu/Mediasite/Play/11111111111111111111111111111111' };
+      let currentScript = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: '11111111111111111111111111111111',
+          Title: 'Lecture 1',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/lec1.m3u8' }] }],
+        },
+      })} };`;
+
+      const mockDoc = {
+        readyState: 'complete',
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' && currentScript ? [{ textContent: currentScript }] : []),
+      } as unknown as Document;
+
+      const mockWin = {
+        location: locationState,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setInterval: (fn: () => void, ms: number) => globalThis.setInterval(fn, ms),
+        clearInterval: (id: number) => globalThis.clearInterval(id),
+        navigation: {
+          addEventListener: (event: string, fn: () => void) => {
+            if (!navListeners.has(event)) navListeners.set(event, new Set());
+            navListeners.get(event)!.add(fn);
+          },
+          removeEventListener: (event: string, fn: () => void) => {
+            navListeners.get(event)?.delete(fn);
+          },
+        },
+      } as unknown as Window;
+
+      const reports: MediasiteReport[] = [];
+      const detector = new MediasiteDetector((r) => reports.push(r), mockDoc, mockWin);
+      detector.start();
+
+      expect(detector.isReported()).toBe(true);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]?.pageUrl).toContain('11111111111111111111111111111111');
+
+      // Simulate history.pushState to Lecture 2 -> navigation currententrychange fires
+      locationState.href = 'https://university.edu/Mediasite/Play/22222222222222222222222222222222';
+      currentScript = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: '22222222222222222222222222222222',
+          Title: 'Lecture 2',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/lec2.m3u8' }] }],
+        },
+      })} };`;
+
+      for (const listener of navListeners.get('currententrychange') ?? []) {
+        listener();
+      }
+      vi.advanceTimersByTime(250);
+
+      expect(detector.isReported()).toBe(true);
+      expect(reports).toHaveLength(2);
+      expect(reports[1]?.pageUrl).toContain('22222222222222222222222222222222');
+
+      // Also verify background-pushed mediasiteRouteChanged message re-arms for Lecture 3
+      locationState.href = 'https://university.edu/Mediasite/Play/33333333333333333333333333333333';
+      currentScript = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: '33333333333333333333333333333333',
+          Title: 'Lecture 3',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/lec3.m3u8' }] }],
+        },
+      })} };`;
+
+      for (const listener of runtimeListeners) {
+        listener({ type: 'mediasiteRouteChanged', url: locationState.href });
+      }
+      vi.advanceTimersByTime(250);
+
+      expect(reports).toHaveLength(3);
+      expect(reports[2]?.pageUrl).toContain('33333333333333333333333333333333');
+
+      detector.stop();
+      expect(runtimeListeners.size).toBe(0);
+      expect(navListeners.get('currententrychange')?.size ?? 0).toBe(0);
+    });
+
+    it('re-arms after 20 rescan ticks (40s) on a Mediasite catalog when navigating to a lecture via pushState', () => {
+      vi.useFakeTimers();
+
+      const runtimeListeners = new Set<(msg: unknown) => void>();
+      (globalThis as Record<string, unknown>).chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn: (msg: unknown) => void) => runtimeListeners.add(fn),
+            removeListener: (fn: (msg: unknown) => void) => runtimeListeners.delete(fn),
+          },
+        },
+      };
+
+      const locationState = { href: 'https://university.edu/Mediasite/Catalog/Full/catalog123' };
+      let currentScript = '';
+
+      const mockDoc = {
+        readyState: 'complete',
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel === 'script' && currentScript ? [{ textContent: currentScript }] : []),
+      } as unknown as Document;
+
+      const setIntervalSpy = vi.fn((fn: () => void, ms: number) => globalThis.setInterval(fn, ms));
+      const clearIntervalSpy = vi.fn((id: number) => globalThis.clearInterval(id));
+
+      const mockWin = {
+        location: locationState,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setInterval: setIntervalSpy,
+        clearInterval: clearIntervalSpy,
+      } as unknown as Window;
+
+      const reports: MediasiteReport[] = [];
+      const detector = new MediasiteDetector((r) => reports.push(r), mockDoc, mockWin);
+      detector.start();
+
+      // Advance past 20 rescan ticks (40 seconds): detector stops polling on the catalog page.
+      vi.advanceTimersByTime(42_000);
+      expect(reports).toHaveLength(0);
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+
+      // Student clicks a lecture via history.pushState; background pushes mediasiteRouteChanged.
+      locationState.href = 'https://university.edu/Mediasite/Play/44444444444444444444444444444444';
+      for (const listener of runtimeListeners) {
+        listener({ type: 'mediasiteRouteChanged', url: locationState.href });
+      }
+      // Observation restarted for the new lecture route.
+      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+
+      // Player hydrates its script config 1.5 seconds after route change.
+      vi.advanceTimersByTime(1500);
+      currentScript = `window.MediasitePlayerConfiguration = { GetPlayerOptions: ${JSON.stringify({
+        Presentation: {
+          Id: '44444444444444444444444444444444',
+          Title: 'Catalog Lecture',
+          Streams: [{ StreamType: 0, VideoUrls: [{ Location: 'https://cdn.mediasite.com/cat-lec.m3u8' }] }],
+        },
+      })} };`;
+      vi.advanceTimersByTime(1000);
+
+      expect(detector.isReported()).toBe(true);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]?.pageUrl).toContain('44444444444444444444444444444444');
+
+      detector.stop();
+    });
+
+    it('stays idle on non-Mediasite pages when SPA route changes occur', () => {
+      const navListeners = new Map<string, Set<() => void>>();
+      const setIntervalSpy = vi.fn();
+      const locationState = { href: 'https://example.com/page-1' };
+
+      const mockDoc = {
+        readyState: 'complete',
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      } as unknown as Document;
+
+      const mockWin = {
+        location: locationState,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setInterval: setIntervalSpy,
+        navigation: {
+          addEventListener: (event: string, fn: () => void) => {
+            if (!navListeners.has(event)) navListeners.set(event, new Set());
+            navListeners.get(event)!.add(fn);
+          },
+          removeEventListener: (event: string, fn: () => void) => {
+            navListeners.get(event)?.delete(fn);
+          },
+        },
+      } as unknown as Window;
+
+      const detector = new MediasiteDetector(undefined, mockDoc, mockWin);
+      detector.start();
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+
+      locationState.href = 'https://example.com/page-2';
+      for (const listener of navListeners.get('currententrychange') ?? []) {
+        listener();
+      }
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      detector.stop();
     });
   });
 });

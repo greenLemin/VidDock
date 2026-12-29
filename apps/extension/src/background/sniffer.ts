@@ -18,6 +18,7 @@ import {
   kindFromMime,
   parseHls,
   parsePlayerOptions,
+  routeKey,
   sanitizeFilename,
   sanitizeThumbnailUrl,
 } from '@viddock/shared';
@@ -170,6 +171,34 @@ async function fetchWithTimeout(
 export class MediaSniffer {
   /** In-flight requests are per tab so the same stream in two tabs is detected in both. */
   private processingUrls = new Set<string>();
+  /** Last canonical top-level route seen per tab, used to push SPA resets only on route changes. */
+  private lastTabRoutes = new Map<number, string>();
+
+  private seedTabRoute(tabId: number, url: string | undefined): void {
+    if (tabId <= 0 || !url || this.lastTabRoutes.has(tabId)) return;
+    const route = routeKey(url);
+    if (route) this.lastTabRoutes.set(tabId, route);
+  }
+
+  private notifyMediasiteRouteChanged(tabId: number, url: string): void {
+    if (typeof chrome === 'undefined' || typeof chrome.tabs?.sendMessage !== 'function') return;
+    try {
+      void Promise.resolve(chrome.tabs.sendMessage(tabId, { type: 'mediasiteRouteChanged', url })).catch(() => {});
+    } catch {}
+  }
+
+  private async resolveTabUrl(tabId: number, sender?: chrome.runtime.MessageSender): Promise<string | undefined> {
+    const senderUrl = sender?.tab?.url?.trim();
+    if (senderUrl) return senderUrl;
+    try {
+      if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+        const tab = await chrome.tabs.get(tabId);
+        const tabUrl = tab?.url?.trim();
+        if (tabUrl) return tabUrl;
+      }
+    } catch {}
+    return undefined;
+  }
 
   onTabUpdated = async (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, _tab: chrome.tabs.Tab): Promise<void> => {
     if (tabId <= 0) return;
@@ -178,14 +207,24 @@ export class MediaSniffer {
     // them would also discard a snapshot a caller deliberately seeded for diagnostics/verification.
     if (url.startsWith('chrome-extension://')) return;
     if (changeInfo.status === 'loading') {
+      this.lastTabRoutes.delete(tabId);
       await mediaStore.clearTabMedia(tabId);
     } else if (changeInfo.url) {
+      const nextRoute = routeKey(changeInfo.url);
+      const prevRoute = this.lastTabRoutes.get(tabId);
+      if (nextRoute) this.lastTabRoutes.set(tabId, nextRoute);
       await mediaStore.pruneStaleRouteMedia(tabId, changeInfo.url);
+      if (nextRoute && nextRoute !== prevRoute) {
+        this.notifyMediasiteRouteChanged(tabId, changeInfo.url);
+      }
+    } else if (changeInfo.status === 'complete' && _tab?.url) {
+      this.seedTabRoute(tabId, _tab.url);
     }
   };
 
   onTabRemoved = async (tabId: number): Promise<void> => {
     if (tabId <= 0) return;
+    this.lastTabRoutes.delete(tabId);
     await mediaStore.clearTabMedia(tabId);
   };
 
@@ -328,7 +367,7 @@ export class MediaSniffer {
     if (report.type === 'domMedia') {
       await this.handleDomReport(tabId, report, sender);
     } else if (report.type === 'mediasiteOptions') {
-      await this.handleMediasiteReport(tabId, report, sender?.frameId);
+      await this.handleMediasiteReport(tabId, report, sender);
     } else if (report.type === 'MEDIA_DETECTED') {
       await this.handleMediaDetectedReport(tabId, report, sender);
     }
@@ -525,10 +564,14 @@ export class MediaSniffer {
       }
       const json = await readManifestJson(response);
       let pageUrl = optionsUrl;
+      let tabUrl: string | undefined;
       try {
         if (typeof chrome !== 'undefined' && chrome.tabs) {
           const tab = await chrome.tabs.get(tabId);
-          if (tab?.url) pageUrl = tab.url;
+          if (tab?.url) {
+            pageUrl = tab.url;
+            tabUrl = tab.url;
+          }
         }
       } catch {}
 
@@ -539,7 +582,12 @@ export class MediaSniffer {
           pageUrl,
           payload: json,
         },
-        frameId,
+        frameId !== undefined || tabUrl
+          ? ({
+              frameId,
+              tab: tabUrl ? ({ url: tabUrl } as chrome.tabs.Tab) : undefined,
+            } as chrome.runtime.MessageSender)
+          : undefined,
       );
     } catch {
     } finally {
@@ -553,6 +601,8 @@ export class MediaSniffer {
     sender?: chrome.runtime.MessageSender,
   ): Promise<void> {
     if (tabId <= 0) return;
+    const tabUrl = await this.resolveTabUrl(tabId, sender);
+    if (tabUrl) this.seedTabRoute(tabId, tabUrl);
     const rawMedia = report.media as unknown;
     const mediaItems: DetectedMediaItem[] = Array.isArray(rawMedia)
       ? rawMedia
@@ -622,6 +672,7 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (sender?.frameId !== undefined) (item as StoredMediaItem).frameId = sender.frameId;
+      if (tabUrl) (item as StoredMediaItem).tabUrl = tabUrl;
 
       await mediaStore.addMediaItem(item);
     }
@@ -634,20 +685,31 @@ export class MediaSniffer {
   ): Promise<void> {
     if (tabId <= 0) return;
     let pageTitle = report.ogTitle || report.pageTitle;
-    let pageUrl = report.pageUrl || sender?.tab?.url || '';
+    let tabUrl = sender?.tab?.url?.trim() || undefined;
+    let pageUrl = report.pageUrl || tabUrl || '';
     const isGenericTitle = !pageTitle || pageTitle === 'Web Video' || pageTitle === 'Player' || pageTitle === 'player';
+    const needsTabTitle = ((sender?.frameId && sender.frameId !== 0) || isGenericTitle) && !sender?.tab?.title;
+
+    let fetchedTab: chrome.tabs.Tab | undefined;
+    if ((!tabUrl || needsTabTitle) && typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+      try {
+        fetchedTab = await chrome.tabs.get(tabId);
+      } catch {}
+    }
+
+    if (!tabUrl && fetchedTab?.url?.trim()) {
+      tabUrl = fetchedTab.url.trim();
+    }
+    if (!pageUrl && tabUrl) {
+      pageUrl = tabUrl;
+    }
+    if (tabUrl) this.seedTabRoute(tabId, tabUrl);
 
     if ((sender?.frameId && sender.frameId !== 0) || isGenericTitle) {
       if (sender?.tab?.title) {
         pageTitle = sender.tab.title;
-      } else {
-        try {
-          if (typeof chrome !== 'undefined' && chrome.tabs) {
-            const tab = await chrome.tabs.get(tabId);
-            if (tab?.title) pageTitle = tab.title;
-            if (!pageUrl && tab?.url) pageUrl = tab.url;
-          }
-        } catch {}
+      } else if (fetchedTab?.title) {
+        pageTitle = fetchedTab.title;
       }
     }
     pageTitle = pageTitle || 'Web Video';
@@ -710,15 +772,24 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (sender?.frameId !== undefined) (item as StoredMediaItem).frameId = sender.frameId;
+      if (tabUrl) (item as StoredMediaItem).tabUrl = tabUrl;
 
       await mediaStore.addMediaItem(item);
     }
   }
 
-  private async handleMediasiteReport(tabId: number, report: MediasiteReport, frameId?: number): Promise<void> {
+  private async handleMediasiteReport(
+    tabId: number,
+    report: MediasiteReport,
+    sender?: chrome.runtime.MessageSender,
+  ): Promise<void> {
     if (tabId <= 0) return;
     const pres = parsePlayerOptions(report.payload, report.pageUrl);
     if (!pres || pres.streams.length === 0) return;
+
+    const tabUrl = await this.resolveTabUrl(tabId, sender);
+    if (tabUrl) this.seedTabRoute(tabId, tabUrl);
+    const frameId = sender?.frameId;
 
     const groupId = isSafeMediaId(pres.presentationId)
       ? pres.presentationId
@@ -775,6 +846,7 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (frameId !== undefined) (item as StoredMediaItem).frameId = frameId;
+      if (tabUrl) (item as StoredMediaItem).tabUrl = tabUrl;
 
       await mediaStore.addMediaItem(item);
     }
