@@ -18,6 +18,7 @@ interface MockElement {
   textContent: string;
   title: string;
   disabled?: boolean;
+  checked?: boolean;
   value?: string;
   selected?: boolean;
   style: Record<string, string>;
@@ -58,7 +59,12 @@ function matchesSelector(el: MockElement, sel: string): boolean {
     }
   }
   if (sel.startsWith('#')) return el.id === sel.slice(1);
-  if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+  if (sel.startsWith('.')) {
+    return sel
+      .slice(1)
+      .split('.')
+      .every((c) => el.classList.contains(c));
+  }
   if (sel.includes('.')) {
     const [tag, ...classes] = sel.split('.');
     if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
@@ -1154,5 +1160,441 @@ describe('Popup Controller & Host Warning Tests', () => {
 
     const stored = await chrome.storage.local.get('hasSeenOnboarding');
     expect(stored.hasSeenOnboarding).toBe(true);
+  });
+
+  it('migrates quality, subtitle, layout, and unchecked batch state when a single Mediasite item becomes grouped', async () => {
+    const controller = new PopupController();
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 'task-1' } } as never);
+
+    const makeCameraItem = (groupId?: string): MediaItem => ({
+      id: 'ms-cam',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-1',
+      url: 'https://cdn.example.edu/cam/master.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      ...(groupId ? { groupId } : {}),
+      title: 'CS101 Lecture 1 - Primary video',
+      trackLabel: 'Camera',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', height: 1080, ref: 'https://cdn.example.edu/cam/1080.m3u8' },
+        { id: 'q720', label: '720p', height: 720, ref: 'https://cdn.example.edu/cam/720.m3u8' },
+      ],
+      audioTracks: [],
+      subtitles: [
+        { id: 'sub-en', label: 'English', language: 'en', format: 'vtt', url: 'https://cdn.example.edu/en.vtt' },
+        { id: 'sub-es', label: 'Spanish', language: 'es', format: 'vtt', url: 'https://cdn.example.edu/es.vtt' },
+      ],
+      detectedAt: Date.now(),
+    });
+
+    const otherItem: MediaItem = {
+      id: 'other-1',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-1',
+      url: 'https://cdn.example.edu/other.mp4',
+      kind: 'direct',
+      source: 'network',
+      title: 'Intro Clip',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [{ id: 'q0', label: 'Default', ref: 'https://cdn.example.edu/other.mp4' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const internal = controller as unknown as {
+      state: Partial<PopupState>;
+      renderMediaList: (force?: boolean) => void;
+      selectedQualities: Map<string, string>;
+      selectedSubtitles: Map<string, string>;
+      selectedLayouts: Map<string, string>;
+      selectedItemIds: Set<string>;
+      unselectedItemIds: Set<string>;
+    };
+
+    internal.state = {
+      items: [makeCameraItem(), otherItem],
+      tasks: [],
+      native: { connected: true, version: '1.0.0', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: {
+        preferredQuality: 'best',
+        subtitleMode: 'all',
+        dualStreamLayout: 'side-by-side',
+      } as unknown as PopupState['settings'],
+    };
+
+    internal.renderMediaList(true);
+
+    const mediaList = elements.get('media-list')!;
+    const singleCard = mediaList.querySelector('[data-item-id="ms-cam"]')!;
+    expect(singleCard).not.toBeNull();
+
+    // Choose non-default quality, subtitle, layout, and uncheck batch checkbox under item.id
+    const qualitySelect = singleCard.querySelector('[data-focus-key="quality"]')!;
+    qualitySelect.value = 'q720';
+    qualitySelect.dispatchEvent({ type: 'change' });
+
+    const subtitleSelect = singleCard.querySelector('[data-focus-key="subtitle"]')!;
+    subtitleSelect.value = 'sub-en';
+    subtitleSelect.dispatchEvent({ type: 'change' });
+
+    const pipBtn = singleCard.querySelector('[data-layout="pip"]')!;
+    pipBtn.click!();
+
+    const checkbox = singleCard.querySelector('.media-select-checkbox')!;
+    checkbox.checked = false;
+    checkbox.dispatchEvent({ type: 'change' });
+
+    expect(internal.selectedQualities.get('ms-cam')).toBe('q720');
+    expect(internal.selectedSubtitles.get('ms-cam')).toBe('sub-en');
+    expect(internal.selectedLayouts.get('ms-cam')).toBe('pip');
+    expect(internal.unselectedItemIds.has('ms-cam')).toBe(true);
+
+    // Late slides stream arrives and both streams now share groupId 'pres-1'
+    const slidesItem: MediaItem = {
+      id: 'ms-slides',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-1',
+      url: 'https://cdn.example.edu/slides/master.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-1',
+      title: 'CS101 Lecture 1 - Slides',
+      trackLabel: 'Slides',
+      hasVideo: true,
+      hasAudio: false,
+      qualities: [{ id: 'q1080', label: '1080p', height: 1080, ref: 'https://cdn.example.edu/slides/1080.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    internal.state = {
+      ...internal.state,
+      items: [makeCameraItem('pres-1'), slidesItem, otherItem],
+    };
+    internal.renderMediaList(true);
+
+    // Member keys were migrated to groupId and removed
+    expect(internal.selectedQualities.has('ms-cam')).toBe(false);
+    expect(internal.selectedSubtitles.has('ms-cam')).toBe(false);
+    expect(internal.selectedLayouts.has('ms-cam')).toBe(false);
+    expect(internal.unselectedItemIds.has('ms-cam')).toBe(false);
+    expect(internal.selectedQualities.get('pres-1')).toBe('q720');
+    expect(internal.selectedSubtitles.get('pres-1')).toBe('sub-en');
+    expect(internal.selectedLayouts.get('pres-1')).toBe('pip');
+    expect(internal.unselectedItemIds.has('pres-1')).toBe(true);
+    expect(internal.selectedItemIds.has('pres-1')).toBe(false);
+
+    const groupCard = mediaList.querySelector('.mediasite-card')!;
+    expect(groupCard).not.toBeNull();
+    expect(groupCard.querySelector('.media-select-checkbox')?.checked).toBe(false);
+    expect(
+      groupCard
+        .querySelector('[data-focus-key="quality"]')
+        ?.querySelectorAll('option')
+        .find((opt) => opt.selected)?.value,
+    ).toBe('q720');
+    expect(
+      groupCard
+        .querySelector('[data-focus-key="subtitle"]')
+        ?.querySelectorAll('option')
+        .find((opt) => opt.selected)?.value,
+    ).toBe('sub-en');
+    expect(groupCard.querySelector('.segment-btn.active')?.getAttribute('data-layout')).toBe('pip');
+
+    // Batch downloadAll respects unchecked group and only downloads other-1
+    await controller.downloadAll();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'startDownload',
+        params: expect.objectContaining({ itemId: 'other-1' }),
+      }),
+    );
+
+    // Direct Download Presentation click sends migrated quality, subtitle, and layout
+    sendSpy.mockClear();
+    const downloadBtn = groupCard.querySelector('button.btn-primary')!;
+    downloadBtn.click!();
+    await vi.waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'ms-cam',
+        qualityId: 'q720',
+        selectedQuality: 'q720',
+        layout: 'pip',
+        selectedSubtitles: 'sub-en',
+        subtitleIds: ['sub-en'],
+      }),
+    });
+
+    controller.dispose();
+  });
+
+  it('preserves existing groupId choices, prefers primaryItem, keeps mixed batch selections checked, and validates migrated subtitles', async () => {
+    const controller = new PopupController();
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 'task-2' } } as never);
+
+    const primaryVideo: MediaItem = {
+      id: 'ms-primary',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-2',
+      url: 'https://cdn.example.edu/p/master.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-2',
+      title: 'Biology - Primary video',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', height: 1080, ref: 'https://cdn.example.edu/p/1080.m3u8' },
+        { id: 'q720', label: '720p', height: 720, ref: 'https://cdn.example.edu/p/720.m3u8' },
+      ],
+      audioTracks: [],
+      subtitles: [
+        { id: 'sub-en', label: 'English', language: 'en', format: 'vtt', url: 'https://cdn.example.edu/en.vtt' },
+      ],
+      detectedAt: Date.now(),
+    };
+
+    const secondaryAudio: MediaItem = {
+      id: 'ms-secondary',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-2',
+      url: 'https://cdn.example.edu/s/master.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-2',
+      title: 'Biology - Audio',
+      hasVideo: false,
+      hasAudio: true,
+      qualities: [{ id: 'q720', label: '720p', height: 720, ref: 'https://cdn.example.edu/s/720.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    const internal = controller as unknown as {
+      state: Partial<PopupState>;
+      renderMediaList: (force?: boolean) => void;
+      downloadMediasiteGroup: (groupId: string, items: MediaItem[]) => Promise<{ ok: boolean; error?: string }>;
+      selectedQualities: Map<string, string>;
+      selectedSubtitles: Map<string, string>;
+      selectedLayouts: Map<string, string>;
+      selectedItemIds: Set<string>;
+      unselectedItemIds: Set<string>;
+    };
+
+    internal.state = {
+      items: [secondaryAudio, primaryVideo],
+      tasks: [],
+      native: { connected: true, version: '1.0.0', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: {
+        preferredQuality: 'best',
+        subtitleMode: 'all',
+        dualStreamLayout: 'side-by-side',
+      } as unknown as PopupState['settings'],
+    };
+
+    // Group already has layout 'separate'; secondary has 'pip'; primary has quality 'q720' vs secondary 'q1080';
+    // primary has stale subtitle track ID 'sub-fr' absent from primaryItem.subtitles;
+    // primary is checked while secondary is unchecked -> group should remain selected.
+    internal.selectedLayouts.set('pres-2', 'separate');
+    internal.selectedLayouts.set('ms-secondary', 'pip');
+    internal.selectedQualities.set('ms-primary', 'q720');
+    internal.selectedQualities.set('ms-secondary', 'q1080');
+    internal.selectedSubtitles.set('ms-primary', 'sub-fr');
+    internal.selectedItemIds.add('ms-primary');
+    internal.unselectedItemIds.add('ms-secondary');
+
+    internal.renderMediaList(true);
+
+    // Existing groupId layout is preserved; primaryItem quality wins; mixed batch selection stays selected
+    expect(internal.selectedLayouts.get('pres-2')).toBe('separate');
+    expect(internal.selectedQualities.get('pres-2')).toBe('q720');
+    expect(internal.selectedItemIds.has('pres-2')).toBe(true);
+    expect(internal.unselectedItemIds.has('pres-2')).toBe(false);
+
+    // Missing subtitle track ID 'sub-fr' falls back to defaultSubtitleSelection ('all') and clears stale entry
+    const mediaList = elements.get('media-list')!;
+    const groupCard = mediaList.querySelector('.mediasite-card')!;
+    expect(
+      groupCard
+        .querySelector('[data-focus-key="subtitle"]')
+        ?.querySelectorAll('option')
+        .find((opt) => opt.selected)?.value,
+    ).toBe('all');
+    expect(internal.selectedSubtitles.has('pres-2')).toBe(false);
+
+    // 'none' remains valid even when subtitles list is empty
+    internal.selectedSubtitles.set('pres-2', 'none');
+    await internal.downloadMediasiteGroup('pres-2', [secondaryAudio, { ...primaryVideo, subtitles: [] }]);
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'ms-primary',
+        qualityId: 'q720',
+        selectedSubtitles: 'none',
+        subtitleIds: [],
+      }),
+    });
+
+    controller.dispose();
+  });
+
+  it('clears stale Mediasite group quality after manifest enrichment and when a late video stream replaces primaryItem', async () => {
+    const controller = new PopupController();
+    const sendSpy = vi
+      .spyOn(chrome.runtime, 'sendMessage')
+      .mockResolvedValue({ ok: true, data: { taskId: 'task-3' } } as never);
+
+    const internal = controller as unknown as {
+      state: Partial<PopupState>;
+      renderMediaList: (force?: boolean) => void;
+      downloadMediasiteGroup: (groupId: string, items: MediaItem[]) => Promise<{ ok: boolean; error?: string }>;
+      selectedQualities: Map<string, string>;
+    };
+
+    // Scenario 1: Placeholder quality 'best' becomes stale after HLS manifest enrichment
+    const enrichedVideo: MediaItem = {
+      id: 'ms-vid',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-3',
+      url: 'https://cdn.example.edu/v/master.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-3',
+      title: 'Physics Lecture',
+      hasVideo: true,
+      hasAudio: true,
+      qualities: [
+        { id: 'q1080', label: '1080p', height: 1080, ref: 'https://cdn.example.edu/v/1080.m3u8' },
+        { id: 'q720', label: '720p', height: 720, ref: 'https://cdn.example.edu/v/720.m3u8' },
+      ],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    internal.state = {
+      items: [enrichedVideo],
+      tasks: [],
+      native: { connected: true, version: '1.0.0', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: { preferredQuality: 720 } as PopupState['settings'],
+    };
+    internal.selectedQualities.set('pres-3', 'best');
+
+    internal.renderMediaList(true);
+
+    const mediaList = elements.get('media-list')!;
+    const groupCard = mediaList.querySelector('.mediasite-card')!;
+    expect(
+      groupCard
+        .querySelector('[data-focus-key="quality"]')
+        ?.querySelectorAll('option')
+        .find((opt) => opt.selected)?.value,
+    ).toBe('q720');
+    expect(internal.selectedQualities.has('pres-3')).toBe(false);
+
+    // Re-seed stale 'best' and verify downloadMediasiteGroup also reconciles before sending
+    internal.selectedQualities.set('pres-3', 'best');
+    await internal.downloadMediasiteGroup('pres-3', [enrichedVideo]);
+    expect(internal.selectedQualities.has('pres-3')).toBe(false);
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'ms-vid',
+        qualityId: 'q720',
+        selectedQuality: 'q720',
+      }),
+    });
+
+    // Scenario 2: Late video stream replaces audio-only primaryItem
+    sendSpy.mockClear();
+    const audioOnlyItem: MediaItem = {
+      id: 'ms-audio',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-4',
+      url: 'https://cdn.example.edu/a/audio.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-4',
+      title: 'Chemistry Lecture - Audio',
+      hasVideo: false,
+      hasAudio: true,
+      qualities: [{ id: 'audio-0', label: 'Audio 128k', ref: 'https://cdn.example.edu/a/audio.m3u8' }],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    internal.state = {
+      items: [audioOnlyItem],
+      tasks: [],
+      native: { connected: true, version: '1.0.0', ffmpeg: '/usr/bin/ffmpeg' },
+      settings: { preferredQuality: 'best' } as PopupState['settings'],
+    };
+    internal.selectedQualities.set('pres-4', 'audio-0');
+    internal.renderMediaList(true);
+    expect(internal.selectedQualities.get('pres-4')).toBe('audio-0');
+
+    const lateVideoItem: MediaItem = {
+      id: 'ms-late-video',
+      tabId: 1,
+      pageUrl: 'https://mediasite.example.edu/Mediasite/Play/pres-4',
+      url: 'https://cdn.example.edu/v/video.m3u8',
+      kind: 'hls',
+      source: 'mediasite',
+      groupId: 'pres-4',
+      title: 'Chemistry Lecture - Primary video',
+      hasVideo: true,
+      hasAudio: false,
+      qualities: [
+        { id: 'q1080', label: '1080p', height: 1080, ref: 'https://cdn.example.edu/v/1080.m3u8' },
+        { id: 'q480', label: '480p', height: 480, ref: 'https://cdn.example.edu/v/480.m3u8' },
+      ],
+      audioTracks: [],
+      subtitles: [],
+      detectedAt: Date.now(),
+    };
+
+    internal.state = {
+      ...internal.state,
+      items: [audioOnlyItem, lateVideoItem],
+    };
+    internal.renderMediaList(true);
+
+    const updatedCard = mediaList.querySelector('.mediasite-card')!;
+    expect(
+      updatedCard
+        .querySelector('[data-focus-key="quality"]')
+        ?.querySelectorAll('option')
+        .find((opt) => opt.selected)?.value,
+    ).toBe('q1080');
+    expect(internal.selectedQualities.has('pres-4')).toBe(false);
+
+    await internal.downloadMediasiteGroup('pres-4', [audioOnlyItem, lateVideoItem]);
+    expect(sendSpy).toHaveBeenCalledWith({
+      type: 'startDownload',
+      params: expect.objectContaining({
+        itemId: 'ms-late-video',
+        qualityId: 'q1080',
+        selectedQuality: 'q1080',
+      }),
+    });
+
+    controller.dispose();
   });
 });
