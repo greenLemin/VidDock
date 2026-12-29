@@ -769,6 +769,190 @@ describe('dual-stream live remuxing integration', () => {
     expect(args).not.toContain('-metadata:s:a:1');
   });
 
+  it('keeps presenter camera audio (1:a) in PiP when slides label or path contains mic, audio, or sound substrings', () => {
+    const cases = [
+      {
+        name: 'Economics course title on slides',
+        slides: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t0/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Economics 101 - Slides',
+        },
+        camera: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t1/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Presenter camera',
+        },
+      },
+      {
+        name: 'Audio Engineering course title on slides',
+        slides: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t0/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Audio Engineering 101 - Slides',
+        },
+        camera: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t1/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Presenter camera',
+        },
+      },
+      {
+        name: 'OS username michael in work path',
+        slides: {
+          ...makeMockInput({
+            file: '/Users/michael/.viddock/work/t0/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Presentation slides',
+        },
+        camera: {
+          ...makeMockInput({
+            file: '/Users/michael/.viddock/work/t1/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Presenter camera',
+        },
+      },
+      {
+        name: 'slides input mistakenly tagged kind audio while carrying video',
+        slides: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t0/main/stream.ts',
+            kind: 'audio',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Economics 101 - Slides',
+        },
+        camera: {
+          ...makeMockInput({
+            file: '/Users/alex/.viddock/work/t1/main/stream.ts',
+            videoCodecs: ['h264'],
+            audioCodecs: ['aac'],
+          }),
+          label: 'Presenter camera',
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const inputs = [tc.slides, tc.camera];
+      const choice = chooseContainer('auto', inputs, 'pip');
+      const args = buildMuxArgs({
+        inputs,
+        subtitles: [],
+        choice,
+        output: 'pip_regression.mp4',
+        title: tc.name,
+        layout: 'pip',
+      });
+
+      const mappedAudio: string[] = [];
+      for (let i = 0; i < args.length - 1; i++) {
+        if (args[i] === '-map' && args[i + 1]!.includes(':a')) {
+          mappedAudio.push(args[i + 1]!);
+        }
+      }
+      expect(mappedAudio, tc.name).toEqual(['1:a']);
+    }
+  });
+
+  it('prefers kind=audio among decoupled audio-only inputs and falls back to slides audio if camera has none', () => {
+    const withDecoupled: MuxInput[] = [
+      {
+        ...makeMockInput({
+          file: '/Users/michael/.viddock/work/t0/main/stream.ts',
+          videoCodecs: ['h264'],
+          audioCodecs: ['aac'],
+        }),
+        label: 'Economics 101 - Slides',
+      },
+      {
+        ...makeMockInput({
+          file: '/Users/michael/.viddock/work/t1/main/stream.ts',
+          videoCodecs: ['h264'],
+          audioCodecs: ['aac'],
+        }),
+        label: 'Presenter camera',
+      },
+      makeMockInput({
+        file: '/Users/michael/.viddock/work/t2/main/stream.m4a',
+        kind: 'muxed',
+        audioCodecs: ['aac'],
+      }),
+      makeMockInput({
+        file: '/Users/michael/.viddock/work/t3/main/stream.m4a',
+        kind: 'audio',
+        audioCodecs: ['aac'],
+      }),
+    ];
+
+    const decoupledArgs = buildMuxArgs({
+      inputs: withDecoupled,
+      subtitles: [],
+      choice: chooseContainer('auto', withDecoupled, 'pip'),
+      output: 'pip_decoupled_kind_pref.mp4',
+      title: 'Decoupled kind preference',
+      layout: 'pip',
+    });
+    const decoupledMapped: string[] = [];
+    for (let i = 0; i < decoupledArgs.length - 1; i++) {
+      if (decoupledArgs[i] === '-map' && decoupledArgs[i + 1]!.includes(':a')) {
+        decoupledMapped.push(decoupledArgs[i + 1]!);
+      }
+    }
+    expect(decoupledMapped).toEqual(['3:a']);
+
+    const cameraWithoutAudio: MuxInput[] = [
+      {
+        ...makeMockInput({
+          file: '/Users/michael/.viddock/work/t0/main/stream.ts',
+          videoCodecs: ['h264'],
+          audioCodecs: ['aac'],
+        }),
+        label: 'Presentation slides',
+      },
+      {
+        ...makeMockInput({
+          file: '/Users/michael/.viddock/work/t1/main/stream.ts',
+          videoCodecs: ['h264'],
+        }),
+        label: 'Presenter camera',
+      },
+    ];
+
+    const fallbackArgs = buildMuxArgs({
+      inputs: cameraWithoutAudio,
+      subtitles: [],
+      choice: chooseContainer('auto', cameraWithoutAudio, 'pip'),
+      output: 'pip_fallback_audio.mp4',
+      title: 'Fallback to slides audio',
+      layout: 'pip',
+    });
+    const fallbackMapped: string[] = [];
+    for (let i = 0; i < fallbackArgs.length - 1; i++) {
+      if (fallbackArgs[i] === '-map' && fallbackArgs[i + 1]!.includes(':a')) {
+        fallbackMapped.push(fallbackArgs[i + 1]!);
+      }
+    }
+    expect(fallbackMapped).toEqual(['0:a']);
+  });
+
   it('MS-12: scales 1920x1080 camera inset to even width 320 relative to 1280x720 slides canvas in PiP', () => {
     const slidesInput: MuxInput = {
       file: 'slides_720p.mp4',

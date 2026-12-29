@@ -187,8 +187,7 @@ async function planHls(track: Extract<NativeTrack, { type: 'hls' }>, ctx: PlanCo
   const { text, finalUrl } = await ctx.client.getText(track.url, ctx.signal);
   const pl = parseHls(text, finalUrl);
   if (pl.type === 'media') {
-    const isAudio =
-      track.audioOnly === true || /audio|mic|sound/i.test(track.label || '') || isAudioUrlOrMime(undefined, track.url);
+    const isAudio = track.audioOnly === true || isAudioUrlOrMime(undefined, track.url);
     const s = await planHlsMedia(track.url, isAudio ? 'audio' : 'muxed', isAudio ? 'audio' : 'main', ctx);
     s.label = track.label;
     return { label: track.label, streams: [s], durationSec: s.durationSec };
@@ -527,7 +526,7 @@ async function planDirect(track: Extract<NativeTrack, { type: 'direct' }>, ctx: 
   const ext = mediaTypeExt(track.url, 'mp4');
   const safeExt = /^(mp4|m4v|mov|webm|mkv|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(ext) ? ext : 'mp4';
   const isAudioExt = /^(mp3|m4a|aac|ogg|oga|opus|flac|wav)$/.test(safeExt);
-  const isAudio = track.audioOnly === true || isAudioExt || /audio|mic|sound/i.test(track.label || '');
+  const isAudio = track.audioOnly === true || isAudioExt;
   const dir = path.join(ctx.workDir, `t${ctx.trackIndex}`);
   await fs.promises.mkdir(dir, { recursive: true });
   const file = path.join(dir, `direct.${safeExt}`);

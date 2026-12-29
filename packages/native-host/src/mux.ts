@@ -225,12 +225,14 @@ export function buildMuxArgs(opts: {
     }
     args.push('-map', '[v]');
     if (audioStreams.length > 0) {
+      const videoInputIndices = new Set(videoStreams.map((v) => v.inputIndex));
       const presenterInputIndex = layout === 'pip' ? v1.inputIndex : v0.inputIndex;
-      let primaryAudioIndex = audioStreams.findIndex((a) => {
-        const inp = inputs[a.inputIndex];
-        const text = `${inp?.label || ''} ${inp?.file || ''}`;
-        return inp?.kind === 'audio' || /audio|mic|sound/i.test(text);
-      });
+      let primaryAudioIndex = audioStreams.findIndex(
+        (a) => !videoInputIndices.has(a.inputIndex) && inputs[a.inputIndex]?.kind === 'audio',
+      );
+      if (primaryAudioIndex < 0) {
+        primaryAudioIndex = audioStreams.findIndex((a) => !videoInputIndices.has(a.inputIndex));
+      }
       if (primaryAudioIndex < 0) {
         primaryAudioIndex = audioStreams.findIndex((a) => a.inputIndex === presenterInputIndex);
       }
