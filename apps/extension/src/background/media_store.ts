@@ -1,4 +1,4 @@
-import type { AudioTrack, MediaItem, Quality, SubtitleTrack } from '@viddock/shared';
+import type { AudioTrack, MediaItem, MediasiteSlide, Quality, SubtitleTrack } from '@viddock/shared';
 import { dedupeKey, routeKey } from '@viddock/shared';
 import { taskCoordinator } from './task_coordinator.ts';
 
@@ -156,6 +156,27 @@ function mergeSubtitles(existing: SubtitleTrack[], incoming: SubtitleTrack[]): S
       merged.push({ ...candidate });
     }
   }
+  return merged;
+}
+
+function mergeSlides(
+  existing: MediasiteSlide[] | undefined,
+  incoming: MediasiteSlide[] | undefined,
+): MediasiteSlide[] | undefined {
+  const combined = [...(existing ?? []), ...(incoming ?? [])];
+  if (combined.length === 0) return undefined;
+  const byKey = new Map<string, MediasiteSlide>();
+  for (const sl of combined) {
+    const key = `${sl.timeMs}|${sl.thumbnailUrl ?? ''}`;
+    const prev = byKey.get(key);
+    if (!prev || (!prev.title && sl.title)) {
+      byKey.set(key, { ...sl });
+    }
+  }
+  const merged = Array.from(byKey.values()).sort((a, b) => a.timeMs - b.timeMs);
+  merged.forEach((sl, idx) => {
+    sl.index = idx;
+  });
   return merged;
 }
 
@@ -363,6 +384,8 @@ export class TabMediaStore {
         ? incoming.audioTracks.map((audio) => ({ ...audio }))
         : mergeAudioTracks(existing.audioTracks, incoming.audioTracks);
     existing.subtitles = mergeSubtitles(existing.subtitles, incoming.subtitles);
+    const mergedSlides = mergeSlides(existing.slides, incoming.slides);
+    if (mergedSlides) existing.slides = mergedSlides;
 
     if (incoming.unsupportedReason) {
       if (!existing.unsupportedReason) {

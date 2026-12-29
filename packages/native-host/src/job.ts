@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { emptyProgress, parseHls, parseMpd, sanitizeFilename } from '@viddock/shared';
-import type { NativeDownloadRequest, TaskInfo, TaskProgress, TaskState } from '@viddock/shared';
+import type {
+  NativeDownloadRequest,
+  NativeSlide,
+  NativeTrack,
+  TaskInfo,
+  TaskProgress,
+  TaskState,
+} from '@viddock/shared';
 import { findBinary, probe, runFfmpeg } from './ffmpeg.ts';
 import type { FfmpegResult } from './ffmpeg.ts';
 import { AbortedError, HttpClient, HttpError, sleep, verifiedDownloadedSize } from './http.ts';
@@ -20,7 +27,8 @@ import {
 } from './plans.ts';
 import type { AssembleResult, Part, StreamPlan, TrackPlan } from './plans.ts';
 import { PathError, resolveOutputDir } from './framing.ts';
-import { verifyOutput } from './verify.ts';
+import { synthesizeSlideTrack } from './slides.ts';
+import { mediaDuration, verifyOutput } from './verify.ts';
 
 export interface JobContext {
   workRoot: string;
@@ -375,30 +383,45 @@ export class DownloadJob {
     const ffmpeg = this.ctx.ffmpeg ?? findBinary('ffmpeg');
     const ffprobe = this.ctx.ffprobe ?? findBinary('ffprobe');
 
+    const slideTracks = req.tracks.filter(
+      (t): t is Extract<NativeTrack, { type: 'slides' }> => t.type === 'slides' && t.slides.length > 0,
+    );
+    const mediaTracks = req.tracks.filter((t): t is Exclude<NativeTrack, { type: 'slides' }> => t.type !== 'slides');
+    const effectiveSlideGroups: { slides: NativeSlide[]; label: string }[] =
+      slideTracks.length > 0
+        ? slideTracks.map((t) => ({ slides: t.slides, label: t.label || 'Slides' }))
+        : req.slides && req.slides.length > 0
+          ? [{ slides: req.slides, label: 'Slides' }]
+          : [];
+    const hasSlides = effectiveSlideGroups.length > 0;
+    const primaryUrl = mediaTracks[0]?.url ?? effectiveSlideGroups[0]?.slides[0]?.url;
+
     const client = new HttpClient(req.headers, req.options, {
       // The deprecated single cookie is scoped to the primary track origin only.
-      legacyCookieOrigin: req.tracks[0]?.url,
+      legacyCookieOrigin: primaryUrl,
       // SEC-D2: private/loopback targets are only allowed when the primary manifest is itself local.
-      primaryUrl: req.tracks[0]?.url,
+      primaryUrl,
     });
 
     // ---- Plan ----
     this.tracker.stage = 'Reading manifests';
     this.emit(true);
     const plans: TrackPlan[] = [];
-    for (let i = 0; i < req.tracks.length; i++) {
-      plans.push(await planTrack(req.tracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
+    for (let i = 0; i < mediaTracks.length; i++) {
+      plans.push(await planTrack(mediaTracks[i]!, { client, workDir: this.workDir, signal, trackIndex: i }));
     }
     const streams = plans.flatMap((p) => p.streams.map((s) => ({ ...s, label: s.label || p.label })));
     const single = plans.length === 1 ? plans[0] : undefined;
     const singleStream = single?.streams.length === 1 ? single.streams[0] : undefined;
     const keepOriginal = !!(
+      !hasSlides &&
       single?.originalExt &&
       singleStream &&
       req.container === 'auto' &&
       req.subtitleMode !== 'embed'
     );
     const needsFfmpeg =
+      hasSlides ||
       !(plans.length === 1 && plans[0]?.originalExt && req.container === 'auto' && req.subtitleMode !== 'embed') ||
       streams.some((s) => !s.direct);
     if (needsFfmpeg && (!ffmpeg || !ffprobe)) {
@@ -417,7 +440,7 @@ export class DownloadJob {
     const allParts: Part[] = streams.flatMap((s) => s.parts);
     this.tracker.segTotal = allParts.length;
     const totalDur = Math.max(0, ...plans.map((p) => p.durationSec ?? 0));
-    const expectedDuration = totalDur > 0 ? totalDur : req.expectedDurationSec;
+    let expectedDuration = totalDur > 0 ? totalDur : req.expectedDurationSec;
     this.tracker.weightedStages = !keepOriginal;
     this.tracker.postProcessIndeterminate =
       this.isLive ||
@@ -441,7 +464,7 @@ export class DownloadJob {
           throw e;
         }
       }
-    } else {
+    } else if (allParts.length > 0) {
       try {
         const { skippedParts } = await this.downloadParts(allParts, client, signal);
         totalSkipped += skippedParts.size;
@@ -529,6 +552,55 @@ export class DownloadJob {
       ext = single.originalExt as string;
     } else {
       inputs = await this.probeInputs(streams, ffprobe as string, procSignal);
+      if (hasSlides && !this.isLive) {
+        const probedDurations = inputs
+          .map((inp) => mediaDuration(inp.probe))
+          .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0);
+        const companionDurationSec = probedDurations.length > 0 ? Math.max(...probedDurations) : expectedDuration;
+        if (companionDurationSec && companionDurationSec > 0 && !expectedDuration) {
+          expectedDuration = companionDurationSec;
+        }
+        const slideCodec = req.container === 'webm' ? 'vp9' : 'h264';
+        this.tracker.stage = 'Synthesizing slides';
+        this.emit(true);
+        for (let idx = 0; idx < effectiveSlideGroups.length; idx++) {
+          const group = effectiveSlideGroups[idx]!;
+          const slideWorkDir =
+            effectiveSlideGroups.length === 1 ? this.workDir : path.join(this.workDir, `slides_${idx}`);
+          const synthesized = await synthesizeSlideTrack({
+            slides: group.slides,
+            workDir: slideWorkDir,
+            client,
+            ffmpeg: ffmpeg as string,
+            ffprobe: ffprobe as string,
+            signal: procSignal,
+            companionDurationSec,
+            codec: slideCodec,
+            concurrency: req.options.segmentConcurrency,
+            onBytes: (n) => this.tracker.addBytes(n),
+            runFfmpeg: this.ctx.runFfmpeg,
+          });
+          if (synthesized) {
+            warnings.push(...synthesized.warnings);
+            const slideProbe = await probe(ffprobe as string, synthesized.file, procSignal);
+            inputs.push({
+              file: synthesized.file,
+              kind: 'video',
+              probe: slideProbe,
+              label: group.label,
+            });
+            if (!expectedDuration && synthesized.totalDurationSec > 0) {
+              expectedDuration = synthesized.totalDurationSec;
+            }
+          } else if (inputs.length === 0) {
+            throw new UserFacingError('Failed to download any slide images', 'SLIDES_FAILED');
+          } else {
+            warnings.push('All slide images failed to download; continuing with companion media only.');
+          }
+        }
+        this.tracker.stage = 'Processing';
+        this.emit(true);
+      }
       const embed = req.subtitleMode === 'embed' ? subs : [];
       const choice = chooseContainer(req.container, inputs, req.layout);
       if (choice.note) warnings.push(choice.note);

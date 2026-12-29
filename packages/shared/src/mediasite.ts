@@ -75,22 +75,118 @@ function streamLabel(index: number, total: number, streamType: number | undefine
   return `Secondary video (stream ${index + 1}${streamType !== undefined ? `, type ${streamType}` : ''})`;
 }
 
-function parseSlide(raw: any, defaultIndex: number, pageUrl: string): MediasiteSlide | undefined {
+interface SlideTemplateContext {
+  slideBaseUrl?: string;
+  slideImageFileNameTemplate?: string;
+}
+
+/**
+ * Formats Mediasite .NET-style slide filename templates such as:
+ * - `slide_{0:D4}_full.jpg` -> `slide_0001_full.jpg`
+ * - `slide_{0:0000}.jpg`    -> `slide_0001.jpg`
+ * - `slide_{0:D}.jpg`       -> `slide_1.jpg`
+ * - `slide_{0}.jpg`         -> `slide_1.jpg`
+ */
+export function formatSlideFileName(template: string, slideNumber: number): string {
+  const num = Math.max(0, Math.trunc(slideNumber));
+  return template
+    .replace(/\{0:D(\d+)\}/gi, (_m, width: string) => String(num).padStart(Number(width), '0'))
+    .replace(/\{0:D\}/gi, () => String(num))
+    .replace(/\{0:(0+)\}/g, (_m, zeros: string) => String(num).padStart(zeros.length, '0'))
+    .replace(/\{0\}/g, () => String(num));
+}
+
+function resolveHttpSlideUrl(rawUrl: string, pageUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  const direct = parseUrl(trimmed);
+  if (direct) {
+    return direct.protocol === 'http:' || direct.protocol === 'https:' ? direct.toString() : undefined;
+  }
+  if (pageUrl) {
+    const resolved = parseUrl(trimmed, pageUrl);
+    if (resolved && (resolved.protocol === 'http:' || resolved.protocol === 'https:')) {
+      return resolved.toString();
+    }
+  }
+  return undefined;
+}
+
+function resolveTemplateSlideUrl(
+  ctx: SlideTemplateContext | undefined,
+  slideNumber: number,
+  pageUrl: string,
+): string | undefined {
+  const rawBase = typeof ctx?.slideBaseUrl === 'string' ? ctx.slideBaseUrl.trim() : '';
+  const rawTemplate = typeof ctx?.slideImageFileNameTemplate === 'string' ? ctx.slideImageFileNameTemplate.trim() : '';
+  if (!rawBase || !rawTemplate) return undefined;
+
+  const formattedFile = formatSlideFileName(rawTemplate, slideNumber).trim();
+  if (!formattedFile) return undefined;
+
+  const baseParsed = parseUrl(rawBase) ?? (pageUrl ? parseUrl(rawBase, pageUrl) : undefined);
+  if (!baseParsed || (baseParsed.protocol !== 'http:' && baseParsed.protocol !== 'https:')) {
+    return undefined;
+  }
+
+  const baseSearch = baseParsed.search;
+  const normalizedBase = new URL(baseParsed.toString());
+  if (!normalizedBase.pathname.endsWith('/')) {
+    normalizedBase.pathname += '/';
+  }
+  normalizedBase.search = '';
+  normalizedBase.hash = '';
+
+  const resolved = parseUrl(formattedFile, normalizedBase.toString());
+  if (!resolved || (resolved.protocol !== 'http:' && resolved.protocol !== 'https:')) {
+    return undefined;
+  }
+  if (baseSearch && !resolved.search) {
+    resolved.search = baseSearch;
+  }
+  return resolved.toString();
+}
+
+function parseSlide(
+  raw: any,
+  defaultIndex: number,
+  pageUrl: string,
+  templateCtx?: SlideTemplateContext,
+): MediasiteSlide | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
 
-  const rawTitle = raw.Title ?? raw.SlideTitle ?? raw.Name ?? raw.Description ?? raw.Text;
+  const rawTitle = raw.Title ?? raw.SlideTitle ?? raw.Name ?? raw.Description ?? raw.Text ?? raw.title;
   const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : undefined;
 
-  const rawTime = raw.Time ?? raw.Timestamp ?? raw.TimeMs ?? raw.PresentationTime ?? raw.StartTime ?? raw.Offset ?? 0;
+  const rawTime =
+    raw.Time ??
+    raw.Timestamp ??
+    raw.TimeMs ??
+    raw.timeMs ??
+    raw.PresentationTime ??
+    raw.StartTime ??
+    raw.Offset ??
+    (typeof raw.timeSec === 'number' && Number.isFinite(raw.timeSec) ? raw.timeSec * 1000 : undefined) ??
+    0;
   const numTime = Number(rawTime);
   const timeMs = Number.isFinite(numTime) && numTime >= 0 ? Math.round(numTime) : 0;
   const timeSec = Number((timeMs / 1000).toFixed(3));
 
+  const rawIndex = raw.Index ?? raw.SlideIndex ?? raw.SlideNumber ?? raw.index;
+  const numIndex = Number(rawIndex);
+  const index = Number.isInteger(numIndex) && numIndex >= 0 ? numIndex : defaultIndex;
+
+  const rawNumber = raw.Number ?? raw.SlideNumber ?? raw.Index ?? raw.SlideIndex ?? raw.number ?? raw.index;
+  const numSlideNumber = Number(rawNumber);
+  const slideNumber = Number.isInteger(numSlideNumber) && numSlideNumber >= 0 ? numSlideNumber : defaultIndex + 1;
+
   const rawThumb =
     raw.ThumbnailUrl ??
+    raw.thumbnailUrl ??
     raw.Thumbnail ??
     raw.ThumbnailLocation ??
     raw.Url ??
+    raw.url ??
     raw.ImageUrl ??
     raw.Location ??
     raw.ContentUrl ??
@@ -107,11 +203,28 @@ function parseSlide(raw: any, defaultIndex: number, pageUrl: string): MediasiteS
     } else {
       thumbnailUrl = trimmed;
     }
+  } else {
+    const resolvedFromTemplate = resolveTemplateSlideUrl(templateCtx, slideNumber, pageUrl);
+    if (resolvedFromTemplate) {
+      thumbnailUrl = resolvedFromTemplate;
+    } else if (typeof raw.FileName === 'string' && raw.FileName.trim() && templateCtx?.slideBaseUrl) {
+      thumbnailUrl = resolveTemplateSlideUrl(
+        { slideBaseUrl: templateCtx.slideBaseUrl, slideImageFileNameTemplate: raw.FileName.trim() },
+        slideNumber,
+        pageUrl,
+      );
+    } else if (typeof raw.ImageFileName === 'string' && raw.ImageFileName.trim() && templateCtx?.slideBaseUrl) {
+      thumbnailUrl = resolveTemplateSlideUrl(
+        { slideBaseUrl: templateCtx.slideBaseUrl, slideImageFileNameTemplate: raw.ImageFileName.trim() },
+        slideNumber,
+        pageUrl,
+      );
+    }
   }
 
-  const rawIndex = raw.Index ?? raw.SlideIndex ?? raw.SlideNumber;
-  const numIndex = Number(rawIndex);
-  const index = Number.isInteger(numIndex) && numIndex >= 0 ? numIndex : defaultIndex;
+  if (thumbnailUrl && !parseUrl(thumbnailUrl) && pageUrl) {
+    thumbnailUrl = resolveHttpSlideUrl(thumbnailUrl, pageUrl) ?? thumbnailUrl;
+  }
 
   return { index, title, timeMs, timeSec, thumbnailUrl };
 }
@@ -121,12 +234,18 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
   const pres: any = root?.Presentation;
   if (!pres || typeof pres !== 'object') return undefined;
 
+  const presTemplateCtx: SlideTemplateContext = {
+    slideBaseUrl: typeof pres.SlideBaseUrl === 'string' ? pres.SlideBaseUrl : undefined,
+    slideImageFileNameTemplate:
+      typeof pres.SlideImageFileNameTemplate === 'string' ? pres.SlideImageFileNameTemplate : undefined,
+  };
+
   const rawStreams: any[] = Array.isArray(pres.Streams) ? pres.Streams : [];
   const streams: MediasiteStream[] = [];
-  const rawSlideSets: any[][] = [];
+  const rawSlideSets: { slides: any[]; templateCtx: SlideTemplateContext }[] = [];
 
   if (Array.isArray(pres.Slides)) {
-    rawSlideSets.push(pres.Slides);
+    rawSlideSets.push({ slides: pres.Slides, templateCtx: presTemplateCtx });
   }
 
   rawStreams.forEach((s, i) => {
@@ -157,12 +276,20 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
       });
     }
 
+    const streamTemplateCtx: SlideTemplateContext = {
+      slideBaseUrl: typeof s?.SlideBaseUrl === 'string' ? s.SlideBaseUrl : presTemplateCtx.slideBaseUrl,
+      slideImageFileNameTemplate:
+        typeof s?.SlideImageFileNameTemplate === 'string'
+          ? s.SlideImageFileNameTemplate
+          : presTemplateCtx.slideImageFileNameTemplate,
+    };
+
     let streamSlides: MediasiteSlide[] | undefined;
     if (Array.isArray(s?.Slides)) {
-      rawSlideSets.push(s.Slides);
-      streamSlides = s.Slides.map((slideRaw: any, idx: number) => parseSlide(slideRaw, idx, pageUrl)).filter(
-        (sl: MediasiteSlide | undefined): sl is MediasiteSlide => !!sl,
-      );
+      rawSlideSets.push({ slides: s.Slides, templateCtx: streamTemplateCtx });
+      streamSlides = s.Slides.map((slideRaw: any, idx: number) =>
+        parseSlide(slideRaw, idx, pageUrl, streamTemplateCtx),
+      ).filter((sl: MediasiteSlide | undefined): sl is MediasiteSlide => !!sl);
     }
 
     const hasSlides = !!(streamSlides && streamSlides.length > 0);
@@ -235,8 +362,8 @@ export function parsePlayerOptions(json: unknown, pageUrl = ''): MediasitePresen
   // Collect, deduplicate, and sort all presentation slides
   const collectedSlides: MediasiteSlide[] = [];
   for (const set of rawSlideSets) {
-    for (const item of set) {
-      const parsed = parseSlide(item, collectedSlides.length, pageUrl);
+    for (let idx = 0; idx < set.slides.length; idx++) {
+      const parsed = parseSlide(set.slides[idx], idx, pageUrl, set.templateCtx);
       if (parsed) collectedSlides.push(parsed);
     }
   }

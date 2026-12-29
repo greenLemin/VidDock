@@ -7,6 +7,7 @@ import type {
   MediaItem,
   MediaKind,
   MediasiteReport,
+  MediasiteSlide,
   Quality,
 } from '@viddock/shared';
 import {
@@ -15,9 +16,11 @@ import {
   describeHls,
   deriveHlsFromSmooth,
   isAudioUrlOrMime,
+  isHttpUrl,
   kindFromMime,
   parseHls,
   parsePlayerOptions,
+  routeKey,
   sanitizeFilename,
   sanitizeThumbnailUrl,
 } from '@viddock/shared';
@@ -167,9 +170,45 @@ async function fetchWithTimeout(
   }
 }
 
+interface ProvisionalSlideDeck {
+  pageUrl: string;
+  route: string;
+  title?: string;
+  slides: MediasiteSlide[];
+  detectedAt: number;
+}
+
+function deduplicateDownloadableSlides(...sets: (MediasiteSlide[] | undefined)[]): MediasiteSlide[] {
+  const byKey = new Map<string, MediasiteSlide>();
+  for (const set of sets) {
+    if (!set) continue;
+    for (const sl of set) {
+      if (!sl.thumbnailUrl || !isHttpUrl(sl.thumbnailUrl)) continue;
+      const key = `${sl.timeMs}|${sl.thumbnailUrl}`;
+      const existing = byKey.get(key);
+      if (!existing || (!existing.title && sl.title)) {
+        byKey.set(key, {
+          index: sl.index,
+          title: sl.title,
+          timeMs: sl.timeMs,
+          timeSec: sl.timeSec,
+          thumbnailUrl: sl.thumbnailUrl,
+        });
+      }
+    }
+  }
+  const merged = Array.from(byKey.values()).sort((a, b) => a.timeMs - b.timeMs);
+  merged.forEach((sl, idx) => {
+    sl.index = idx;
+  });
+  return merged;
+}
+
 export class MediaSniffer {
   /** In-flight requests are per tab so the same stream in two tabs is detected in both. */
   private processingUrls = new Set<string>();
+  /** Provisional DOM or slidesOnly decks waiting for video/audio streams on the same tab. */
+  private provisionalSlidesByTab = new Map<number, ProvisionalSlideDeck>();
 
   onTabUpdated = async (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, _tab: chrome.tabs.Tab): Promise<void> => {
     if (tabId <= 0) return;
@@ -178,14 +217,21 @@ export class MediaSniffer {
     // them would also discard a snapshot a caller deliberately seeded for diagnostics/verification.
     if (url.startsWith('chrome-extension://')) return;
     if (changeInfo.status === 'loading') {
+      this.provisionalSlidesByTab.delete(tabId);
       await mediaStore.clearTabMedia(tabId);
     } else if (changeInfo.url) {
+      const provisional = this.provisionalSlidesByTab.get(tabId);
+      const nextRoute = routeKey(changeInfo.url);
+      if (provisional && nextRoute && provisional.route && provisional.route !== nextRoute) {
+        this.provisionalSlidesByTab.delete(tabId);
+      }
       await mediaStore.pruneStaleRouteMedia(tabId, changeInfo.url);
     }
   };
 
   onTabRemoved = async (tabId: number): Promise<void> => {
     if (tabId <= 0) return;
+    this.provisionalSlidesByTab.delete(tabId);
     await mediaStore.clearTabMedia(tabId);
   };
 
@@ -476,6 +522,10 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (frameId !== undefined) (mediaItem as StoredMediaItem).frameId = frameId;
+      const provisionalSlides = this.getMatchingProvisionalSlides(tabId, pageUrl);
+      if (provisionalSlides.length > 0) {
+        mediaItem.slides = provisionalSlides;
+      }
 
       await mediaStore.addMediaItem(mediaItem);
 
@@ -622,6 +672,10 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (sender?.frameId !== undefined) (item as StoredMediaItem).frameId = sender.frameId;
+      const provisionalSlides = this.getMatchingProvisionalSlides(tabId, item.pageUrl);
+      if (provisionalSlides.length > 0) {
+        item.slides = provisionalSlides;
+      }
 
       await mediaStore.addMediaItem(item);
     }
@@ -710,15 +764,83 @@ export class MediaSniffer {
         detectedAt: Date.now(),
       };
       if (sender?.frameId !== undefined) (item as StoredMediaItem).frameId = sender.frameId;
+      const provisionalSlides = this.getMatchingProvisionalSlides(tabId, pageUrl);
+      if (provisionalSlides.length > 0) {
+        item.slides = provisionalSlides;
+      }
 
       await mediaStore.addMediaItem(item);
+    }
+  }
+
+  private getMatchingProvisionalSlides(tabId: number, pageUrl: string): MediasiteSlide[] {
+    const provisional = this.provisionalSlidesByTab.get(tabId);
+    if (!provisional || provisional.slides.length === 0) return [];
+    const targetRoute = routeKey(pageUrl);
+    if (provisional.route && targetRoute && provisional.route !== targetRoute) return [];
+    return provisional.slides.map((sl) => ({ ...sl }));
+  }
+
+  private storeProvisionalSlides(
+    tabId: number,
+    pageUrl: string,
+    title: string | undefined,
+    slides: MediasiteSlide[],
+  ): void {
+    if (slides.length === 0) return;
+    const route = routeKey(pageUrl);
+    const existing = this.provisionalSlidesByTab.get(tabId);
+    const sameRoute = existing && (!existing.route || !route || existing.route === route);
+    const merged = deduplicateDownloadableSlides(sameRoute ? existing.slides : undefined, slides);
+    if (merged.length === 0) return;
+    this.provisionalSlidesByTab.set(tabId, {
+      pageUrl: pageUrl || existing?.pageUrl || '',
+      route: route || existing?.route || '',
+      title: title || existing?.title,
+      slides: merged,
+      detectedAt: Date.now(),
+    });
+  }
+
+  private async attachSlidesToExistingTabItems(
+    tabId: number,
+    pageUrl: string,
+    slides: MediasiteSlide[],
+  ): Promise<void> {
+    if (slides.length === 0) return;
+    const targetRoute = routeKey(pageUrl);
+    const existingItems = await mediaStore.getTabMedia(tabId);
+    for (const existing of existingItems) {
+      const itemRoute = routeKey(existing.pageUrl);
+      if (targetRoute && itemRoute && targetRoute !== itemRoute) continue;
+      await mediaStore.addMediaItem({
+        ...existing,
+        slides: deduplicateDownloadableSlides(existing.slides, slides),
+      });
     }
   }
 
   private async handleMediasiteReport(tabId: number, report: MediasiteReport, frameId?: number): Promise<void> {
     if (tabId <= 0) return;
     const pres = parsePlayerOptions(report.payload, report.pageUrl);
-    if (!pres || pres.streams.length === 0) return;
+    if (!pres) return;
+
+    const streamSlideSets = pres.streams.map((s) => s.slides);
+    const priorProvisional = this.getMatchingProvisionalSlides(tabId, report.pageUrl);
+    const mergedSlides = deduplicateDownloadableSlides(pres.slides, ...streamSlideSets, priorProvisional);
+
+    const playableStreams = pres.streams.filter((s) => !s.slidesOnly && s.urls.length > 0);
+    if (playableStreams.length === 0) {
+      if (mergedSlides.length > 0) {
+        this.storeProvisionalSlides(tabId, report.pageUrl, pres.title, mergedSlides);
+        await this.attachSlidesToExistingTabItems(tabId, report.pageUrl, mergedSlides);
+      }
+      return;
+    }
+
+    if (mergedSlides.length > 0) {
+      this.storeProvisionalSlides(tabId, report.pageUrl, pres.title, mergedSlides);
+    }
 
     const groupId = isSafeMediaId(pres.presentationId)
       ? pres.presentationId
@@ -728,8 +850,7 @@ export class MediaSniffer {
       defaultLayout = (await taskCoordinator.getSettings()).dualStreamLayout || 'side-by-side';
     } catch {}
 
-    for (const s of pres.streams) {
-      if (s.slidesOnly || s.urls.length === 0) continue;
+    for (const s of playableStreams) {
       const primaryUrl = s.urls[0];
       if (!primaryUrl) continue;
 
@@ -773,6 +894,7 @@ export class MediaSniffer {
         hasAudio: true,
         unsupportedReason,
         detectedAt: Date.now(),
+        ...(mergedSlides.length > 0 ? { slides: mergedSlides.map((sl) => ({ ...sl })) } : {}),
       };
       if (frameId !== undefined) (item as StoredMediaItem).frameId = frameId;
 
