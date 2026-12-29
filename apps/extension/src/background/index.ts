@@ -176,6 +176,9 @@ export async function handleNotificationClick(): Promise<void> {
  * `getNotificationButtonAction` maps notificationId + button index to the task action.
  */
 export async function handleNotificationButtonClick(notificationId: string, buttonIndex: number): Promise<void> {
+  try {
+    await taskCoordinator.init();
+  } catch {}
   let target: ReturnType<typeof taskCoordinator.getNotificationButtonAction> = null;
   try {
     target = taskCoordinator.getNotificationButtonAction(notificationId, buttonIndex);

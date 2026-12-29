@@ -28,8 +28,15 @@ import { type NativeClient, nativeClient } from './native_client.ts';
 
 const CHROME_POLL_INTERVAL_MS = 750;
 const MAX_BUFFERED_DELTAS_PER_ID = 64;
+/** Bound pre-hydration wake-up event queue so a stalled storage read cannot grow memory unboundedly. */
+const MAX_PRE_HYDRATION_EVENTS = 256;
 /** Bound best-effort cleanup of a previous host run so retry cannot hang on a dead host. */
 const HOST_RUN_CLEANUP_TIMEOUT_MS = 1500;
+
+type PreHydrationEvent =
+  | { kind: 'chromeDelta'; delta: chrome.downloads.DownloadDelta }
+  | { kind: 'nativeTaskUpdate'; info: TaskInfo }
+  | { kind: 'nativeStatus'; status: NativeStatus };
 
 export class HostNotInstalledError extends Error {
   readonly code = 'HOST_NOT_INSTALLED';
@@ -234,6 +241,10 @@ export class TaskCoordinator {
   private uiPorts = new Set<chrome.runtime.Port>();
   private settings: Settings = { ...DEFAULT_SETTINGS };
   private initPromise: Promise<void> | null = null;
+  /** True once persisted settings/tasks have been loaded from storage and pre-hydration events can be processed. */
+  private hydrated = false;
+  /** Bounded FIFO queue of download/native events that arrived before storage hydration finished. */
+  private preHydrationEvents: PreHydrationEvent[] = [];
   private persistChain: Promise<void> = Promise.resolve();
   private chromePollTimer: ReturnType<typeof setInterval> | null = null;
   private chromeRefreshInFlight = false;
@@ -389,7 +400,32 @@ export class TaskCoordinator {
     return this.initPromise;
   }
 
+  private enqueuePreHydrationEvent(event: PreHydrationEvent): void {
+    if (this.preHydrationEvents.length >= MAX_PRE_HYDRATION_EVENTS) {
+      this.preHydrationEvents.shift();
+    }
+    this.preHydrationEvents.push(event);
+  }
+
+  private replayPreHydrationEvents(): void {
+    while (this.preHydrationEvents.length > 0) {
+      const queued = this.preHydrationEvents.splice(0);
+      for (const event of queued) {
+        try {
+          if (event.kind === 'chromeDelta') {
+            this.handleChromeDownloadDelta(event.delta);
+          } else if (event.kind === 'nativeTaskUpdate') {
+            this.handleNativeTaskUpdate(event.info);
+          } else {
+            this.handleNativeStatus(event.status);
+          }
+        } catch {}
+      }
+    }
+  }
+
   private async hydrate(): Promise<void> {
+    let loadedTaskEntries = 0;
     try {
       const stored = await chrome.storage.local.get(['settings', 'tasks']);
       if (stored.settings && typeof stored.settings === 'object') {
@@ -399,6 +435,7 @@ export class TaskCoordinator {
         const entries: [string, DownloadTask][] = Array.isArray(stored.tasks)
           ? stored.tasks.filter(Boolean).map((task: DownloadTask) => [task.id, task] as const)
           : (Object.entries(stored.tasks) as [string, DownloadTask][]);
+        loadedTaskEntries = entries.length;
 
         for (const [id, storedTask] of entries) {
           if (!storedTask || typeof storedTask !== 'object') continue;
@@ -417,11 +454,6 @@ export class TaskCoordinator {
           }
           this.tasks.set(taskId, task);
         }
-
-        if (entries.length > 0) {
-          // Re-persist the scrubbed snapshot immediately.
-          await this.persistTasks();
-        }
       }
     } catch {}
 
@@ -431,7 +463,18 @@ export class TaskCoordinator {
       this.nativeConnected = false;
     }
 
+    this.hydrated = true;
+    this.replayPreHydrationEvents();
+
+    if (loadedTaskEntries > 0) {
+      // Re-persist the scrubbed snapshot immediately (after pre-hydration replay so replayed state is preserved).
+      await this.persistTasks();
+    }
+
     await this.reconcileChromeTasks();
+    if (this.chromeBackfills.size > 0) {
+      await Promise.allSettled(Array.from(this.chromeBackfills));
+    }
     await this.syncActiveBadges();
     if (this.nativeConnected) this.syncNativeConfig();
   }
@@ -1618,6 +1661,10 @@ export class TaskCoordinator {
   }
 
   handleNativeTaskUpdate(info: TaskInfo): void {
+    if (!this.hydrated) {
+      this.enqueuePreHydrationEvent({ kind: 'nativeTaskUpdate', info });
+      return;
+    }
     const existing = this.tasks.get(info.id);
     if (!existing) return;
     if (this.cancelledByUser.has(info.id)) return;
@@ -1643,7 +1690,12 @@ export class TaskCoordinator {
       return;
     }
 
-    if (!canTransition(existing.state, info.state)) return;
+    // Active native tasks are hydrated as queued + interrupted on SW wake-up; allow matching-runId
+    // terminal updates (such as completed) from that in-flight run without relaxing queued->completed globally.
+    const matchesExistingRun = existing.runId !== undefined ? info.runId === existing.runId : true;
+    const allowInterruptedTerminal =
+      existing.state === 'queued' && existing.interrupted === true && isTerminal(info.state) && matchesExistingRun;
+    if (!canTransition(existing.state, info.state) && !allowInterruptedTerminal) return;
 
     const prevState = existing.state;
     existing.state = info.state;
@@ -1654,7 +1706,7 @@ export class TaskCoordinator {
     existing.errorCode = info.errorCode;
     existing.warnings = info.warnings ?? existing.warnings;
     existing.updatedAt = Date.now();
-    if (isActive(info.state)) {
+    if (isActive(info.state) || isTerminal(info.state)) {
       existing.interrupted = false;
     }
 
@@ -1674,8 +1726,12 @@ export class TaskCoordinator {
     }
   }
 
-  /** Handle a Chrome DownloadDelta. Deltas that arrive before the download id is known are buffered. */
+  /** Handle a Chrome DownloadDelta. Deltas that arrive before hydration or before the download id is known are buffered. */
   handleChromeDownloadDelta(delta: chrome.downloads.DownloadDelta): void {
+    if (!this.hydrated) {
+      this.enqueuePreHydrationEvent({ kind: 'chromeDelta', delta });
+      return;
+    }
     let task: DownloadTask | undefined;
     for (const candidate of this.tasks.values()) {
       if (candidate.chromeDownloadId === delta.id) {
@@ -1787,6 +1843,11 @@ export class TaskCoordinator {
       task.progress.percent = 100;
       task.progress.bytesPerSec = 0;
       task.progress.etaMs = undefined;
+    }
+
+    if (task.interrupted && (isActive(task.state) || isTerminal(task.state))) {
+      task.interrupted = false;
+      changed = true;
     }
 
     // Filename/size fields can arrive after the terminal `complete` delta. Backfill them once from
@@ -2083,6 +2144,10 @@ export class TaskCoordinator {
   }
 
   private handleNativeStatus(status: NativeStatus): void {
+    if (!this.hydrated) {
+      this.enqueuePreHydrationEvent({ kind: 'nativeStatus', status });
+      return;
+    }
     if (!status.connected) {
       this.nativeConnected = false;
       this.configSynced = false;
