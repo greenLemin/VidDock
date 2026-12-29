@@ -345,4 +345,96 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
   });
+
+  it('resolves stream-level SlideBaseUrl and SlideImageFileNameTemplate with zero-padded placeholders and Number', () => {
+    const json = {
+      Presentation: {
+        Title: 'Template Slides Lecture',
+        Duration: 60000,
+        Streams: [
+          {
+            StreamType: 0,
+            VideoUrls: [{ Location: 'https://media.example.com/cam.mp4', MimeType: 'video/mp4' }],
+          },
+          {
+            StreamType: 2,
+            VideoUrls: [],
+            SlideBaseUrl: 'https://slides.example.com/Mediasite/FileServer/deck1',
+            SlideImageFileNameTemplate: 'slide_{0:D4}_full.jpg',
+            Slides: [
+              { Number: 1, Time: 0, Title: 'Intro' },
+              { Number: 2, Time: 20000, Title: 'Architecture' },
+              { Number: 12, Time: 45000, Title: 'Summary' },
+            ],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.slides).toHaveLength(3);
+    expect(res?.slides.map((s) => s.thumbnailUrl)).toEqual([
+      'https://slides.example.com/Mediasite/FileServer/deck1/slide_0001_full.jpg',
+      'https://slides.example.com/Mediasite/FileServer/deck1/slide_0002_full.jpg',
+      'https://slides.example.com/Mediasite/FileServer/deck1/slide_0012_full.jpg',
+    ]);
+    expect(res?.streams[1]?.slidesOnly).toBe(true);
+    expect(res?.streams[1]?.slides?.[0]?.thumbnailUrl).toBe(
+      'https://slides.example.com/Mediasite/FileServer/deck1/slide_0001_full.jpg',
+    );
+  });
+
+  it('supports {0:0000}, {0}, and relative SlideBaseUrl resolved against pageUrl', () => {
+    const json = {
+      Presentation: {
+        Title: 'Relative Template Deck',
+        SlideBaseUrl: '/Mediasite/Slides/lec42?auth=xyz',
+        SlideImageFileNameTemplate: 'img_{0:000}.png',
+        Streams: [
+          {
+            StreamType: 2,
+            AudioUrls: [{ Location: 'https://uni.edu/audio.m4a', MimeType: 'audio/mp4' }],
+          },
+          {
+            StreamType: 1,
+            VideoUrls: [],
+            Slides: [
+              { Number: 1, Time: 0 },
+              { Number: 5, Time: 15000 },
+            ],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json, 'https://uni.edu/Mediasite/Play/abc123');
+    expect(res?.slides.map((s) => s.thumbnailUrl)).toEqual([
+      'https://uni.edu/Mediasite/Slides/lec42/img_001.png?auth=xyz',
+      'https://uni.edu/Mediasite/Slides/lec42/img_005.png?auth=xyz',
+    ]);
+
+    const plainPlaceholder = parsePlayerOptions(
+      {
+        Presentation: {
+          Title: 'Plain Placeholder',
+          Streams: [
+            {
+              SlideBaseUrl: 'https://cdn.uni.edu/slides/',
+              SlideImageFileNameTemplate: 'slide-{0}.jpg',
+              Slides: [
+                { Number: 3, Time: 1000 },
+                { Number: 4, Time: 2000, ThumbnailUrl: 'https://cdn.uni.edu/custom.jpg' },
+              ],
+            },
+          ],
+        },
+      },
+      'https://uni.edu/Mediasite/Play/abc123',
+    );
+    expect(plainPlaceholder?.slides.map((s) => s.thumbnailUrl)).toEqual([
+      'https://cdn.uni.edu/slides/slide-3.jpg',
+      'https://cdn.uni.edu/custom.jpg',
+    ]);
+  });
 });

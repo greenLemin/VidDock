@@ -3,7 +3,9 @@ import type {
   DownloadTask,
   DualStreamLayout,
   MediaItem,
+  MediasiteSlide,
   NativeDownloadRequest,
+  NativeSlide,
   NativeStatus,
   NativeSubtitle,
   NativeTrack,
@@ -130,10 +132,22 @@ export function sanitizeTerminalTaskForStorage(task: DownloadTask): DownloadTask
   copy.pageUrl = redactUrlCredentials(copy.pageUrl) ?? copy.pageUrl;
   if (copy.request) {
     for (const track of copy.request.tracks) {
+      if (track.type === 'slides') {
+        if (track.url) track.url = redactUrlCredentials(track.url);
+        for (const slide of track.slides) {
+          slide.url = redactUrlCredentials(slide.url) ?? slide.url;
+        }
+        continue;
+      }
       track.url = redactUrlCredentials(track.url) ?? track.url;
       if (track.type === 'hls') {
         if (track.variantUrl) track.variantUrl = redactUrlCredentials(track.variantUrl);
         if (track.audioUrl) track.audioUrl = redactUrlCredentials(track.audioUrl);
+      }
+    }
+    if (copy.request.slides) {
+      for (const slide of copy.request.slides) {
+        slide.url = redactUrlCredentials(slide.url) ?? slide.url;
       }
     }
     for (const subtitle of copy.request.subtitles) {
@@ -144,6 +158,30 @@ export function sanitizeTerminalTaskForStorage(task: DownloadTask): DownloadTask
     }
   }
   return copy;
+}
+
+function toNativeSlides(slides: MediasiteSlide[] | undefined): NativeSlide[] {
+  if (!slides || slides.length === 0) return [];
+  const byKey = new Map<string, NativeSlide>();
+  for (const sl of slides) {
+    if (!sl.thumbnailUrl || !isHttpUrl(sl.thumbnailUrl)) continue;
+    const timeSec =
+      typeof sl.timeSec === 'number' && Number.isFinite(sl.timeSec) && sl.timeSec >= 0
+        ? sl.timeSec
+        : typeof sl.timeMs === 'number' && Number.isFinite(sl.timeMs) && sl.timeMs >= 0
+          ? Number((sl.timeMs / 1000).toFixed(3))
+          : 0;
+    const key = `${timeSec}|${sl.thumbnailUrl}`;
+    const existing = byKey.get(key);
+    if (!existing || (!existing.title && sl.title)) {
+      byKey.set(key, {
+        url: sl.thumbnailUrl,
+        timeSec,
+        ...(sl.title ? { title: sl.title.slice(0, 200) } : {}),
+      });
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.timeSec - b.timeSec);
 }
 
 function siteFromPageUrl(pageUrl: string): string | undefined {
@@ -509,7 +547,8 @@ export class TaskCoordinator {
 
     const audioOnly =
       (params as { selectedQuality?: string }).selectedQuality === 'audio-only' || params.qualityId === 'audio-only';
-    const canUseChrome = item.kind === 'direct' && !audioOnly && this.settings.directViaChrome;
+    const hasSlides = !audioOnly && toNativeSlides(item.slides).length > 0;
+    const canUseChrome = item.kind === 'direct' && !audioOnly && !hasSlides && this.settings.directViaChrome;
     const nativeStatus = this.client.getStatus?.();
     if (!canUseChrome && !this.nativeConnected && nativeStatus?.error) {
       throw new HostNotInstalledError();
@@ -650,6 +689,17 @@ export class TaskCoordinator {
       }
     }
 
+    if (videoItems.length < 2) {
+      const mergedSlides = toNativeSlides(groupItems.flatMap((gi) => gi.slides ?? []));
+      if (mergedSlides.length > 0) {
+        tracks.push({
+          type: 'slides',
+          slides: mergedSlides,
+          label: 'Slides',
+        });
+      }
+    }
+
     const subtitlesMap = new Map<string, NativeSubtitle>();
     const allowedSubtitleIds = params.subtitleIds === undefined ? undefined : new Set(params.subtitleIds);
     for (const gi of groupItems) {
@@ -759,7 +809,10 @@ export class TaskCoordinator {
 
     // Determine engine
     const isDirect = item.kind === 'direct';
-    const engine: 'chrome' | 'native' = !isAudioOnly && isDirect && this.settings.directViaChrome ? 'chrome' : 'native';
+    const nativeSlides = isAudioOnly ? [] : toNativeSlides(item.slides);
+    const hasSlides = nativeSlides.length > 0;
+    const engine: 'chrome' | 'native' =
+      !isAudioOnly && !hasSlides && isDirect && this.settings.directViaChrome ? 'chrome' : 'native';
 
     if (engine === 'chrome' && typeof chrome !== 'undefined' && chrome.downloads) {
       const fileName = this.chromeFileName(
@@ -903,6 +956,14 @@ export class TaskCoordinator {
         type: 'direct',
         url: item.url,
         label: item.trackLabel,
+      });
+    }
+
+    if (hasSlides) {
+      tracks.push({
+        type: 'slides',
+        slides: nativeSlides,
+        label: 'Slides',
       });
     }
 

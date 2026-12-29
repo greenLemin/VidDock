@@ -5,6 +5,7 @@ import type {
   DualStreamLayout,
   LiveMode,
   NativeDownloadRequest,
+  NativeSlide,
   NativeSubtitle,
   NativeTrack,
   RequestHeaders,
@@ -18,6 +19,8 @@ export const PROTOCOL_VERSION = 3;
 
 const MAX_COOKIE_ORIGINS = 16;
 const MAX_COOKIE_HEADER = 8192;
+const MAX_SLIDES = 2000;
+const MAX_SLIDE_TIME_SEC = 1e6;
 
 export type HostRequest =
   | { type: 'hello'; id: string }
@@ -139,6 +142,30 @@ function bool(v: unknown, name: string): boolean | undefined {
   return v;
 }
 
+function validateSlides(v: unknown, name: string, minCount: number): NativeSlide[] {
+  if (!Array.isArray(v)) fail(`${name} must be an array`);
+  if (v.length < minCount || v.length > MAX_SLIDES) {
+    fail(`${name} must have ${minCount}..${MAX_SLIDES} entries`);
+  }
+  return v.map((entry, i) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail(`${name}[${i}] invalid`);
+    }
+    const o = entry as Record<string, unknown>;
+    const slideUrl = url(o.url, `${name}[${i}].url`);
+    if (
+      typeof o.timeSec !== 'number' ||
+      !Number.isFinite(o.timeSec) ||
+      o.timeSec < 0 ||
+      o.timeSec > MAX_SLIDE_TIME_SEC
+    ) {
+      fail(`${name}[${i}].timeSec must be a finite number 0..${MAX_SLIDE_TIME_SEC}`);
+    }
+    const title = o.title === undefined ? undefined : str(o.title, `${name}[${i}].title`, 200);
+    return { url: slideUrl, timeSec: o.timeSec, ...(title !== undefined ? { title } : {}) };
+  });
+}
+
 function validateTrack(t: unknown, i: number): NativeTrack {
   if (!t || typeof t !== 'object') fail(`tracks[${i}] invalid`);
   const o = t as Record<string, unknown>;
@@ -164,6 +191,14 @@ function validateTrack(t: unknown, i: number): NativeTrack {
       };
     case 'direct':
       return { type: 'direct', url: url(o.url, 'track.url'), label, audioOnly: bool(o.audioOnly, 'track.audioOnly') };
+    case 'slides':
+      return {
+        type: 'slides',
+        ...(o.url !== undefined ? { url: url(o.url, 'track.url') } : {}),
+        slides: validateSlides(o.slides, `tracks[${i}].slides`, 1),
+        label,
+        audioOnly: bool(o.audioOnly, 'track.audioOnly'),
+      };
     default:
       return fail(`tracks[${i}].type unsupported`);
   }
@@ -239,6 +274,11 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
     runId = str(r.runId, 'runId', 64);
     if (!TASK_ID.test(runId)) fail('runId has illegal characters');
   }
+  let slides: NativeSlide[] | undefined;
+  if (r.slides !== undefined) {
+    const validated = validateSlides(r.slides, 'slides', 0);
+    if (validated.length > 0) slides = validated;
+  }
   return {
     taskId,
     runId,
@@ -253,6 +293,7 @@ export function validateDownloadRequest(input: unknown): NativeDownloadRequest {
     options,
     expectedDurationSec,
     layout,
+    ...(slides ? { slides } : {}),
   };
 }
 

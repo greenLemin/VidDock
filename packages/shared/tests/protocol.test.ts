@@ -232,4 +232,85 @@ describe('validateDownloadRequest', () => {
       ).toThrow('audioOnly must be a boolean');
     });
   });
+
+  describe('timed slide entries validation', () => {
+    it('accepts valid slides tracks and presentation-level slides', () => {
+      const validated = validateDownloadRequest({
+        ...baseRequest,
+        tracks: [
+          ...baseRequest.tracks,
+          {
+            type: 'slides',
+            label: 'Slides',
+            slides: [
+              { url: 'https://slides.example.com/s1.jpg', timeSec: 0, title: 'Intro' },
+              { url: 'https://slides.example.com/s2.jpg', timeSec: 12.5 },
+            ],
+          },
+        ],
+        slides: [{ url: 'https://slides.example.com/s1.jpg', timeSec: 0 }],
+      });
+      expect(validated.tracks).toHaveLength(2);
+      expect(validated.tracks[1]?.type).toBe('slides');
+      if (validated.tracks[1]?.type === 'slides') {
+        expect(validated.tracks[1].slides).toHaveLength(2);
+        expect(validated.tracks[1].slides[0]?.title).toBe('Intro');
+      }
+      expect(validated.slides).toHaveLength(1);
+    });
+
+    it('rejects non-http(s) slide URLs', () => {
+      for (const badUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'ftp://slides.example.com/s1.jpg']) {
+        expect(() =>
+          validateDownloadRequest({
+            ...baseRequest,
+            tracks: [{ type: 'slides', slides: [{ url: badUrl, timeSec: 0 }] }],
+          }),
+        ).toThrow('must be an http(s) URL');
+      }
+    });
+
+    it('rejects empty slides track and excessive slide counts', () => {
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          tracks: [{ type: 'slides', slides: [] }],
+        }),
+      ).toThrow('must have 1..2000 entries');
+
+      const tooMany = Array.from({ length: 2001 }, (_, i) => ({
+        url: `https://slides.example.com/s${i}.jpg`,
+        timeSec: i,
+      }));
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          slides: tooMany,
+        }),
+      ).toThrow('must have 0..2000 entries');
+    });
+
+    it('rejects invalid slide timestamps and overly long titles', () => {
+      for (const badTime of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1e7, '10' as unknown as number]) {
+        expect(() =>
+          validateDownloadRequest({
+            ...baseRequest,
+            tracks: [{ type: 'slides', slides: [{ url: 'https://slides.example.com/s1.jpg', timeSec: badTime }] }],
+          }),
+        ).toThrow('timeSec must be a finite number');
+      }
+
+      expect(() =>
+        validateDownloadRequest({
+          ...baseRequest,
+          tracks: [
+            {
+              type: 'slides',
+              slides: [{ url: 'https://slides.example.com/s1.jpg', timeSec: 0, title: 'x'.repeat(201) }],
+            },
+          ],
+        }),
+      ).toThrow('too long');
+    });
+  });
 });

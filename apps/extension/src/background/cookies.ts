@@ -222,11 +222,18 @@ export function buildCookieHeader(cookies: chrome.cookies.Cookie[], requestUrls:
  * Subtitles are only requested when subtitleMode is enabled.
  */
 export function requestUrlsForDownload(
-  request: Pick<NativeDownloadRequest, 'tracks' | 'subtitles' | 'subtitleMode'>,
+  request: Pick<NativeDownloadRequest, 'tracks' | 'subtitles' | 'subtitleMode' | 'slides'>,
 ): string[] {
   const urls = new Set<string>();
+  const slideUrls: string[] = [];
 
   for (const track of request.tracks) {
+    if (track.type === 'slides') {
+      for (const slide of track.slides) {
+        if (isHttpUrl(slide.url)) slideUrls.push(slide.url);
+      }
+      continue;
+    }
     if (!isHttpUrl(track.url)) continue;
     urls.add(track.url);
 
@@ -241,6 +248,16 @@ export function requestUrlsForDownload(
     for (const subtitle of request.subtitles) {
       if (isHttpUrl(subtitle.url)) urls.add(subtitle.url);
     }
+  }
+
+  if (request.slides) {
+    for (const slide of request.slides) {
+      if (isHttpUrl(slide.url)) slideUrls.push(slide.url);
+    }
+  }
+
+  for (const slideUrl of slideUrls) {
+    urls.add(slideUrl);
   }
 
   return Array.from(urls);

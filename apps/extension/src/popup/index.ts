@@ -828,7 +828,12 @@ export class PopupController {
     if (item.source === 'mediasite') {
       return true;
     }
-    return item.kind !== 'direct' || !this.state.settings?.directViaChrome || Boolean(item.isLive);
+    return (
+      item.kind !== 'direct' ||
+      !this.state.settings?.directViaChrome ||
+      Boolean(item.isLive) ||
+      Boolean(item.slides && item.slides.length > 0)
+    );
   }
 
   getDownloadableIds(): string[] {
@@ -1645,6 +1650,14 @@ export class PopupController {
       const chip = document.createElement('span');
       chip.className = 'feed-chip';
       chip.textContent = feed.trackLabel || (feed.hasVideo ? 'Video' : 'Audio');
+      feedsList.appendChild(chip);
+    }
+    const slideCount = Math.max(0, ...items.map((i) => i.slides?.length ?? 0));
+    const hasSlidesChip = items.some((i) => /slide/i.test(i.trackLabel || ''));
+    if (slideCount > 0 && !hasSlidesChip) {
+      const chip = document.createElement('span');
+      chip.className = 'feed-chip';
+      chip.textContent = `Slides (${slideCount})`;
       feedsList.appendChild(chip);
     }
     feedsRow.appendChild(feedsList);

@@ -555,6 +555,8 @@ export async function planTrack(track: NativeTrack, ctx: PlanContext): Promise<T
       return planDash(track, ctx);
     case 'direct':
       return planDirect(track, ctx);
+    case 'slides':
+      return { label: track.label || 'Slides', streams: [] };
   }
 }
 

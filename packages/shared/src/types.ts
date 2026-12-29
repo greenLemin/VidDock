@@ -119,6 +119,8 @@ export interface MediaItem {
   detectedAt: number;
   /** Suggested or active dual-stream layout for multi-track presentations. */
   layout?: DualStreamLayout;
+  /** Timed image slides associated with this presentation (e.g. Mediasite image-slide decks). */
+  slides?: MediasiteSlide[];
 }
 
 export type LiveMode = 'dvr' | 'duration' | 'until_stopped';
@@ -198,6 +200,15 @@ export interface DownloadOptions {
   liveDurationSeconds?: number;
 }
 
+export interface NativeSlide {
+  /** Absolute http(s) URL to the slide image. */
+  url: string;
+  /** Presentation timestamp in seconds (>= 0). */
+  timeSec: number;
+  /** Optional slide title or label. */
+  title?: string;
+}
+
 export type NativeTrack =
   | {
       type: 'hls';
@@ -220,7 +231,16 @@ export type NativeTrack =
       /** When true, only the selected audio representation is downloaded. */
       audioOnly?: boolean;
     }
-  | { type: 'direct'; url: string; label?: string; audioOnly?: boolean };
+  | { type: 'direct'; url: string; label?: string; audioOnly?: boolean }
+  | {
+      type: 'slides';
+      /** Optional representative slide URL (first slide). */
+      url?: string;
+      /** Timed slide images synthesized into a video track via FFmpeg concat demuxer. */
+      slides: NativeSlide[];
+      label?: string;
+      audioOnly?: boolean;
+    };
 
 export interface NativeSubtitle {
   url: string;
@@ -246,6 +266,8 @@ export interface NativeDownloadRequest {
   expectedDurationSec?: number;
   /** Dual-stream layout for multi-track presentations (default: multi-track). */
   layout?: DualStreamLayout;
+  /** Optional presentation-level timed image slides to synthesize into a video track. */
+  slides?: NativeSlide[];
 }
 
 export interface Settings {
