@@ -550,4 +550,196 @@ describe('TaskManager Deep Lifecycle, Queueing & Concurrency Tests', () => {
     expect(abortSpy).toHaveBeenCalledWith('shutdown');
     expect(() => manager.submit(makeRequest('too_late'))).toThrow('shutting down');
   });
+
+  describe('deferred job start behind pending work-dir cleanup', () => {
+    function holdFirstWorkDirCleanup(taskId: string) {
+      const targetDir = path.join(workRoot, taskId);
+      const origRm = fs.promises.rm.bind(fs.promises);
+      let blockedOnce = false;
+      let releaseFn: (() => void) | undefined;
+      let onBlocked!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        onBlocked = resolve;
+      });
+
+      vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+        if (String(target) === targetDir && !blockedOnce) {
+          blockedOnce = true;
+          await new Promise<void>((resolve) => {
+            releaseFn = resolve;
+            onBlocked();
+          });
+        }
+        return origRm(target, options);
+      });
+
+      return {
+        blocked,
+        release: () => releaseFn?.(),
+      };
+    }
+
+    async function enqueueBehindPendingCleanup(manager: TaskManager, taskId: string) {
+      const cleanup = holdFirstWorkDirCleanup(taskId);
+      manager.submit(makeRequest(taskId, '/direct-fail.mp4', 'run_1'));
+      const deadline = Date.now() + 3000;
+      while (manager.get(taskId)?.state !== 'failed' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(manager.get(taskId)?.state).toBe('failed');
+      // Let run_1's finally block clear its running slot before triggering cleanup.
+      await new Promise((r) => setTimeout(r, 15));
+
+      manager.cancel(taskId);
+      await cleanup.blocked;
+
+      manager.submit(makeRequest(taskId, '/direct-ok.mp4', 'run_2'));
+      expect(manager.get(taskId)?.state).toBe('queued');
+      expect(manager.get(taskId)?.req.runId).toBe('run_2');
+      return cleanup;
+    }
+
+    it('does not start a job cancelled while waiting for pending cleanup', async () => {
+      const updates: TaskInfo[] = [];
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: (info) => updates.push({ ...info }),
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_cancel');
+      manager.cancel('deferred_cancel');
+      expect(manager.get('deferred_cancel')?.state).toBe('cancelled');
+
+      cleanup.release();
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(manager.get('deferred_cancel')?.state).toBe('cancelled');
+      expect(fs.readdirSync(outputDir)).toEqual([]);
+      expect(updates.filter((u) => u.runId === 'run_2').map((u) => u.state)).toEqual(['queued', 'cancelled']);
+      await manager.shutdown();
+    });
+
+    it('does not start a job paused while waiting for pending cleanup', async () => {
+      const updates: TaskInfo[] = [];
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: (info) => updates.push({ ...info }),
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_pause');
+      manager.pause('deferred_pause');
+      expect(manager.get('deferred_pause')?.state).toBe('paused');
+
+      cleanup.release();
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(manager.get('deferred_pause')?.state).toBe('paused');
+      expect(fs.readdirSync(outputDir)).toEqual([]);
+      expect(updates.filter((u) => u.runId === 'run_2').map((u) => u.state)).toEqual(['queued', 'paused']);
+      await manager.shutdown();
+    });
+
+    it('starts a job that is paused and resumed before pending cleanup settles', async () => {
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: () => {},
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_pause_resume');
+      manager.pause('deferred_pause_resume');
+      expect(manager.get('deferred_pause_resume')?.state).toBe('paused');
+      manager.resume('deferred_pause_resume');
+      expect(manager.get('deferred_pause_resume')?.state).toBe('queued');
+
+      cleanup.release();
+      const deadline = Date.now() + 3000;
+      while (manager.get('deferred_pause_resume')?.state !== 'completed' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(manager.get('deferred_pause_resume')?.state).toBe('completed');
+      expect(fs.readdirSync(outputDir)).toHaveLength(1);
+      await manager.shutdown();
+    });
+
+    it('does not start a job removed while waiting for pending cleanup', async () => {
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: () => {},
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_remove');
+      const removedJob = manager.get('deferred_remove')!;
+      manager.remove('deferred_remove');
+      expect(manager.get('deferred_remove')).toBeUndefined();
+      expect(removedJob.state).toBe('cancelled');
+
+      cleanup.release();
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(manager.get('deferred_remove')).toBeUndefined();
+      expect(removedJob.state).toBe('cancelled');
+      expect(fs.readdirSync(outputDir)).toEqual([]);
+      await manager.shutdown();
+    });
+
+    it('does not start a queued job when shutdown begins during pending cleanup', async () => {
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: () => {},
+        shutdownGraceMs: 500,
+        shutdownAbortWaitMs: 500,
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_shutdown');
+      const shutdownPromise = manager.shutdown();
+      expect(manager.get('deferred_shutdown')?.state).toBe('paused');
+
+      cleanup.release();
+      await shutdownPromise;
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(manager.get('deferred_shutdown')?.state).toBe('paused');
+      expect(fs.readdirSync(outputDir)).toEqual([]);
+    });
+
+    it('skips a superseded job and runs only the replacement after pending cleanup', async () => {
+      const updates: TaskInfo[] = [];
+      const manager = new TaskManager({
+        workRoot,
+        ffmpeg: '',
+        ffprobe: '',
+        onUpdate: (info) => updates.push({ ...info }),
+      });
+
+      const cleanup = await enqueueBehindPendingCleanup(manager, 'deferred_supersede');
+      const supersededJob = manager.get('deferred_supersede')!;
+      manager.submit(makeRequest('deferred_supersede', '/direct-ok.mp4', 'run_3'));
+      expect(supersededJob.state).toBe('cancelled');
+      expect(manager.get('deferred_supersede')?.req.runId).toBe('run_3');
+
+      cleanup.release();
+      const deadline = Date.now() + 3000;
+      while (manager.get('deferred_supersede')?.state !== 'completed' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(supersededJob.state).toBe('cancelled');
+      expect(manager.get('deferred_supersede')?.req.runId).toBe('run_3');
+      expect(manager.get('deferred_supersede')?.state).toBe('completed');
+      expect(updates.filter((u) => u.runId === 'run_2').map((u) => u.state)).toEqual(['queued', 'cancelled']);
+      expect(fs.readdirSync(outputDir)).toHaveLength(1);
+      await manager.shutdown();
+    });
+  });
 });
