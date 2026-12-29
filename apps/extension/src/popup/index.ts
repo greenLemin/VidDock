@@ -1016,6 +1016,8 @@ export class PopupController {
       }
     }
 
+    this.migrateMediasiteGroupSelections(mediasiteGroups);
+
     const totalCards = mediasiteGroups.size + otherItems.length;
     if (countBadge) {
       countBadge.textContent = String(totalCards);
@@ -1098,6 +1100,99 @@ export class PopupController {
     fallback.setAttribute('aria-hidden', 'true');
     fallback.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="4"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" fill-opacity="0.3"/></svg>`;
     return fallback;
+  }
+
+  private getPrimaryMediasiteItem(items: MediaItem[]): MediaItem {
+    return items.find((i) => i.hasVideo) || items[0]!;
+  }
+
+  private migrateMediasiteMapSelection<T>(map: Map<string, T>, groupId: string, orderedMembers: MediaItem[]): void {
+    if (!map.has(groupId)) {
+      for (const member of orderedMembers) {
+        if (member.id === groupId) continue;
+        const existing = map.get(member.id);
+        if (existing !== undefined) {
+          map.set(groupId, existing);
+          break;
+        }
+      }
+    }
+    for (const member of orderedMembers) {
+      if (member.id !== groupId) {
+        map.delete(member.id);
+      }
+    }
+  }
+
+  private migrateMediasiteGroupSelections(mediasiteGroups: Map<string, MediaItem[]>): void {
+    for (const [groupId, groupItems] of mediasiteGroups.entries()) {
+      if (groupItems.length === 0) continue;
+      const primaryItem = this.getPrimaryMediasiteItem(groupItems);
+      const orderedMembers = [primaryItem, ...groupItems.filter((item) => item !== primaryItem)];
+
+      this.migrateMediasiteMapSelection(this.selectedQualities, groupId, orderedMembers);
+      this.migrateMediasiteMapSelection(this.selectedSubtitles, groupId, orderedMembers);
+      this.migrateMediasiteMapSelection(this.selectedLayouts, groupId, orderedMembers);
+
+      const hasGroupSelectionState = this.selectedItemIds.has(groupId) || this.unselectedItemIds.has(groupId);
+      if (!hasGroupSelectionState) {
+        const hasSelectedMember = orderedMembers.some(
+          (member) => member.id !== groupId && this.selectedItemIds.has(member.id),
+        );
+        const hasUnselectedMember = orderedMembers.some(
+          (member) => member.id !== groupId && this.unselectedItemIds.has(member.id),
+        );
+        if (hasUnselectedMember && !hasSelectedMember) {
+          this.unselectedItemIds.add(groupId);
+        }
+      }
+
+      for (const member of orderedMembers) {
+        if (member.id !== groupId) {
+          this.selectedItemIds.delete(member.id);
+          this.unselectedItemIds.delete(member.id);
+        }
+      }
+    }
+  }
+
+  private resolveMediasiteGroupQuality(
+    groupId: string,
+    primaryItem: MediaItem,
+  ): { qualities: { id: string; label: string }[]; selectedQualityId: string } {
+    const qualities =
+      primaryItem.qualities && primaryItem.qualities.length > 0
+        ? primaryItem.qualities
+        : [{ id: 'q0', label: 'Default' }];
+
+    const preferredQuality = selectPreferredQuality(
+      primaryItem.qualities ?? [],
+      this.state?.settings?.preferredQuality ?? 'best',
+    );
+    const rememberedQuality = this.selectedQualities.get(groupId);
+    if (rememberedQuality !== undefined) {
+      if (qualities.some((quality) => quality.id === rememberedQuality)) {
+        return { qualities, selectedQualityId: rememberedQuality };
+      }
+      this.selectedQualities.delete(groupId);
+    }
+
+    return {
+      qualities,
+      selectedQualityId: preferredQuality?.id || qualities[0]?.id || 'q0',
+    };
+  }
+
+  private resolveMediasiteGroupSubtitle(groupId: string, primaryItem: MediaItem): string {
+    const rememberedSub = this.selectedSubtitles.get(groupId);
+    if (rememberedSub !== undefined) {
+      const subtitles = primaryItem.subtitles ?? [];
+      if (rememberedSub === 'all' || rememberedSub === 'none' || subtitles.some((sub) => sub.id === rememberedSub)) {
+        return rememberedSub;
+      }
+      this.selectedSubtitles.delete(groupId);
+    }
+    return defaultSubtitleSelection(this.state?.settings?.subtitleMode);
   }
 
   private markSegmentedSelection(container: HTMLElement, active: HTMLElement): void {
@@ -1595,7 +1690,7 @@ export class PopupController {
     card.appendChild(topRow);
 
     // Presentation Title
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const primaryItem = this.getPrimaryMediasiteItem(items);
     const titleText =
       primaryItem.title.replace(/ - (Primary video|Secondary video|Slides|Audio|Presentation video).*$/i, '').trim() ||
       primaryItem.title;
@@ -1661,16 +1756,7 @@ export class PopupController {
     select.className = 'select-apple';
     select.setAttribute('aria-label', `Select quality for ${titleText}`);
 
-    const qualities =
-      primaryItem.qualities && primaryItem.qualities.length > 0
-        ? primaryItem.qualities
-        : [{ id: 'q0', label: 'Default' }];
-
-    const preferredQuality = selectPreferredQuality(
-      primaryItem.qualities ?? [],
-      this.state?.settings?.preferredQuality ?? 'best',
-    );
-    const selectedQ = this.selectedQualities.get(groupId) || preferredQuality?.id || qualities[0]?.id || 'q0';
+    const { qualities, selectedQualityId: selectedQ } = this.resolveMediasiteGroupQuality(groupId, primaryItem);
 
     for (const q of qualities) {
       const opt = document.createElement('option');
@@ -1716,8 +1802,7 @@ export class PopupController {
       optNone.textContent = 'No Subtitles';
       subSelect.appendChild(optNone);
 
-      const currentSub =
-        this.selectedSubtitles.get(groupId) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+      const currentSub = this.resolveMediasiteGroupSubtitle(groupId, primaryItem);
 
       for (const sub of primaryItem.subtitles) {
         const optSub = document.createElement('option');
@@ -2195,7 +2280,7 @@ export class PopupController {
     items: MediaItem[],
     card?: HTMLElement,
   ): Promise<{ ok: boolean; error?: string }> {
-    const primaryItem = items.find((i) => i.hasVideo) || items[0]!;
+    const primaryItem = this.getPrimaryMediasiteItem(items);
     const targetCard =
       card ||
       (typeof document.querySelector === 'function'
@@ -2212,11 +2297,6 @@ export class PopupController {
       btnDownload.disabled = true;
       btnDownload.textContent = 'Starting...';
     }
-
-    const qualities =
-      primaryItem.qualities && primaryItem.qualities.length > 0
-        ? primaryItem.qualities
-        : [{ id: 'q0', label: 'Default' }];
 
     const activeSegment = targetCard?.querySelector
       ? (targetCard.querySelector('.segment-btn.active') as HTMLElement | null)
@@ -2235,13 +2315,8 @@ export class PopupController {
       primaryItem.layout ||
       'side-by-side';
 
-    const preferredQuality = selectPreferredQuality(
-      primaryItem.qualities ?? [],
-      this.state?.settings?.preferredQuality ?? 'best',
-    );
-    const chosenQuality = this.selectedQualities.get(presentationId) || preferredQuality?.id || qualities[0]?.id;
-    const chosenMediasiteSub =
-      this.selectedSubtitles.get(presentationId) || defaultSubtitleSelection(this.state?.settings?.subtitleMode);
+    const { selectedQualityId: chosenQuality } = this.resolveMediasiteGroupQuality(presentationId, primaryItem);
+    const chosenMediasiteSub = this.resolveMediasiteGroupSubtitle(presentationId, primaryItem);
     const mediasiteSubtitleIds =
       chosenMediasiteSub === 'none' ? [] : chosenMediasiteSub === 'all' ? undefined : [chosenMediasiteSub];
 
