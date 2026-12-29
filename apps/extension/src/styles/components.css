@@ -444,7 +444,7 @@
     animation: none;
   }
 
-  .progress-track.indeterminate .progress-fill {
+  .progress-track.indeterminate .progress-fill:not(.paused):not(.queued):not(.cancelled) {
     animation: none;
     background-image: none;
   }
