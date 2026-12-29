@@ -345,4 +345,154 @@ describe('mediasite slide parsing (parsePlayerOptions)', () => {
     expect(audioStream).toBeDefined();
     expect(audioStream?.label).toBe('Audio');
   });
+
+  it('resolves relative VideoUrls, Presentation.AudioUrls, and Transcripts against pageUrl', () => {
+    const json = {
+      Presentation: {
+        Title: 'Relative Mediasite Assets',
+        Streams: [
+          {
+            StreamType: 0,
+            VideoUrls: [
+              {
+                Location: '  /Mediasite/Media/cam.m3u8?PlaybackTicket=t1  ',
+                MimeType: 'application/vnd.apple.mpegurl',
+              },
+            ],
+          },
+          {
+            StreamType: 1,
+            VideoUrls: [{ Location: 'streams/slides.ism/manifest', MimeType: 'application/vnd.ms-sstr+xml' }],
+          },
+        ],
+        AudioUrls: [{ Location: '/Mediasite/Media/audio.m4a', MimeType: 'audio/mp4' }],
+        AudioUrl: 'audio/backup.aac',
+        Transcripts: [
+          { Url: '/Mediasite/Captions/en.vtt', Language: 'en', Name: 'English' },
+          { Location: 'captions/es.vtt', LanguageCode: 'es' },
+        ],
+      },
+    };
+
+    const pageUrl = 'https://lectures.university.edu/Mediasite/Play/presentation123';
+    const res = parsePlayerOptions(json, pageUrl);
+    expect(res).toBeDefined();
+    expect(res?.streams).toHaveLength(3);
+    expect(res?.streams[0]?.urls[0]?.url).toBe(
+      'https://lectures.university.edu/Mediasite/Media/cam.m3u8?PlaybackTicket=t1',
+    );
+    expect(res?.streams[0]?.urls[0]?.kind).toBe('hls');
+    expect(res?.streams[1]?.urls[0]?.url).toBe(
+      'https://lectures.university.edu/Mediasite/Play/streams/slides.ism/manifest',
+    );
+    expect(res?.streams[1]?.urls[0]?.kind).toBe('smooth');
+    expect(res?.streams[1]?.urls[0]?.derivedHls).toBe(
+      'https://lectures.university.edu/Mediasite/Play/streams/slides.ism/manifest(format=m3u8-aapl)',
+    );
+    expect(res?.streams[2]?.streamType).toBe(2);
+    expect(res?.streams[2]?.urls.map((u) => u.url)).toEqual([
+      'https://lectures.university.edu/Mediasite/Media/audio.m4a',
+      'https://lectures.university.edu/Mediasite/Play/audio/backup.aac',
+    ]);
+    expect(res?.captions).toEqual([
+      { url: 'https://lectures.university.edu/Mediasite/Captions/en.vtt', language: 'en', label: 'English' },
+      { url: 'https://lectures.university.edu/Mediasite/Play/captions/es.vtt', language: 'es', label: 'Captions' },
+    ]);
+  });
+
+  it('drops relative URLs when pageUrl is missing or invalid and rejects non-HTTP(S) schemes', () => {
+    const json = {
+      Presentation: {
+        Title: 'Fallback and Scheme Filtering',
+        Streams: [
+          {
+            StreamType: 0,
+            VideoUrls: [
+              { Location: '/relative/video.mp4', MimeType: 'video/mp4' },
+              { Location: 'javascript:alert(1)', MimeType: 'video/mp4' },
+              { Location: 'ftp://files.example.com/video.mp4', MimeType: 'video/mp4' },
+              { Location: 'https://media.example.com/valid.mp4', MimeType: 'video/mp4' },
+            ],
+          },
+        ],
+        AudioUrls: [
+          { Location: '/relative/audio.m4a', MimeType: 'audio/mp4' },
+          { Location: 'data:audio/mp4;base64,AAAA', MimeType: 'audio/mp4' },
+        ],
+        Transcripts: [
+          { Url: '/relative/en.vtt', Language: 'en' },
+          { Url: 'file:///etc/passwd', Language: 'en' },
+          { Url: 'https://media.example.com/en.vtt', Language: 'en', Name: 'English' },
+        ],
+      },
+    };
+
+    const resWithoutPage = parsePlayerOptions(json);
+    expect(resWithoutPage).toBeDefined();
+    expect(resWithoutPage?.streams).toHaveLength(1);
+    expect(resWithoutPage?.streams[0]?.urls.map((u) => u.url)).toEqual(['https://media.example.com/valid.mp4']);
+    expect(resWithoutPage?.captions).toEqual([
+      { url: 'https://media.example.com/en.vtt', language: 'en', label: 'English' },
+    ]);
+
+    const resInvalidPage = parsePlayerOptions(json, 'not a valid url');
+    expect(resInvalidPage).toBeDefined();
+    expect(resInvalidPage?.streams).toHaveLength(1);
+    expect(resInvalidPage?.streams[0]?.urls.map((u) => u.url)).toEqual(['https://media.example.com/valid.mp4']);
+    expect(resInvalidPage?.captions).toEqual([
+      { url: 'https://media.example.com/en.vtt', language: 'en', label: 'English' },
+    ]);
+  });
+
+  it('normalizes numeric string StreamType values and preserves audio fallback for invalid values', () => {
+    const json = {
+      Presentation: {
+        Title: 'String StreamType Metadata',
+        Streams: [
+          {
+            StreamType: '0',
+            VideoUrls: [{ Location: 'https://example.com/cam.mp4', MimeType: 'video/mp4' }],
+          },
+          {
+            StreamType: ' 1 ',
+            VideoUrls: [{ Location: 'https://example.com/slides.mp4', MimeType: 'video/mp4' }],
+          },
+          {
+            StreamType: '2',
+            VideoUrls: [
+              { Location: 'https://example.com/audio-stream.m3u8', MimeType: 'application/vnd.apple.mpegurl' },
+            ],
+          },
+          {
+            StreamType: '  ',
+            AudioUrls: [{ Location: 'https://example.com/fallback-empty.m4a', MimeType: 'audio/mp4' }],
+          },
+          {
+            StreamType: 'invalid',
+            AudioUrls: [{ Location: 'https://example.com/fallback-invalid.m4a', MimeType: 'audio/mp4' }],
+          },
+          {
+            StreamType: Number.NaN,
+            AudioUrls: [{ Location: 'https://example.com/fallback-nan.m4a', MimeType: 'audio/mp4' }],
+          },
+        ],
+      },
+    };
+
+    const res = parsePlayerOptions(json);
+    expect(res).toBeDefined();
+    expect(res?.streams).toHaveLength(6);
+    expect(res?.streams[0]?.streamType).toBe(0);
+    expect(res?.streams[0]?.label).toBe('Primary video');
+    expect(res?.streams[1]?.streamType).toBe(1);
+    expect(res?.streams[1]?.label).toBe('Secondary video (stream 2, type 1)');
+    expect(res?.streams[2]?.streamType).toBe(2);
+    expect(res?.streams[2]?.label).toBe('Audio');
+    expect(res?.streams[3]?.streamType).toBe(2);
+    expect(res?.streams[3]?.label).toBe('Audio');
+    expect(res?.streams[4]?.streamType).toBe(2);
+    expect(res?.streams[4]?.label).toBe('Audio');
+    expect(res?.streams[5]?.streamType).toBe(2);
+    expect(res?.streams[5]?.label).toBe('Audio');
+  });
 });
