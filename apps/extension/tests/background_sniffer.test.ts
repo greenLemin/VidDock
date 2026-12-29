@@ -309,3 +309,219 @@ describe('MediaSniffer Network & URL Filter Tests', () => {
     expect(items[0]?.sizeBytes).toBe(10485760);
   });
 });
+
+describe('MediaSniffer HLS Multi-Stream & Child Rendition Matching Tests', () => {
+  const CAMERA_MASTER_URL = 'https://cdn.example.com/lecture/camera/master.m3u8';
+  const CAMERA_VIDEO_720_URL = 'https://cdn.example.com/lecture/camera/video_720p.m3u8';
+  const CAMERA_AUDIO_EN_URL = 'https://cdn.example.com/lecture/camera/audio_en.m3u8';
+  const SLIDES_MEDIA_URL = 'https://cdn.example.com/lecture/slides/playlist.m3u8';
+  const DECOUPLED_AUDIO_URL = 'https://cdn.example.com/lecture/audio/stream.m3u8';
+
+  const CAMERA_MASTER_MANIFEST = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio_en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"',
+    'video_720p.m3u8',
+  ].join('\n');
+
+  const VIDEO_MEDIA_MANIFEST = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:6',
+    '#EXTINF:6.0,',
+    'seg_000.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const AUDIO_MEDIA_MANIFEST = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:6',
+    '#EXTINF:6.0,',
+    'seg_000.aac',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const sendHlsHeaders = (sniffer: MediaSniffer, url: string, tabId = 1) =>
+    sniffer.onHeadersReceived({
+      tabId,
+      statusCode: 200,
+      url,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+    } as unknown as chrome.webRequest.WebResponseHeadersDetails);
+
+  beforeEach(() => {
+    setupChromeMock();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('suppresses child video and audio renditions while retaining independent slide and audio media playlists', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const manifests = new Map<string, string>([
+      [CAMERA_MASTER_URL, CAMERA_MASTER_MANIFEST],
+      [CAMERA_VIDEO_720_URL, VIDEO_MEDIA_MANIFEST],
+      [CAMERA_AUDIO_EN_URL, AUDIO_MEDIA_MANIFEST],
+      [SLIDES_MEDIA_URL, VIDEO_MEDIA_MANIFEST],
+      [DECOUPLED_AUDIO_URL, AUDIO_MEDIA_MANIFEST],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const body = manifests.get(url);
+        if (!body) return new Response('Not Found', { status: 404 });
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+      }),
+    );
+
+    await sendHlsHeaders(sniffer, CAMERA_MASTER_URL);
+    await sendHlsHeaders(sniffer, CAMERA_VIDEO_720_URL);
+    await sendHlsHeaders(sniffer, CAMERA_AUDIO_EN_URL);
+    await sendHlsHeaders(sniffer, SLIDES_MEDIA_URL);
+    await sendHlsHeaders(sniffer, DECOUPLED_AUDIO_URL);
+
+    const items = await mediaStore.getTabMedia(1);
+    const urls = items.map((i) => i.url);
+    expect(urls).toEqual(expect.arrayContaining([CAMERA_MASTER_URL, SLIDES_MEDIA_URL, DECOUPLED_AUDIO_URL]));
+    expect(urls).toHaveLength(3);
+    expect(urls).not.toContain(CAMERA_VIDEO_720_URL);
+    expect(urls).not.toContain(CAMERA_AUDIO_EN_URL);
+  });
+
+  it('matches child renditions using token-normalized dedupeKey across signed query parameters', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const masterUrl = 'https://cdn.example.com/lecture/camera/master.m3u8?token=master1&exp=1700000000';
+    const childVideoIncoming = 'https://cdn.example.com/lecture/camera/video_720p.m3u8?token=fresh_vid&exp=1700009999';
+    const childAudioIncoming = 'https://cdn.example.com/lecture/camera/audio_en.m3u8?token=fresh_aud&exp=1700009999';
+    const independentStream = 'https://cdn.example.com/lecture/camera/video_720p.m3u8?stream=slides&token=fresh_slides';
+
+    const signedMasterManifest = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio_en.m3u8?token=old_aud&exp=1700000001"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"',
+      'video_720p.m3u8?token=old_vid&exp=1700000001',
+    ].join('\n');
+
+    const manifests = new Map<string, string>([
+      [masterUrl, signedMasterManifest],
+      [childVideoIncoming, VIDEO_MEDIA_MANIFEST],
+      [childAudioIncoming, AUDIO_MEDIA_MANIFEST],
+      [independentStream, VIDEO_MEDIA_MANIFEST],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const body = manifests.get(url);
+        if (!body) return new Response('Not Found', { status: 404 });
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+      }),
+    );
+
+    await sendHlsHeaders(sniffer, masterUrl);
+    await sendHlsHeaders(sniffer, childVideoIncoming);
+    await sendHlsHeaders(sniffer, childAudioIncoming);
+    await sendHlsHeaders(sniffer, independentStream);
+
+    const items = await mediaStore.getTabMedia(1);
+    const urls = items.map((i) => i.url);
+    expect(urls).toEqual(expect.arrayContaining([masterUrl, independentStream]));
+    expect(urls).toHaveLength(2);
+    expect(urls).not.toContain(childVideoIncoming);
+    expect(urls).not.toContain(childAudioIncoming);
+  });
+
+  it('cleans up only owned child renditions and preserves independent streams in reverse arrival order', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    const manifests = new Map<string, string>([
+      [CAMERA_MASTER_URL, CAMERA_MASTER_MANIFEST],
+      [CAMERA_VIDEO_720_URL, VIDEO_MEDIA_MANIFEST],
+      [CAMERA_AUDIO_EN_URL, AUDIO_MEDIA_MANIFEST],
+      [SLIDES_MEDIA_URL, VIDEO_MEDIA_MANIFEST],
+      [DECOUPLED_AUDIO_URL, AUDIO_MEDIA_MANIFEST],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const body = manifests.get(url);
+        if (!body) return new Response('Not Found', { status: 404 });
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+      }),
+    );
+
+    // Media playlists arrive before the camera master
+    await sendHlsHeaders(sniffer, CAMERA_VIDEO_720_URL);
+    await sendHlsHeaders(sniffer, CAMERA_AUDIO_EN_URL);
+    await sendHlsHeaders(sniffer, SLIDES_MEDIA_URL);
+    await sendHlsHeaders(sniffer, DECOUPLED_AUDIO_URL);
+
+    expect((await mediaStore.getTabMedia(1)).map((i) => i.url)).toHaveLength(4);
+
+    // Camera master arrives last and removes only its own child renditions
+    await sendHlsHeaders(sniffer, CAMERA_MASTER_URL);
+
+    const items = await mediaStore.getTabMedia(1);
+    const urls = items.map((i) => i.url);
+    expect(urls).toEqual(expect.arrayContaining([CAMERA_MASTER_URL, SLIDES_MEDIA_URL, DECOUPLED_AUDIO_URL]));
+    expect(urls).toHaveLength(3);
+    expect(urls).not.toContain(CAMERA_VIDEO_720_URL);
+    expect(urls).not.toContain(CAMERA_AUDIO_EN_URL);
+  });
+
+  it('does not suppress incoming media playlists when an earlier master fetch failed and stored only a fallback item', async () => {
+    const sniffer = new MediaSniffer();
+    await mediaStore.clearTabMedia(1);
+
+    let masterShouldFail = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === CAMERA_MASTER_URL) {
+          if (masterShouldFail) throw new Error('network timeout');
+          return new Response(CAMERA_MASTER_MANIFEST, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          });
+        }
+        if (url === CAMERA_VIDEO_720_URL || url === SLIDES_MEDIA_URL) {
+          return new Response(VIDEO_MEDIA_MANIFEST, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    // Master fetch fails -> fallback item stored with only self ref
+    await sendHlsHeaders(sniffer, CAMERA_MASTER_URL);
+    await sendHlsHeaders(sniffer, CAMERA_VIDEO_720_URL);
+    await sendHlsHeaders(sniffer, SLIDES_MEDIA_URL);
+
+    let urls = (await mediaStore.getTabMedia(1)).map((i) => i.url);
+    expect(urls).toEqual(expect.arrayContaining([CAMERA_MASTER_URL, CAMERA_VIDEO_720_URL, SLIDES_MEDIA_URL]));
+    expect(urls).toHaveLength(3);
+
+    // Later successful master fetch cleans up the child rendition while keeping slides
+    masterShouldFail = false;
+    await sendHlsHeaders(sniffer, CAMERA_MASTER_URL);
+
+    urls = (await mediaStore.getTabMedia(1)).map((i) => i.url);
+    expect(urls).toEqual(expect.arrayContaining([CAMERA_MASTER_URL, SLIDES_MEDIA_URL]));
+    expect(urls).toHaveLength(2);
+    expect(urls).not.toContain(CAMERA_VIDEO_720_URL);
+  });
+});

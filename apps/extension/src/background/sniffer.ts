@@ -427,7 +427,11 @@ export class MediaSniffer {
                 const targetKey = dedupeKey(targetUrl);
                 const existing = await mediaStore.getTabMedia(tabId);
                 const master = existing.find(
-                  (item) => item.kind === 'hls' && dedupeKey(item.url) !== targetKey && this.isMasterHlsItem(item),
+                  (item) =>
+                    item.kind === 'hls' &&
+                    dedupeKey(item.url) !== targetKey &&
+                    this.isMasterHlsItem(item) &&
+                    this.masterOwnsHlsRendition(item, targetKey),
                 );
                 if (master) return;
               }
@@ -499,6 +503,13 @@ export class MediaSniffer {
     return (
       item.qualities.some((q) => Boolean(q.ref) && q.ref !== item.url) ||
       item.audioTracks.some((a) => Boolean(a.ref) && a.ref !== item.url)
+    );
+  }
+
+  private masterOwnsHlsRendition(item: MediaItem, targetKey: string): boolean {
+    return (
+      item.qualities.some((q) => Boolean(q.ref) && dedupeKey(q.ref) === targetKey) ||
+      item.audioTracks.some((a) => Boolean(a.ref) && dedupeKey(a.ref) === targetKey)
     );
   }
 
